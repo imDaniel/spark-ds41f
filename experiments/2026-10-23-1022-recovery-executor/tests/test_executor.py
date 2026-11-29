@@ -436,10 +436,11 @@ class Watchdog(Fixture):
         pending = read(self.x.state_path)["pending"]
         controller.kill(); controller.wait(timeout=3)
         self.wait_for(lambda: read(self.x.state_path)["phase"] in ("closed", "manual"), seconds=15)
-        self.assert_closed()
-        self.assertFalse(group_members(pending["pid"]))
+        # The watcher writes the terminal phase before releasing the hold.
         self.wait_for(lambda: watcher.poll() is not None)
         self.assertEqual(watcher.returncode, 0)
+        self.assert_closed()
+        self.assertFalse(group_members(pending["pid"]))
 
     def test_pid_reuse_is_not_signalled(self):
         with self.assertRaisesRegex(Refused, "identity changed"):
