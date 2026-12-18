@@ -1,7 +1,8 @@
 # Contributing
 
-This repository owns deployment composition, configuration, experiments, and
-evidence. It does not replace the vLLM, B12X, FlashInfer, or CUTLASS projects.
+This repository owns deployment composition, configuration, the `spark_ds41`
+runtime package (`packages/spark_ds41/`), experiments, and evidence. It does not
+replace the vLLM, TileLang, SparkNet, NCCL, FlashInfer, or CUTLASS projects.
 
 This fork develops, reviews and releases site-specific changes independently
 of the upstream roadmap. Open review pull requests in `imDaniel/spark-ds41f` and

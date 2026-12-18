@@ -119,7 +119,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        source: [vllm, nccl, tilelang, tile_kernels, sparknet]
+        source: [vllm, nccl, tilelang, sparknet]
     steps:
       - uses: actions/checkout@v5
       - name: Use the example site
@@ -257,7 +257,7 @@ jobs:
           lock = json.loads((root / "upstreams.lock.json").read_text())
           inputs = spark["build_inputs"](lock)
           source = spark["build_directory"](inputs) / "src/vllm"
-          classification = (Path("config/release-tests.json") if root.name.startswith("2026-11-28-1126-attention")
+          classification = (Path("config/release-tests-1126-attention.json") if root.name.startswith("2026-11-28-1126-attention")
                             else root / "release-tests.json")
           subprocess.run(["python3", "scripts/release_tests.py", "check", str(source),
                           inputs["vllm"]["revision"], inputs["vllm"]["patch_head"],
