@@ -1,4 +1,7 @@
 """Promote the qualified RC3 image on the site TP4 ring with journaled rollback."""
+if __name__ == "__main__":
+    raise SystemExit("Retired deployment tool. Use docs/site-service.md for the current release.")
+
 import argparse
 import concurrent.futures
 import contextlib

@@ -10,13 +10,13 @@ loopback operation. The measurements below describe offline checks on 2026-12-18
 ## What changed
 
 * [vllm/series](vllm/series) replays 24 upstream patches on `f07ca06331e1` to
-  `596a7f5a16e8` and applies seven downstream patches. The result is
-  `b888b9ffbbfd6ea26319db3a17a5f0a671088231` with Git tree
-  `e8e38ba5ad71cea68688cbef2bc7a5b2e5c330e0`.
+  `596a7f5a16e8` and applies eight downstream patches. The result is
+  `1f8abfa2cbf8771951d2053466d3490d6a7783bf` with Git tree
+  `f61108e751cd9b4b9bee949670ae8c38a89a4109`.
   This keeps the upstream model hook for CUDA graph selection. The port handles
   request validation, prefix isolation, dummy rows, graph memory accounting,
   tool argument types and identities, nested controls, byte fallback and
-  the programmatic MoE backend default.
+  the programmatic MoE backend default and four scheduler invariants.
 * The model now lives in [packages/spark_ds41](../../packages/spark_ds41).
   The build verifies the base package digest, replays a local series in a temporary
   tree and verifies the exported package. The base package stays untouched.

@@ -1,5 +1,9 @@
 # TP4 qualification for the 1126 Attention maintenance candidate
 
+> **Archive.** Live deployment and recovery commands in this record are retired.
+> See [the current service controls](../../docs/site-service.md). The measurements,
+> comparison helpers and offline checks remain available.
+
 [Qualification results, performance comparison and production recovery](RESULTS.md)
 
 This experiment qualifies the maintenance candidate from deployment commit

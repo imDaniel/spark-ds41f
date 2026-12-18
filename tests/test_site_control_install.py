@@ -22,8 +22,8 @@ class PromotionInstallerTests(unittest.TestCase):
             for action in ("prepare", "install", "rollback"):
                 transact(action, WINDOW)
                 self.assertEqual(controls.ROOT, ROOT)
-                self.assertEqual(controls.OWNER, "pr60-tp4-promotion")
-                self.assertEqual(controls.OP, Path("/srv/ai-cluster/operations/pr60-tp4-promotion") / WINDOW)
+                self.assertEqual(controls.OWNER, "attention-1214-controls")
+                self.assertEqual(controls.OP, Path("/srv/ai-cluster/operations/attention-1214-controls") / WINDOW)
             self.assertEqual(spec.call_args.args[-1], PROMOTION["TRANSACTION"])
             controls.prepare.assert_called_once_with(WINDOW)
             controls.install.assert_called_once_with(WINDOW)

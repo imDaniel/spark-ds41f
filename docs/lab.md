@@ -13,7 +13,7 @@ scripts/lab.py window close
 
 `open` refuses unless:
 
-- the deployment commit is on `origin/main` and every node's checkout matches;
+- the deployment commit is on `origin/homelab/main` and every node's checkout matches;
 - `doctor --live` passes for the production profile, so the profile the window will
   restore is the one serving;
 - the cluster has served no requests for 30 s;
@@ -494,10 +494,10 @@ The commands:
 - **`candidate queue <testbed> <spec>... [--idle-minutes 10] [--log-name NAME] [--apply]`:**
   - It refuses a hold that is not the lab queue's.
   - While a job runs, or a pending one is about to start in an open window, it never moves the
-    checkout. Each job's `sync` moves the checkouts to origin/main when the job starts, and a
+    checkout. Each job's `sync` moves the checkouts to origin/homelab/main when the job starts, and a
     spec is queued from the node's checkout. So it queues only specs that are there and
-    identical to origin/main; otherwise it refuses and says to retry when the queue is idle.
-  - Otherwise it detaches the head at origin/main and runs `cluster sync --apply`. Then it
+    identical to origin/homelab/main; otherwise it refuses and says to retry when the queue is idle.
+  - Otherwise it detaches the head at origin/homelab/main and runs `cluster sync --apply`. Then it
     dry-runs and lints each spec, refusing on any problem, and queues it. Last, unless a window
     is open or a watcher runs, it starts `scripts/lab_idle_start.sh` detached (`setsid -f`),
     logging the runner to `results/private/lab/NAME-window.log`.

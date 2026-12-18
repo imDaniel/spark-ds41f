@@ -842,26 +842,18 @@ section.
 
 ## 9. Upgrading an existing site
 
-To upgrade an existing deployment (for example `spark-ds41f-1209` or `spark-ds41f-1126`) to
-`spark-ds41f-1214`:
+Use a clean checkout on `origin/homelab/main`. A sync checks both the target
+commit and any possible checkout rollback before it moves a rank. A historical
+release needs a separate current checkout and its own reviewed migration.
 
-1. **Stop the running release** using the frozen recipe it started from (for example
-   `releases/spark-ds41f-1209/cluster.json`), then pull `main` (or check out tag
-   `spark-ds41f-1214`) on the head node:
-
-   ```sh
-   bin/spark --cluster-config releases/spark-ds41f-1209/cluster.json cluster stop --apply
-   git fetch --tags origin
-   git pull --ff-only origin main
-   ```
-
-2. **Download `DeepSeek-V4.1-Flash-1214` (`8108c1f4`)** onto every node (or download on one
-   node and copy `models--deepseek-ai--DeepSeek-V4.1-Flash-1214` plus `hub/blobs` to the
-   others):
-
-   ```sh
-   bin/spark doctor --download
-   ```
+1. Stage a clean 1214 checkout on each node. Verify the deployed branch,
+   the model inventory and a working 1214 recovery route. Preserve the
+   original deployment and its evidence. See [site controls](site-service.md).
+2. Download the 1214 checkpoint on the head. Distribute its snapshot and
+   blobs on the private fabric and verify them on each rank. The stock recipe
+   uses `8108c1f4`. The optional Attention profile has a separate materialized
+   inventory. Stop any existing service through its own supervisor only after
+   these checks. Resolve conflicting container names before proceeding.
 
    If your site upgrades from `spark-ds41f-1126` or earlier and its git-ignored
    `config/nodes.json` or `config/nodes-*.local.json` still carries `"roce_gid_index": 3`,
@@ -874,7 +866,7 @@ To upgrade an existing deployment (for example `spark-ds41f-1209` or `spark-ds41
    bin/spark --cluster-config config/cluster.json build check
    bin/spark --cluster-config config/cluster.json build image --apply
    bin/spark --cluster-config config/cluster.json cluster sync --apply
-   bin/spark --cluster-config config/cluster.json cluster start --replace --apply
+   bin/spark --cluster-config config/cluster.json cluster start --apply
    bin/spark --cluster-config config/cluster.json doctor --live
    ```
 

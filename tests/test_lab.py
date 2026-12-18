@@ -167,7 +167,7 @@ class PlanTest(unittest.TestCase):
             seen["fan_control"] = fan_control
             return []
 
-        cluster = json.loads((ROOT / "releases/spark-ds41f-1126/cluster.json").read_text())
+        cluster = json.loads((ROOT / "releases/spark-ds41f-1214/cluster.json").read_text())
         cluster["host"]["fan_control"] = False
         nodes = json.loads((ROOT / "config/nodes.example.json").read_text())
         with tempfile.TemporaryDirectory() as directory, \
@@ -530,8 +530,10 @@ class ProductionProfileTest(unittest.TestCase):
         self.assertEqual(problems, ["dgx4 checkout old5678 differs from abc1234"])
         with mock.patch.object(lab.subprocess, "run", return_value=head), \
                 mock.patch.object(lab, "spark_cli", return_value=0) as cli, \
+                mock.patch.object(lab.spark, "verify_deployment_revision") as verify, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(lab.sync_checkouts())
+        verify.assert_called_once_with("abc1234", TP4)
         self.assertEqual(cli.call_args.args, ("--cluster-config", TP4, "cluster", "sync", "--apply"))
 
 
@@ -667,12 +669,15 @@ class PlanProblemsTest(unittest.TestCase):
         with mock.patch.object(lab, "production_configuration", return_value=(config, nodes, {})), \
                 mock.patch.object(lab.subprocess, "run", return_value=completed) as run, \
                 mock.patch.object(lab, "spark_cli", return_value=0), \
+                mock.patch.object(lab.spark, "verify_deployment_revision") as verify, \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(lab.published_problems(), [])
             self.assertTrue(lab.sync_checkouts())
         commands = [c.args[0] for c in run.call_args_list]
         self.assertTrue(any(c[-2:] == ["HEAD", "origin/homelab/main"] for c in commands))
-        self.assertTrue(any(c[-2:] == ["--detach", "origin/homelab/main"] for c in commands))
+        self.assertTrue(any("origin/homelab/main^{commit}" in c for c in commands))
+        self.assertTrue(any(c[-2:] == ["--detach", "abcdef"] for c in commands))
+        verify.assert_called_once_with("abcdef", lab.PRODUCTION_CONFIG)
         self.assertFalse(any("origin/main" in c for c in commands))
 
     def test_kernel_busy_guard_checks_the_selected_production_container(self):

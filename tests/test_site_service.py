@@ -98,7 +98,7 @@ class SiteServiceTests(unittest.TestCase):
     def test_start_uses_qualified_root_profile_and_coordinated_command(self):
         transition = BACKEND["transition"]
         calls = []
-        policy = dict(repository=str(self.root), cluster_config="config/cluster.json")
+        policy = dict(repository=str(self.root), cluster_config="config/attention-1214.json")
         ds = types.SimpleNamespace(power=types.SimpleNamespace(utc=lambda: "now", ENV={}))
         executor = types.SimpleNamespace(run=lambda *a, **k: "")
         process = types.SimpleNamespace(poll=lambda: 0, returncode=0)
@@ -111,7 +111,7 @@ class SiteServiceTests(unittest.TestCase):
         with mock.patch.dict(transition.__globals__, HOLD=self.root / "hold", subprocess=fake, observe=mock.Mock(side_effect=[initial, final])), mock.patch("signal.signal"), contextlib.redirect_stdout(io.StringIO()):
             transition(policy, ds, executor, "start")
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][1:], ["--shape", "tp4-ring", "--cluster-config", "config/cluster.json", "cluster", "start", "--replace", "--apply"])
+        self.assertEqual(calls[0][1:], ["--cluster-config", "config/attention-1214.json", "cluster", "start", "--replace", "--apply"])
         self.assertFalse((self.root / "hold").exists())
 
     def test_shape_change_refuses_before_any_launch(self):
@@ -120,7 +120,7 @@ class SiteServiceTests(unittest.TestCase):
         ds = types.SimpleNamespace(power=types.SimpleNamespace(utc=lambda: "now", ENV={}))
         with mock.patch.dict(transition.__globals__, HOLD=self.root / "hold", subprocess=fake, observe=lambda *a: dict(errors={}, running=False, ready=False)), mock.patch("signal.signal"), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "different runtime shape"):
-                transition(dict(repository=str(self.root), cluster_config="config/cluster.json"), ds, object(), "start")
+                transition(dict(repository=str(self.root), cluster_config="config/attention-1214.json"), ds, object(), "start")
         fake.Popen.assert_not_called()
         self.assertFalse((self.root / "hold").exists())
 

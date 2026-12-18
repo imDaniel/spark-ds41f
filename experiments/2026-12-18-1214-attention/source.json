@@ -4,7 +4,7 @@
   "vllm": {
     "base_revision": "f07ca06331e194be6b7ef56504f38a0f258535ee",
     "patch_series": "experiments/2026-12-18-1214-attention/vllm/series",
-    "verification": "Clean replay of the 24 candidate-83 seams and seven downstream patches against canonical f07ca06331e1. Verified the intermediate 1214 head and the full Git tree.",
+    "verification": "Clean replay of the 24 candidate-83 seams and eight downstream patches against canonical f07ca06331e1. Verified the intermediate 1214 head and the full Git tree.",
     "capabilities": [
       "packed-bf16-lm-head",
       "streamed-vocabulary-weights",
@@ -174,10 +174,10 @@
       "request-attention-1214",
       "attention-kv-isolation"
     ],
-    "patch_head": "b888b9ffbbfd6ea26319db3a17a5f0a671088231",
-    "expected_tree": "e8e38ba5ad71cea68688cbef2bc7a5b2e5c330e0",
-    "patchset_sha256": "0f77086eb5af58d2fadc5d62689c163fca195319910e36502baeae60b6d4d338",
-    "patch_count": 31
+    "patch_head": "1f8abfa2cbf8771951d2053466d3490d6a7783bf",
+    "expected_tree": "f61108e751cd9b4b9bee949670ae8c38a89a4109",
+    "patchset_sha256": "dafbd9a1cd1444b1911f321037e53da7c14996bd4d384b8cf88ab16a1c6eb656",
+    "patch_count": 32
   },
   "nccl": {
     "base_revision": "12df1a11afad322be5a204a2db890161cbf8131d",
@@ -241,10 +241,10 @@
     "version": "0.1.0",
     "base_tree": "7ba33681207a315e07f04cf5c46897880a66fdd52bc98314350d59d88ac02f7b",
     "patch_series": "experiments/2026-12-18-1214-attention/spark_ds41/series",
-    "patch_count": 4,
-    "patchset_sha256": "af858d37a7165505a8514be10f6fc80469fb0f7339c255a71ad1fa7cb3d4e637",
-    "expected_tree": "be45011974e6df8a6dc5b09a1851c174c8dc55e52746b43484244bd22571200c",
-    "package_git_tree": "6a535ae92eed60b4ed0f1da2dae1a5556fd2185b",
+    "patch_count": 6,
+    "patchset_sha256": "ed75296d3984050806263ffd795e35b0738a0245173c36bbc518e686c8b763ba",
+    "expected_tree": "4e80e41af5304ec5df2954c94bc1ebe56d2d7ddcfb8def7b949a29f61a829fc7",
+    "package_git_tree": "6aff1f531d50f2fcf193805e227ca6596c390afa",
     "verification": "Checked against independent git am replay, temporary export and the frozen package digest."
   }
 }

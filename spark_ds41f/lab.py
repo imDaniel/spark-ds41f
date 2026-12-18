@@ -34,7 +34,7 @@ cluster keeps working while results are read and the next spec is written. An em
 queue keeps the window held for the next spec; --idle-minutes M closes it after M idle
 minutes instead. Terminal lines for watchers:
 "QUEUE job <name> done|failed", "QUEUE idle", "QUEUE closed". A "sync" job moves the node
-checkouts to origin/main between jobs, so newly published arms can join an open window.
+checkouts to the configured deployment branch between jobs, so newly published arms can join an open window.
 
 A run spec is JSON: {"experiment": "experiments/<dir>", "run": "rec6", "jobs": [...]} with
 jobs of kind "measure" (arms booted in turn and measured; profile "lean" or "full";
@@ -288,6 +288,20 @@ def new_hold(minutes: int, note: str, at: float | None = None) -> dict:
     }
 
 
+def check_restore_target(relative: str) -> str:
+    """Reject a retired site recovery target before a window can stop anything."""
+    spark.require_current_deployment({}, relative)
+    if relative == spark.DEFAULT_CLUSTER_CONFIG:
+        settings = spark.read_json(relative)
+        spark.require_current_deployment(spark.read_json("upstreams.lock.json"))
+    elif (spark.ROOT / relative).is_file():
+        settings = spark.read_cluster(relative)
+    else:
+        return relative  # The ordinary configuration check handles missing inputs.
+    spark.require_current_deployment(settings, relative)
+    return relative
+
+
 def resolve_production(explicit: str | None, hold: dict | None) -> str:
     """The profile to restore: our open window's record, else --production-config, else the default.
 
@@ -302,7 +316,7 @@ def resolve_production(explicit: str | None, hold: dict | None) -> str:
     if recorded and explicit and canonical(explicit) != canonical(recorded):
         raise SystemExit(f"window {hold.get('window')} restores {recorded}; "
                          f"--production-config {explicit} differs")
-    return canonical(recorded or explicit or spark.DEFAULT_CLUSTER_CONFIG)
+    return check_restore_target(canonical(recorded or explicit or spark.DEFAULT_CLUSTER_CONFIG))
 
 
 def heartbeat_age(hold: dict, at: float | None = None) -> float:
@@ -526,7 +540,7 @@ def describe_boot_probe(config: str, probe: dict) -> str | None:
 
 
 def boot_problem(cluster: dict) -> str | None:
-    if not cluster["deployment"]["launch_enabled"]:
+    if spark.retired_deployment(cluster) or not cluster["deployment"]["launch_enabled"]:
         return "this cluster configuration is not authorized for launch"
     return None
 
@@ -944,6 +958,7 @@ class Telemetry:
 
 
 def restore_production(dry: bool = False) -> bool:
+    check_restore_target(PRODUCTION_CONFIG)
     if GPU_CLOCKS_MARKER.exists():
         log("resetting the GPU clocks a lab job locked")
         if not dry:
@@ -1982,9 +1997,14 @@ def profile_costs(step: dict) -> None:
 
 
 def sync_checkouts() -> bool:
-    """Move every node's checkout to origin/main (between jobs: nothing runs from them)."""
-    subprocess.run(["git", "-C", str(ROOT), "fetch", "-q", "origin"], check=False)
-    moved = subprocess.run(["git", "-C", str(ROOT), "checkout", "-q", "--detach", production_ref()])
+    """Move every node's checkout to the deployment branch (between jobs: nothing runs from them)."""
+    fetched = subprocess.run(["git", "-C", str(ROOT), "fetch", "-q", "origin"], check=False)
+    if fetched.returncode:
+        log("sync refused: cannot refresh the production branch")
+        return False
+    revision = spark.repository_revision(production_ref())
+    spark.verify_deployment_revision(revision, PRODUCTION_CONFIG)
+    moved = subprocess.run(["git", "-C", str(ROOT), "checkout", "-q", "--detach", revision])
     if moved.returncode:
         return False
     head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True,

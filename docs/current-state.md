@@ -12,6 +12,9 @@ request slots and a separate 1214 checkpoint inventory and profile. Their
 qualification overlay binds the HTTP listener to loopback. A profile must be
 selected explicitly. [Site operation](site-service.md)
 
+The fork restricts recovery to verified 1214 instances. Previous release
+narratives below describe the recovery choices made at the time.
+
 ## Upstream release settings
 
 <!-- BEGIN GENERATED: active-settings -->
@@ -88,7 +91,7 @@ prefill `+5.77%..+7.34%` (up to `13,171 tok/s`), `c32` suite `528.11 tok/s` (`1,
 131.84 tok/s`); newly qualified `pp2-tp2-switched` (`631.87 / 674.50 tok/s` `c32`) and
 `pp2-tp3-switched` (`802.3 / 975.8 tok/s` `c32`, `1M` prefill `8,176 tok/s`, `29.21–31.23 GiB` free
 RAM). `spark-ds41f-1126` (frozen in [releases/spark-ds41f-1126](../releases/spark-ds41f-1126/),
-image `spark-ds41f:1126`) is the rollback.
+image `spark-ds41f:1126`) is retained only as a historical record.
 
 Before spark-ds41f-1209, production was **spark-ds41f-1126** ([releases/spark-ds41f-1126](../releases/spark-ds41f-1126/)), serving DeepSeek-V4.1-Flash-1017 across
 16 configured hardware shapes (`tp4-ring` by default on dgx1-dgx4; all six switchless shapes —

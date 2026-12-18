@@ -2,7 +2,7 @@
 """Fixed promoted four-rank backend. No command overrides or automatic recovery."""
 import concurrent.futures,hashlib,importlib.util,json,os,re,signal,subprocess,sys,time,uuid,urllib.request
 from pathlib import Path
-POLICY=Path('/etc/ai-cluster/services/deepseek-1017-attention-1022.json')
+POLICY=Path('/etc/ai-cluster/services/deepseek-1214-attention.json')
 HOLD=Path('/home/admin/spark-hold.json')
 
 def trusted(path):
@@ -13,13 +13,22 @@ def trusted(path):
 
 def sha(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
+def validate_policy(p):
+ if (p.get('schema_version')!=2 or p.get('api_port')!=8000
+     or p.get('container')!='ds41f-1214-attention'
+     or p.get('baseline')!='2026-12-14-spark-ds41f-1214'
+     or p.get('cluster_config')!='config/attention-1214.json'
+     or p.get('repository')!=str(HOLD.parent/'projects/spark-ds41f-1214-attention')
+     or p.get('container_profile_path')!='/profiles/ressl-1214-attn-v1.safetensors'
+     or p.get('profile_sha256')!='83ff3364c8f9fdbeb0064339fc6048bc0c91d781e4fb3af80f2e48a82bf0880f'
+     or not re.fullmatch(r'sha256:[0-9a-f]{64}',p.get('image_id',''))
+     or set(p.get('ranks',{}))!={'1','2','3','4'}):
+  raise RuntimeError('Invalid fixed 1214 policy')
+
 def load():
  trusted(__file__);trusted(POLICY);p=json.loads(POLICY.read_text())
- name=re.fullmatch(r'ds41f-([a-z0-9]+(?:-[a-z0-9]+)*)',p['container'])
- if (p['schema_version']!=1 or p['api_port']!=8000 or not name or p['cluster_config']!='config/cluster.json'
-     or Path(p['repository'])!=Path('/srv/ai-cluster/runtimes')/name[1]/'source/spark-ds41f'):
-  raise RuntimeError('Invalid fixed production policy')
- spec=importlib.util.spec_from_file_location('deepseek_legacy','/usr/local/libexec/ai-cluster/model-control.py');ds=importlib.util.module_from_spec(spec);spec.loader.exec_module(ds);ds.validate()
+ validate_policy(p)
+ spec=importlib.util.spec_from_file_location('site_transport','/usr/local/libexec/ai-cluster/model-control.py');ds=importlib.util.module_from_spec(spec);spec.loader.exec_module(ds);ds.validate()
  return p,ds,ds.Executor()
 
 def fleet(policy,executor):
@@ -80,8 +89,10 @@ def transition(policy,ds,executor,action):
  fd=os.open(HOLD,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
  with os.fdopen(fd,'w') as f:json.dump(record,f)
  def beat():
-  now=json.loads(HOLD.read_text());assert now.get('window')==identity;now['heartbeat']=ds.power.utc();atomic(HOLD,now)
- args=[str(Path(policy['repository'])/'bin/spark'),'--shape','tp4-ring','--cluster-config',policy['cluster_config'],'cluster',action]
+  now=json.loads(HOLD.read_text())
+  if now.get('window')!=identity:raise RuntimeError('Service lease changed')
+  now['heartbeat']=ds.power.utc();atomic(HOLD,now)
+ args=[str(Path(policy['repository'])/'bin/spark'),'--cluster-config',policy['cluster_config'],'cluster',action]
  if action=='start':args+=['--replace']
  def run(command,timeout):
   process=subprocess.Popen(command,cwd=policy['repository'],env=ds.power.ENV,start_new_session=True);begin=time.monotonic()
@@ -119,7 +130,7 @@ def transition(policy,ds,executor,action):
   if not mutating:released=True
   elif action=='start':
    try:
-    run([str(Path(policy['repository'])/'bin/spark'),'--shape','tp4-ring','--cluster-config',policy['cluster_config'],'cluster','stop','--apply'],210);final=observe(policy,executor);released=not final['running'] and not final['errors'] and not any(r.get('memguard')=='active' for r in final['nodes'].values())
+    run([str(Path(policy['repository'])/'bin/spark'),'--cluster-config',policy['cluster_config'],'cluster','stop','--apply'],210);final=observe(policy,executor);released=not final['running'] and not final['errors'] and not any(r.get('memguard')=='active' for r in final['nodes'].values())
    except Exception:released=False
   raise
  finally:

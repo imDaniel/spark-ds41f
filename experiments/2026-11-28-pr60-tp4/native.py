@@ -327,17 +327,10 @@ def launch(window_id, image_id, directory):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--inside"]:
-        inside()
-    elif sys.argv[1:2] == ["--audit-only"]:
+    if sys.argv[1:2] == ["--audit-only"]:
         parser = argparse.ArgumentParser(description="Recheck saved JUnit and JSON receipts without starting a container.")
         parser.add_argument("directory", type=Path)
         args = parser.parse_args(sys.argv[2:])
         print(json.dumps(audit_saved(args.directory), indent=2))
     else:
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("window")
-        parser.add_argument("image_id")
-        parser.add_argument("output", type=Path)
-        cli = parser.parse_args()
-        launch(cli.window, cli.image_id, cli.output.resolve())
+        raise SystemExit("Retired deployment tool. Only --audit-only remains available.")

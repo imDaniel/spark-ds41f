@@ -392,6 +392,7 @@ class SyncProfileTest(unittest.TestCase):
                 mock.patch.object(spark, "require_local_deployment_state", return_value="abc"), \
                 mock.patch.object(spark, "checked"), \
                 mock.patch.object(spark.subprocess, "run", return_value=published), \
+                mock.patch.object(spark, "verify_deployment_revision"), \
                 mock.patch.object(spark, "profile_committed", return_value=False), \
                 mock.patch.object(spark, "remote_repository_state", return_value=("old", "https://example.com/r", "")), \
                 mock.patch.object(spark, "run_ssh", side_effect=run_ssh), \
@@ -416,6 +417,7 @@ class UnqualifiedShapeTest(unittest.TestCase):
         with mock.patch.object(spark, "configuration", return_value=(cluster, NODES3, {})), \
                 mock.patch.object(spark, "expected_command", return_value=TP3), \
                 mock.patch.object(spark, "live_engine", return_value=None), \
+                mock.patch.object(spark, "replacement_inventory", return_value={}), \
                 mock.patch.object(spark, "run_ssh", side_effect=no_ssh), \
                 mock.patch.object(spark, "without_missing_glp",
                                   side_effect=AssertionError("preflight reached")), \

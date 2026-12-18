@@ -2,3 +2,4 @@ include series
 0503-tp4-wo-overlap.patch
 0504-k64-prefill.patch
 0505-bounded-interleave.patch
+0508-fused-scale-bounds.patch

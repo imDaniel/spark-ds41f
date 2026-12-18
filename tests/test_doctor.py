@@ -1115,7 +1115,10 @@ class ClusterReplaceTest(unittest.TestCase):
         code, calls, restore = self.run_start(fail_rename_on="dgx2")
         self.assertEqual(code, 1)
         backups = restore.call_args.args[2]
-        self.assertEqual(sorted(backups), ["dgx1", "dgx3"])
+        self.assertEqual(sorted(backups), ["dgx1", "dgx2", "dgx3"])
+        self.assertEqual(backups["dgx2"], "c")  # stopped before rename failed
+        self.assertTrue(all(backups[n].startswith("c-pre-") for n in ("dgx1", "dgx3")))
+        self.assertNotIn(("dgx2", ("docker", "start")), calls)  # common guarded rollback only
         self.assertNotIn(("dgx1", ("docker", "run")), calls)
 
     def test_followers_launch_before_head_and_roll_back_on_partial_failure(self) -> None:

@@ -1,4 +1,4 @@
-"""Install or restore the site's controls in one RC3 promotion window."""
+"""Install or restore the site's controls in a single 1214 control window."""
 import argparse
 import importlib.util
 import json
@@ -8,9 +8,9 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[2]
-OPERATIONS = Path("/srv/ai-cluster/operations/pr60-tp4-promotion")
-OWNER = "pr60-tp4-promotion"
-TRANSACTION = ROOT / "experiments/2026-11-28-1126-tp4-qualification/install_controls.py"
+OPERATIONS = Path("/srv/ai-cluster/operations/attention-1214-controls")
+OWNER = "attention-1214-controls"
+TRANSACTION = ROOT / "host/site/control_transaction.py"
 
 
 def transact(action, window):

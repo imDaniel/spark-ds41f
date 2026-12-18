@@ -1,8 +1,9 @@
-"""Supply real, digest-checked metadata to offline tests that require other architectures.
+"""Supply digest-checked data to offline tests that require other architectures.
 
 Load alongside the release suite's deepseek_models plugin. The hub cache is a
 private temporary directory created by that plugin. Keep its DeepSeek bindings
-and all unrelated stand-ins. No network or secondary checkpoint weights.
+and all unrelated stand-ins. Only the heap-freeze regression loads OPT weights, using the pinned upstream
+weights-only loader. No fixture is used by the serving profile.
 """
 
 import hashlib
@@ -23,7 +24,9 @@ def install(cache: Path, fixture: Path, digests: dict[str, str]) -> None:
                     "models--TinyLlama--TinyLlama-1.1B-Chat-v1.0",
                 }):
             raise ValueError(f"Bad fixture path {name}")
-        if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+        with source.open("rb") as handle:
+            actual = hashlib.file_digest(handle, "sha256").hexdigest()
+        if actual != digest:
             raise ValueError(f"Invalid metadata for {name}")
         sources[target] = source
     for target, source in sources.items():

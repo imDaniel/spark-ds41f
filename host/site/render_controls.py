@@ -5,13 +5,19 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SERVICE = "deepseek-1017-attention-1022"
-OLD_SERVICE = "deepseek-1017-heretic-r6x-test"
+reject_retired = runpy.run_path(str(ROOT / "host/site/control_transaction.py"))["reject_retired"]
+SERVICE = "deepseek-1214-attention"
+OLD_SERVICE = "deepseek-1214"
+RECIPE = "config/attention-1214.json"
+RECEIPT = "experiments/2026-12-18-1214-attention/qualification/accepted.json"
+BASE = "2026-12-14-spark-ds41f-1214"
+PROFILE = "83ff3364c8f9fdbeb0064339fc6048bc0c91d781e4fb3af80f2e48a82bf0880f"
 BACKEND = "/usr/local/libexec/ai-cluster/services/deepseek-model-control.py"
 POLICY = f"/etc/ai-cluster/services/{SERVICE}.json"
 
@@ -20,35 +26,91 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def qualified(cluster, evidence, additional):
+    """Pin the selected build independently of the upstream default image."""
+    deployment = cluster["deployment"]
+    if (cluster["promoted_baseline"] != BASE
+            or cluster["model"] != "v41-flash-1214-attention"
+            or deployment.get("branch") != "homelab/main"
+            or deployment.get("repository") != "https://github.com/imDaniel/spark-ds41f.git"
+            or deployment.get("launch_enabled") is not True
+            or cluster["container"]["name"] != "ds41f-1214-attention"
+            or "glp" in cluster
+            or additional["profile_sha256"] != PROFILE
+            or additional["profile_path"] != "/profiles/ressl-1214-attn-v1.safetensors"
+            or additional["operator_version"] != "attn-writer-project-bf16-rank-order-v1"):
+        raise RuntimeError("Expected the fixed 1214 Attention recipe and ressl profile")
+    if (evidence.get("status") != "passed" or evidence.get("baseline") != BASE
+            or evidence.get("profile_sha256") != PROFILE
+            or evidence.get("recipe_sha256") != digest((ROOT / RECIPE).read_bytes())
+            or evidence.get("recipe_digests") != recipe_digests(cluster)
+            or evidence.get("image") != cluster["container"]["image"]
+            or evidence.get("expected_labels") != cluster["container"]["expected_labels"]
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", evidence.get("image_id", ""))):
+        raise RuntimeError("Missing or mismatched TP4 qualification receipt")
+
+
+def recipe_files():
+    # Include every inherited recipe. Updating an ancestor must invalidate the policy.
+    files = set()
+    name = RECIPE
+    while name:
+        path = Path(name)
+        if path.is_absolute() or ".." in path.parts or name in files:
+            raise RuntimeError("Unsafe or cyclic profile inheritance")
+        files.add(name)
+        name = json.loads((ROOT / name).read_text()).get("extends", {}).get("config")
+    return files
+
+
+def recipe_digests(cluster):
+    names = recipe_files() | {cluster["upstreams_config"], cluster["host"]["kernel_policy"],
+                              "upstreams.lock.json", "config/cluster.json"}
+    return {name: digest((ROOT / name).read_bytes()) for name in sorted(names)}
+
+
 def render(existing, output):
     existing, output = Path(existing), Path(output)
     spark = runpy.run_path(str(ROOT / "bin/spark"))
-    cluster = spark["read_cluster"]("config/cluster.json", "tp4-ring")
+    cluster = spark["read_cluster"](RECIPE)
     nodes = json.loads((ROOT / cluster["nodes_config"]).read_text())
-    baseline = json.loads((ROOT / "manifests/baselines" / (cluster["promoted_baseline"] + ".json")).read_text())
+    if sorted(n["rank"] for n in nodes["nodes"]) != [0, 1, 2, 3]:
+        raise RuntimeError("Expected exactly four ranks")
+    evidence = json.loads((ROOT / RECEIPT).read_text())
+    args = cluster["serve_args"]
+    additional = json.loads(args[args.index("--additional-config") + 1])["ds41_steering"]
+    qualified(cluster, evidence, additional)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip(), "Publish a clean commit first"
-    repository = cluster["deployment"]["path"]
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip():
+        raise RuntimeError("Publish a clean commit first")
+    repository = spark["repository_path"](cluster)
     files = {str(p.relative_to(ROOT)) for p in (ROOT / "scripts").glob("*.py")}
     files.update(str(p.relative_to(ROOT)) for p in (ROOT / "spark_ds41f").rglob("*.py"))
-    files.update(["bin/spark", "config/cluster.json", "upstreams.lock.json",
-                  cluster.get("upstreams_config", "upstreams.lock.json"),
-                  cluster["nodes_config"], cluster["host"]["kernel_policy"]])
-    hashes = {f: digest((ROOT / f).read_bytes()) for f in sorted(files)}
-    additional = json.loads(cluster["serve_args"][cluster["serve_args"].index("--additional-config") + 1])["ds41_steering"]
-    mounts = {dst: {"source": src.format(home=cluster["host"]["home"]), "rw": mode == "rw"} for src, dst, mode in cluster["container"]["mounts"]}
+    files.update(recipe_files())
+    files.update(["bin/spark", RECEIPT, "config/cluster.json", "upstreams.lock.json",
+                  cluster["upstreams_config"], cluster["nodes_config"], cluster["host"]["kernel_policy"]])
+    mounts = {}
+    for bind in spark["expected_binds"](cluster):
+        src, dst, mode = bind.split(":")
+        mounts[dst] = {"source": src, "rw": mode == "rw"}
     for argument in cluster["container"]["docker_run_args"]:
         if argument.startswith("--mount="):
             fields = dict(item.split("=", 1) for item in argument.removeprefix("--mount=").split(",") if "=" in item)
-            assert fields["type"] == "bind"
+            if fields["type"] != "bind":
+                raise RuntimeError("Expected a bind mount")
             mounts[fields["target"]] = {"source": fields["source"], "rw": "readonly" not in argument.split(",")}
+        if argument.startswith("--security-opt=seccomp={checkout}/"):
+            files.add(argument.split("{checkout}/", 1)[1])
+    hashes = {f: digest((ROOT / f).read_bytes()) for f in sorted(files)}
     profile_mount = next(dst for dst in mounts if additional["profile_path"].startswith(dst + "/"))
+    if mounts[profile_mount]["rw"]:
+        raise RuntimeError("The profile must be mounted read-only")
     profile = str(Path(mounts[profile_mount]["source"]) / additional["profile_path"][len(profile_mount) + 1:])
     policy = {
-        "schema_version": 1, "container": cluster["container"]["name"], "api_port": 8000,
+        "schema_version": 2, "baseline": BASE, "container": cluster["container"]["name"], "api_port": 8000,
         "model_id": "deepseek-v4.1-flash", "repository": repository,
-        "cluster_config": "config/cluster.json", "config_sha256": hashes["config/cluster.json"],
-        "revision": revision, "image_id": baseline["image_id"], "repository_files": hashes,
+        "cluster_config": RECIPE, "config_sha256": hashes[RECIPE],
+        "revision": revision, "image_id": evidence["image_id"], "repository_files": hashes,
         "profile_path": profile, "profile_sha256": additional["profile_sha256"],
         "container_profile_path": additional["profile_path"], "operator_version": additional["operator_version"],
         "mounts": mounts,
@@ -81,16 +143,20 @@ def render(existing, output):
     power["purpose"] = "Stop registered TP4 services and verify every rank before worker-then-head poweroff"
     put("/etc/ai-cluster/cluster-power.json", power)
     registry = read("/etc/ai-cluster/engine-control.json")
-    previous_service = SERVICE if SERVICE in registry["services"] else OLD_SERVICE
+    reject_retired(registry)
+    matches = {SERVICE, OLD_SERVICE}.intersection(registry["services"])
+    if len(matches) != 1:
+        raise RuntimeError("Select exactly one registered 1214 service for this control set")
+    previous_service, = matches
     old = registry["services"].pop(previous_service)
-    old["name"] = "DeepSeek v4.1 Flash 1017"
+    old["name"] = "DeepSeek V4.1 Flash 1214"
     old["launcher"]["dir"] = "~/sparkdash-launchers/" + SERVICE
     old["backend"].update({action: [BACKEND, action] for action in ["start", "stop", "probe"]})
     old["backend"]["pinned_files"] = {p: rendered[p]["sha256"] for p in [BACKEND, POLICY]}
     registry["services"][SERVICE] = old
     if previous_service == OLD_SERVICE:
         registry["modes"] = {k: v for k, v in registry["modes"].items() if OLD_SERVICE not in v["services"]}
-    registry["modes"]["deepseek-1022"] = {"name": old["name"], "services": [SERVICE], "resources": old["resources"]}
+    registry["modes"]["deepseek-1214"] = {"name": old["name"], "services": [SERVICE], "resources": old["resources"]}
     registry["pinned_files"][power_path] = rendered[power_path]["sha256"]
     put("/etc/ai-cluster/engine-control.json", registry)
     put("/etc/sudoers.d/93-sparkdash-deepseek", (f"spark-monitor ALL=(admin) NOPASSWD: /usr/local/sbin/spark-model-control start {SERVICE}, /usr/local/sbin/spark-model-control stop {SERVICE}\n").encode(), 0o440)
@@ -98,15 +164,20 @@ def render(existing, output):
         put(f"/var/lib/spark-monitor/sparkdash-launchers/{SERVICE}/{action}.sh", (f"#!/bin/sh\nexec /usr/bin/sudo -n -u admin /usr/local/sbin/spark-model-control {action} {SERVICE}\n").encode(), 0o755)
     launcher_path = "/srv/ai-cluster/config/sparkdash/state/llm-launchers.json"
     launchers = read(launcher_path)
+    reject_retired(launchers)
     rows = launchers["launchers"]["spark01"]
     matches = [l for l in rows if l["dir"] == "~/sparkdash-launchers/" + previous_service]
-    assert len(matches) == 1
+    if len(matches) != 1:
+        raise RuntimeError("Expected one matching SparkDash launcher")
     if previous_service == OLD_SERVICE:
         matches[0]["id"] = SERVICE
-    matches[0].update(name=old["name"], dir=old["launcher"]["dir"], notes="DeepSeek v4.1 Flash 1017 · TP4 · 1M context · C16 · Attention steering · 请求 scale 0–4 · 原网关别名")
+    matches[0].update(name=old["name"], dir=old["launcher"]["dir"], notes="DeepSeek V4.1 Flash 1214 · TP4 · 1M context · C16 · Attention steering · 请求 scale 0–4")
     put(launcher_path, launchers)
     manifest = {"revision": revision, "baseline": cluster["promoted_baseline"], "files": rendered,
-                "retire_after_verification": ([f"/etc/ai-cluster/services/{OLD_SERVICE}.json", "/usr/local/libexec/ai-cluster/services/steering-r6x-model-control.py", "/etc/sudoers.d/93-sparkdash-steering-r6x", f"/var/lib/spark-monitor/sparkdash-launchers/{OLD_SERVICE}"] if previous_service == OLD_SERVICE else [])}
+                "retire_after_verification": (
+                    [f"/etc/ai-cluster/services/{OLD_SERVICE}.json",
+                     f"/var/lib/spark-monitor/sparkdash-launchers/{OLD_SERVICE}"]
+                    if previous_service == OLD_SERVICE else [])}
     (output / "install-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 

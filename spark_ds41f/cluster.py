@@ -579,6 +579,8 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
     require_named_profile(args)
     cluster, nodes, upstreams = configuration(args)
     _, config_relative = cluster_config_path(args)
+    require_current_deployment(cluster, config_relative)
+    require_current_deployment(upstreams)
     if args.revision:
         # A named commit or ref may be newer than this checkout's last fetch (a hash just
         # merged, or origin/main): fetch before resolving it.
@@ -629,6 +631,7 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
 
     previous: dict[str, str] = {}
     committed = profile_committed(revision, config_relative)
+    verify_deployment_revision(revision, config_relative, tracked=committed)
     for node in nodes["nodes"]:
         try:
             old_revision, remote_origin, dirty = remote_repository_state(
@@ -647,6 +650,11 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
             cluster["deployment"]["repository"]
         ):
             raise SystemExit(f"{node['name']}: origin is not the configured repository")
+        # A checkout error can move every partially updated rank back.
+        # Validate these fallback commits before moving the first node.
+        if old_revision != revision and old_revision not in previous.values():
+            verify_deployment_revision(old_revision, config_relative,
+                                       tracked=profile_committed(old_revision, config_relative))
         previous[node["name"]] = old_revision
 
     # Read before any checkout: on the head node the checkout can be ROOT, and
@@ -1044,11 +1052,64 @@ def preserve_failed_start_logs(
     return destination
 
 
+def replacement_inventory(cluster: dict, nodes: dict) -> dict[str, tuple[str, bool]] | None:
+    """A 1214 retry may restore only validated, previously running containers.
+
+    A Docker name is reused across releases. Inspect all ranks before disarming
+    memory guards. Use immutable container IDs through rename, restart and cleanup.
+    """
+    if cluster.get("promoted_baseline") != CURRENT_RELEASE:
+        return None
+    target = cluster["container"]
+    name = target["name"]
+    required = target["expected_labels"]
+    model_binds = {dst: host_path(cluster, src) for src, dst, _ in target["mounts"]
+                   if dst in ("/hub", "/models", "/profiles")}
+
+    def inspect(node: dict):
+        result = run_ssh(nodes, node, "docker", "container", "inspect", name)
+        if result.returncode:
+            if "no such container" in result.stderr.lower() or "no such object" in result.stderr.lower():
+                return None
+            raise RuntimeError(f"{node['name']}: cannot establish rollback identity for {name}")
+        try:
+            container, = json.loads(result.stdout)
+            ident, state, config = container["Id"], container["State"], container["Config"]
+            mounts = {item["Destination"]: item for item in container["Mounts"]}
+            labels = config.get("Labels") or {}
+            cmd = config["Cmd"]
+            valid = (re.fullmatch("[0-9a-f]{64}", ident) and container["Name"] == "/" + name
+                     and re.fullmatch(r"sha256:[0-9a-f]{64}", container["Image"])
+                     and config["Image"] == target["image"]
+                     and type(state["Running"]) is bool and not state.get("Restarting") and not state.get("Paused")
+                     and cmd[0] == expected_command(cluster, node)[0]
+                     and required and all(labels.get(key) == val for key, val in required.items())
+                     and model_binds and all(mounts[dst]["Source"] == src and not mounts[dst]["RW"]
+                                              for dst, src in model_binds.items()))
+            if valid and "ds41_steering" in cluster:
+                options = json.loads(cmd[cmd.index("--additional-config") + 1])
+                valid = options["ds41_steering"] == cluster["ds41_steering"]
+        except (KeyError, IndexError, ValueError, TypeError, AttributeError):
+            valid = False
+        if not valid:
+            raise RuntimeError(f"{node['name']}: {name} is not a verified rollback for this 1214 profile. "
+                               "Keep the current group intact and inspect its original profile.")
+        return ident, state["Running"], container["Image"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes["nodes"])) as pool:
+        group = list(pool.map(inspect, nodes["nodes"]))
+    if any(entry and entry[1] for entry in group):
+        if not all(entry and entry[1] for entry in group) or len({entry[2] for entry in group}) != 1:
+            raise RuntimeError("The previous serving group has mixed ranks or images. No changes applied.")
+    return {node["name"]: entry[:2] for node, entry in zip(nodes["nodes"], group) if entry}
+
+
 def restore_containers(
     cluster: dict,
     nodes: dict,
     backups: dict[str, str],
     started: list[dict],
+    previous: dict[str, tuple[str, bool]] | None = None,
 ) -> None:
     name = cluster["container"]["name"]
     for node in nodes["nodes"]:
@@ -1059,9 +1120,13 @@ def restore_containers(
         backup = backups.get(node["name"])
         if not backup:
             continue
-        renamed = run_ssh(nodes, node, "docker", "rename", backup, name)
-        if renamed.returncode:
-            print(f"WARN: {node['name']}: could not restore container name", file=sys.stderr)
+        original, running = previous[node["name"]] if previous is not None else (backup, True)
+        if backup != name:
+            renamed = run_ssh(nodes, node, "docker", "rename", original, name)
+            if renamed.returncode:
+                print(f"WARN: {node['name']}: could not restore container name", file=sys.stderr)
+                continue
+        if not running:
             continue
         try:
             start_memguard(cluster, nodes, node, "startup", prelaunch=True)
@@ -1071,7 +1136,7 @@ def restore_containers(
                 file=sys.stderr,
             )
             continue
-        start_result = run_ssh(nodes, node, "docker", "start", name)
+        start_result = run_ssh(nodes, node, "docker", "start", original if previous is not None else name)
         if start_result.returncode:
             stop_memguard(cluster, nodes, node)
             print(f"WARN: {node['name']}: could not restart previous container", file=sys.stderr)
@@ -1188,6 +1253,8 @@ def command_cluster_start(args: argparse.Namespace) -> int:
     require_named_profile(args)
     cluster, nodes, upstreams = configuration(args)
     _, config_relative = cluster_config_path(args)
+    require_current_deployment(cluster, config_relative)
+    require_current_deployment(upstreams)
     if args.apply and "shape" in cluster and "benchmark_reference" not in cluster and not args.unqualified_shape:
         raise SystemExit(
             f"no release benchmark qualifies this recipe's image on {cluster['shape']}: bench it in a lab "
@@ -1222,6 +1289,12 @@ def command_cluster_start(args: argparse.Namespace) -> int:
             print(f"    {shlex.join(launch_command(cluster, node, config_relative))}")
     print("  wait for API/JIT readiness, then switch every node to steady memguard")
     refusal = unreachable or start_refusal(live, planned, getattr(args, "change_shape", False))
+    previous = None
+    if args.replace and not refusal:
+        try:
+            previous = replacement_inventory(cluster, nodes)
+        except RuntimeError as error:
+            refusal = str(error)
     if not args.apply:
         if refusal:
             print(f"--apply would refuse: {refusal}")
@@ -1272,17 +1345,23 @@ def command_cluster_start(args: argparse.Namespace) -> int:
             stage = "replace"
             def replace(node: dict) -> tuple[str | None, str | None]:
                 """Stop and keep one node's old container; return (backup, error)."""
-                exists = run_ssh(nodes, node, "docker", "inspect", name)
-                if exists.returncode:
-                    return None, None
+                if previous is not None:
+                    if node["name"] not in previous:
+                        return None, None
+                    original, running = previous[node["name"]]
+                else:
+                    exists = run_ssh(nodes, node, "docker", "inspect", name)
+                    if exists.returncode:
+                        return None, None
+                    original, running = name, True
                 backup = f"{name}-{backup_suffix}"
-                stopped = run_ssh(nodes, node, "docker", "stop", "--time", "60", name)
-                if stopped.returncode:
+                if running and run_ssh(nodes, node, "docker", "stop", "--time", "60", original).returncode:
                     return None, f"{node['name']}: could not stop {name}"
-                renamed = run_ssh(nodes, node, "docker", "rename", name, backup)
+                renamed = run_ssh(nodes, node, "docker", "rename", original, backup)
                 if renamed.returncode:
-                    run_ssh(nodes, node, "docker", "start", name)
-                    return None, f"{node['name']}: could not preserve {name}"
+                    # Treat an unchanged name as a rollback slot. The common
+                    # path re-arms the guard before restarting this rank.
+                    return name, f"{node['name']}: could not preserve {name}"
                 return backup, None
 
             # The nodes stop their old containers concurrently (a vLLM shutdown takes
@@ -1363,8 +1442,8 @@ def command_cluster_start(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
         print("rolling back containers started by this command", file=sys.stderr)
-        restore_containers(cluster, nodes, backups, started)
-        if backups:
+        restore_containers(cluster, nodes, backups, started, previous)
+        if backups and (previous is None or any(running for _, running in previous.values())):
             try:
                 wait_for_api(cluster, nodes)
                 start_memguards(cluster, nodes, "steady")
@@ -1374,6 +1453,8 @@ def command_cluster_start(args: argparse.Namespace) -> int:
 
     def remove_backup(node: dict) -> str | None:
         backup = backups.get(node["name"])
+        if backup and previous is not None:
+            backup = previous[node["name"]][0]
         if backup and run_ssh(nodes, node, "docker", "rm", backup).returncode:
             return f"WARN: {node['name']}: retained backup container {backup}"
         return None

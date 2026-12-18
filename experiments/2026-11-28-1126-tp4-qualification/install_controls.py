@@ -1,4 +1,7 @@
 """Install the fixed site's rendered controls with a lease-bound rollback journal."""
+if __name__ == "__main__":
+    raise SystemExit("Retired deployment tool. Use docs/site-service.md for the current release.")
+
 import argparse
 import contextlib
 import fcntl

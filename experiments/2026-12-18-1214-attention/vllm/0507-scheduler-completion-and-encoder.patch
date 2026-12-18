@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:19:20 +0800
+Subject: [PATCH] Preserve final prefix blocks and encoder progress after
+ scheduler integration
+
+Upstream base: f07ca06331e194be6b7ef56504f38a0f258535ee + candidate-83
+Rationale: Publish completed prefix blocks for the pre-stop status. Count scheduled empty drafts. Attribute pending evictions to this request and release consumed image spans without a second lookahead.
+Quality impact: Restore canonical scheduler invariants while retaining the sink, placeholder, stale-output, prefix replay and admission checks.
+Tests: Unmodified test_scheduler.py final prefix, empty draft, preemption and adjacent image cases with pinned offline architecture data.
+Upstream status: Local reconciliation of the Spark series with its pinned vLLM base.
+
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index a1abcd3..7b880e4 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1061,7 +1061,7 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
+                     request, request.num_computed_tokens, num_new_tokens
+                 )
+                 if self.policy == SchedulingPolicy.PRIORITY and evictions:
+-                    running_encoder_evictions[request_id] = evictions
++                    running_encoder_evictions[request.request_id] = evictions
+ 
+                 if num_new_tokens == 0:
+                     # The request cannot be scheduled because one of the following
+@@ -3089,7 +3089,7 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
+                             else None,
+                         )
+                 if (
+-                    request.status == RequestStatus.RUNNING
++                    status_before_stop == RequestStatus.RUNNING
+                     and not output_is_stale
+                     and (
+                         has_output_placeholders
+@@ -3708,7 +3708,7 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
+                 # KVs have been calculated and cached already.
+                 self._free_encoder_input(request, input_id)
+             elif (
+-                start_pos + num_tokens + self.num_prefill_lookahead
++                start_pos + num_tokens
+                 <= request.num_computed_tokens - request.num_output_placeholders
+             ):
+                 # Processed, stored in the decoder KV cache, and past the
+@@ -4266,7 +4266,7 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
+         num_accepted_tokens: int,
+         num_verified_tokens: int,
+     ) -> SpecDecodingStats | None:
+-        if not self.collect_stats or not num_draft_tokens:
++        if not self.collect_stats:
+             return spec_decoding_stats
+         if spec_decoding_stats is None:
+             spec_decoding_stats = SpecDecodingStats.new(self.num_verification_tokens)

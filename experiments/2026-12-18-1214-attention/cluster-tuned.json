@@ -6,10 +6,10 @@
     "upstreams_config": "experiments/2026-12-18-1214-attention/upstreams-tuned.lock.json",
     "container": {
       "name": "ds41f-1214-attention",
-      "image": "ds41f-1214-attention:e8e38ba5ad-73ab091dcb",
+      "image": "ds41f-1214-attention:f61108e751-3dc93c948c",
       "expected_labels": {
-        "local.spark-ds41f.vllm.tree": "e8e38ba5ad71cea68688cbef2bc7a5b2e5c330e0",
-        "local.spark-ds41f.spark_ds41.tree": "73ab091dcbad9e72ec88c8519b52775e4e4f8913ceb755e26c935b0d267df076"
+        "local.spark-ds41f.vllm.tree": "f61108e751cd9b4b9bee949670ae8c38a89a4109",
+        "local.spark-ds41f.spark_ds41.tree": "3dc93c948cee648693a3bc7c09544b9b4df1cd4506e41f7b5953f4fe78fad24d"
       }
     },
     "environment": {

@@ -8,7 +8,7 @@ owner.
 
 ## Recent candidate decisions
 
-- **Candidate `75` / `75-r2` (retired 2026-11-27, unpromoted; future candidates branch from `spark-ds41f-1126`)**
+- **Candidate `75` / `75-r2` (retired 2026-11-27, unpromoted)**
   ([`candidate-75`](experiments/2026-10-26-spark-ds41f-candidate/candidate-75/README.md),
   vLLM `0001..0870`, `AngelSlim/DS-V4.1-Flash-DFly2-B6`): integrated KV-free DFly2
   speculative decoding cleanly on SM121 (`12,089 passed, 356 skipped, 0 failed`

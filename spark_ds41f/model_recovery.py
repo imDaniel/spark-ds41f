@@ -87,6 +87,7 @@ def recover(apply=False):
     with lab.hold_lock():
         available()
         config, nodes, _ = lab.production_configuration()
+        cluster.require_current_deployment(config, cluster.DEFAULT_CLUSTER_CONFIG)
         container_id = confirm_exit(config, nodes)
         if lab.published_problems() or cluster.repository_dirty():
             raise RuntimeError("need a clean published production checkout on every node")

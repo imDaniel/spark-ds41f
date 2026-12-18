@@ -1,4 +1,7 @@
 """Own the site qualification window and recover the accepted 1022 service on timeout."""
+if __name__ == "__main__":
+    raise SystemExit("Retired deployment tool. Use docs/site-service.md for the current release.")
+
 import argparse
 import concurrent.futures
 import contextlib
@@ -72,6 +75,8 @@ def lock():
 
 
 def spark(root, cfg, *args, timeout=3600):
+    if "--apply" in args:
+        raise RuntimeError("Retired deployment tool cannot change cluster state")
     return cmd([str(root / "bin/spark"), "--cluster-config", cfg, *args],
                cwd=root, timeout=timeout)
 

@@ -1,0 +1,12 @@
+{
+  "extends": {
+    "config": "experiments/2026-12-18-1214-attention/qualification/cluster.json"
+  },
+  "set": {
+    "deployment": {
+      "launch_enabled": false,
+      "branch": "homelab/main"
+    }
+  },
+  "notes": "Fixed four-node Attention profile for this fork. Use the published deployment branch and an accepted 1214 image."
+}

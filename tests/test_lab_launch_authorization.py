@@ -58,7 +58,7 @@ class LabLaunchAuthorizationTest(unittest.TestCase):
         self.assertIn("not authorized for launch", self.output.getvalue())
 
     def test_checked_out_policy_after_a_sync_precedes_a_memory_snapshot(self):
-        arm = self.config
+        arm = 'experiments/2026-12-18-1214-attention/qualification/cluster.json'
         steps = [{"kind": "gpu_clocks", "lock": None}, {"kind": "sync"},
                  {"kind": "boot", "config": arm, "label": "arm", "memory_out": "unused"}]
         # Do not validate the future revision against the recipe on the old one.

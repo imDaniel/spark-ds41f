@@ -33,6 +33,8 @@ ENGINE = [
     "tests/v1/worker/test_gpu_model_runner_v2_cudagraph_profiling.py",
 ]
 PACKAGE = [
+    "tests/v1/core/test_idle_burst_coalesce.py",
+    "tests/kernels/quantization/test_deepseek_v41_block_scale_words.py",
     "tests/parser/engine/test_deepseek_v41_dsml_provenance.py",
     "tests/parser/engine/test_token_id_scanner_provenance.py",
     "tests/parser/test_deepseek_v41_structural_closers.py",

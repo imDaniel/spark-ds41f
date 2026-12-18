@@ -149,6 +149,30 @@
         "experiments/2026-12-18-1214-attention/vllm/0506-engine-moe-default.patch"
       ],
       "change": "Resolve the KernelConfig factory when creating EngineArgs from Python. Keep explicit MoE backend choices."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0507-burst-wire-contract.patch"
+      ],
+      "change": "Run all burst coalescer fixtures through EngineCoreRequest and its cache-salt contract."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0508-fused-scale-bounds.patch"
+      ],
+      "change": "Require exact packed-grid bounds on the fourth WO-A scale-word load as well as the three partial-tile paths."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0507-scheduler-completion-and-encoder.patch"
+      ],
+      "change": "Restore final prefix publication, empty draft accounting, encoder eviction ownership and forward progress from the canonical scheduler."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0509-prompt-logprobs-warmups.patch"
+      ],
+      "change": "Register prompt-logprob kernels on the Spark TileLang provider only, so the canonical worker can load the offline OPT checkpoint."
     }
   ]
 }

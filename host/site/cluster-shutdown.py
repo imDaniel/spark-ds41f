@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Fixed four-node 1126 power coordinator. No power action without --execute.
+"""Fixed four-node 1214 power coordinator. No power action without --execute.
 
 Installed root-owned; sudo permits spark-monitor to run only fixed modes AS admin.
 No command-line host, command, profile, unit or executable override is accepted.
@@ -24,8 +24,8 @@ import uuid
 POLICY = Path('/etc/ai-cluster/cluster-power.json')
 STATE = Path('/var/lib/ai-cluster/cluster-power')
 HOME = Path('/home/admin')
-SERVICE_POLICY = Path('/etc/ai-cluster/services/deepseek-1017-attention-1022.json')
-PROFILE = 'config/cluster.json'
+SERVICE_POLICY = Path('/etc/ai-cluster/services/deepseek-1214-attention.json')
+PROFILE = 'config/attention-1214.json'
 NODES = (1, 2, 3, 4)
 WORKERS = (2, 3, 4)
 EXPECTED_HOSTS = {1: 'fusionxparkgb10-e4d3', 2: 'fusionxparkgb10-e70f',
@@ -39,7 +39,7 @@ SNAPSHOT = r'''import json,os,subprocess,sys
 name=sys.argv[1]
 r={'hostname':os.uname().nodename}
 p=subprocess.run(['/usr/bin/docker','inspect',name],text=True,capture_output=True)
-if p.returncode:raise SystemExit('Expected deepseek-1126 container is missing')
+if p.returncode:raise SystemExit('Expected 1214 Attention container is missing')
 d=json.loads(p.stdout)[0]
 r.update(state=d['State'],id=d['Id'],image=d['Image'],command=d['Config']['Cmd'],restart_count=d['RestartCount'])
 p=subprocess.run(['/usr/bin/systemctl','is-active',name+'-memguard.service'],text=True,capture_output=True)
@@ -123,11 +123,11 @@ def validate_snapshot(node, row, image, stopped=False):
     cmd = row['command']
     for flag in ('--nnodes', '--tensor-parallel-size'):
         if flag not in cmd or cmd[cmd.index(flag) + 1] != '4':
-            raise RuntimeError('Expected four-node TP4 1126 shape on Spark0' + str(node))
+            raise RuntimeError('Expected four-node TP4 1214 shape on Spark0' + str(node))
     if row['state'].get('Paused') or row['state'].get('Restarting'):
         raise RuntimeError('Engine has ambiguous state on Spark0' + str(node))
     if stopped and (row['state']['Running'] or row['memguard'] == 'active'):
-        raise RuntimeError('1126/guard did not stop on Spark0' + str(node))
+        raise RuntimeError('1214/guard did not stop on Spark0' + str(node))
 
 
 def inspect_fleet(executor, stopped=False):
@@ -147,7 +147,7 @@ def plan(executor):
     rows = inspect_fleet(executor)
     text = executor.run(1, stop_args(executor), timeout=40)
     if '--apply would refuse:' in text:
-        raise RuntimeError('Original 1126 coordinator refused this stop plan')
+        raise RuntimeError('1214 coordinator refused this stop plan')
     lines = {line.strip() for line in text.splitlines()}
     for n in NODES:
         if f'spark0{n}: stop exact container {executor.container} and stop its memguard' not in lines:
@@ -160,7 +160,7 @@ def plan(executor):
 def execute(executor, report):
     """Stop and verify EVERY rank before queuing ANY poweroff; head queued LAST."""
     unit = 'ai-cluster-poweroff-' + uuid.uuid4().hex
-    report.update(unit=unit, phase='stopping-1126', started_utc=utc(), queued=[], rollback_errors=[])
+    report.update(unit=unit, phase='stopping-1214', started_utc=utc(), queued=[], rollback_errors=[])
     try:
         report['stop_output'] = executor.run(1, stop_args(executor, apply=True), timeout=160)
         report['stopped_fleet'] = inspect_fleet(executor, stopped=True)
@@ -200,7 +200,7 @@ def execute(executor, report):
         if not executor.timer_active(1, unit):
             raise RuntimeError('Head timer did not arm')
         report.update(passed=True, phase='scheduled', scheduled_utc=utc(),
-                      message='1126 stopped and verified; Spark02-04 shutdown scheduled before Spark01.')
+                      message='1214 stopped and verified. Spark02-04 shutdown scheduled before Spark01.')
         return report
     except BaseException as e:
         def cancel(n):
@@ -249,7 +249,10 @@ def validate_installation():
     if str(SERVICE_POLICY) not in policy['pinned_files']:
         raise RuntimeError('Cluster power policy does not pin the serving policy')
     service = json.loads(SERVICE_POLICY.read_text())
-    if service['cluster_config'] != PROFILE or str(Path(service['repository']) / PROFILE) not in policy['pinned_files']:
+    if (service.get('schema_version') != 2 or service.get('container') != 'ds41f-1214-attention'
+            or service.get('baseline') != '2026-12-14-spark-ds41f-1214'
+            or service.get('cluster_config') != PROFILE
+            or str(Path(service['repository']) / PROFILE) not in policy['pinned_files']):
         raise RuntimeError('Cluster power policy does not pin the selected service recipe')
     key = HOME / '.ssh/ai-cluster_ed25519'
     if not key.is_file() or key.stat().st_mode & 0o077:
@@ -286,7 +289,7 @@ def main(argv=None):
         report = plan(executor)
         report['job_id'] = uuid.uuid4().hex
         owned = {'holder': 'sparkdash-cluster-shutdown', 'since': utc(), 'heartbeat': utc(),
-                 'expected_end': None, 'rule': 'Coordinated four-rank 1126 stop and shutdown scheduling'}
+                 'expected_end': None, 'rule': 'Coordinated four-rank 1214 stop and shutdown scheduling'}
         with hold.open('x') as f:
             json.dump(owned, f)
         try:

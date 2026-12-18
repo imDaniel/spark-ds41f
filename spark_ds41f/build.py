@@ -1646,21 +1646,22 @@ def run_memory_guarded(command: list[str], reserve_gib: float) -> float:
 # GPU from serving, and a start that must not run beside another engine, recognise every such
 # name, whatever the profile at hand calls its own.
 SERVING_CONTAINER = "spark-ds41f"
-SERVING_NAMES = (
-    SERVING_CONTAINER, "ds41f-1126-attention", "ds41f-1126-attention-fixes",
-    "ds41f-1214-attention", "x4-serving-1214",
-)
+# Detection alone. A conflicting name must never select a launch profile.
+SERVING_NAMES = (SERVING_CONTAINER, "x4-serving-1214")
+ATTENTION_CONTAINER = r"ds41f-[0-9]{4}-attention(-fixes)?"
 LEGACY_SERVING_PREFIX = "dsv41-"
 
 
 def serving_container(name: str, cluster: dict) -> bool:
-    return name == cluster["container"]["name"] or name in SERVING_NAMES or name.startswith(LEGACY_SERVING_PREFIX)
+    return (name == cluster["container"]["name"] or name in SERVING_NAMES
+            or re.fullmatch(ATTENTION_CONTAINER, name) is not None or name.startswith(LEGACY_SERVING_PREFIX))
 
 
 def serving_filters(cluster: dict) -> list[str]:
     """``docker ps`` filters matching every serving container's name (filters on one key are ORed)."""
     names = dict.fromkeys((cluster["container"]["name"], *SERVING_NAMES))
-    patterns = [f"^{name}$" for name in names] + [f"^{LEGACY_SERVING_PREFIX}"]
+    patterns = ["^" + re.escape(name).replace(r"\-", "-") + "$" for name in names]
+    patterns.extend([f"^{ATTENTION_CONTAINER}$", f"^{LEGACY_SERVING_PREFIX}"])
     return [part for pattern in patterns for part in ("--filter", f"name={pattern}")]
 
 
@@ -1709,6 +1710,9 @@ def command_build_image(args: argparse.Namespace) -> int:
         raise SystemExit("--max-compile-jobs must be a positive integer")
     require_named_profile(args)
     cluster, _, upstreams = configuration(args)
+    if getattr(args, "apply", False):
+        require_current_deployment(cluster, getattr(args, "tag", None) or "")
+        require_current_deployment(upstreams)
     inputs = build_inputs(upstreams)
     directory = build_directory(inputs)
     problems = arm_source_problems(cluster, upstreams, read_json(upstreams["source_manifest"]))
@@ -1844,6 +1848,7 @@ def command_build_image(args: argparse.Namespace) -> int:
 
 def command_build_smoke(args: argparse.Namespace) -> int:
     cluster, _, upstreams = configuration(args)
+    require_current_deployment(cluster, args.image or "")
     smoke_image(cluster, args.image or cluster["container"]["image"], smoke_script(upstreams))
     return 0
 
@@ -1852,6 +1857,7 @@ def command_build_distribute(args: argparse.Namespace) -> int:
     require_named_profile(args)
     cluster, nodes, _ = configuration(args)
     tag = getattr(args, "tag", None) or cluster["container"]["image"]
+    require_current_deployment(cluster, tag)
     if not args.apply:
         aliases = local_host_aliases()
         for node in image_transfer_order(nodes, nodes["nodes"]):

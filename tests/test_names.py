@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -84,23 +85,25 @@ class ServingContainerTest(unittest.TestCase):
     def test_every_serving_name_is_recognised_whatever_the_profile_calls_its_own(self) -> None:
         for cluster in (self.OLD, self.NEW):
             for name in ("spark-ds41f", "dsv41-karmic-kraken", "dsv41-other",
-                         "ds41f-1214-attention", "x4-serving-1214"):
+                         "ds41f-1214-attention", "x4-serving-1214",
+                         "ds41f-1126-attention", "ds41f-1126-attention-fixes"):
                 self.assertTrue(spark.serving_container(name, cluster), (name, cluster))
             for name in ("spark-ds41f-pre-1760000000-x", "tilelang-build", "dsv4-other"):
                 self.assertFalse(spark.serving_container(name, cluster), (name, cluster))
         self.assertTrue(spark.serving_container("custom", {"container": {"name": "custom"}}))
 
     def test_docker_filters_name_every_serving_container(self) -> None:
-        self.assertEqual(spark.serving_filters(self.NEW),
-                         ["--filter", "name=^spark-ds41f$", "--filter", "name=^ds41f-1126-attention$",
-                          "--filter", "name=^ds41f-1126-attention-fixes$",
-                          "--filter", "name=^ds41f-1214-attention$",
-                          "--filter", "name=^x4-serving-1214$", "--filter", "name=^dsv41-"])
-        self.assertEqual(spark.serving_filters(self.OLD),
-                         ["--filter", "name=^dsv41-karmic-kraken$", "--filter", "name=^spark-ds41f$",
-                          "--filter", "name=^ds41f-1126-attention$", "--filter", "name=^ds41f-1126-attention-fixes$",
-                          "--filter", "name=^ds41f-1214-attention$",
-                          "--filter", "name=^x4-serving-1214$", "--filter", "name=^dsv41-"])
+        for profile in (self.OLD, self.NEW, {"container": {"name": "a.b"}}):
+            flags = spark.serving_filters(profile)
+            self.assertEqual(set(flags[::2]), {"--filter"})
+            self.assertTrue(all(f.startswith("name=") for f in flags[1::2]))
+            for name in ("ds41f-1126-attention", "ds41f-1126-attention-fixes",
+                         "ds41f-1214-attention", "x4-serving-1214", "spark-ds41f",
+                         "dsv41-other", "a.b", "axb", "tilelang-build",
+                         "ds41f-1214-attention-pre-1234", "ds41f-1214-attention-extra"):
+                patterns = [f.removeprefix("name=") for f in flags[1::2]]
+                self.assertEqual(any(re.search(regex, name) for regex in patterns),
+                                 spark.serving_container(name, profile), name)
 
     def test_a_build_refuses_either_service(self) -> None:
         for running in ("spark-ds41f\n", "dsv41-karmic-kraken\n"):

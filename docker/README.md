@@ -17,8 +17,7 @@ selected `upstreams.lock.json` and patch series:
   SM121 against CUTLASS headers, rebuild NCCL `2.30.7`, and layer TileLang,
   TileKernels, and `sparknet`.
 
-Release images are tagged `spark-ds41f:<release>` (for example `spark-ds41f:1209`,
-`spark-ds41f:1126`), and release candidates are tagged `spark-ds41f:candidate-<N>`
+Release images are tagged `spark-ds41f:<release>` (currently `spark-ds41f:1214`), and release candidates are tagged `spark-ds41f:candidate-<N>`
 (for example `spark-ds41f:candidate-81`). Historical pre-`1025` tags stay as built.
 
 ```sh
