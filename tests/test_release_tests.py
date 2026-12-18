@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +58,21 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("tests/entrypoints/serve/utils/test_api_utils.py",
                       mirrors("vllm/entrypoints/serve/utils/api_utils.py"))
         self.assertEqual(mirrors("README.md"), set())
+
+    def test_monolithic_selection_only_applies_to_the_pre_split_base(self):
+        legacy = "tests/kernels/test_b12x.py"
+        shared = "tests/models/test_deepseek_v41.py"
+        changed = "tests/test_new.py"
+        mirror = "tests/v1/core/test_scheduler.py"
+        package = "packages/spark_ds41/tests/test_weightless.py"
+        diff = f"vllm/v1/core/sched/scheduler.py\n{changed}\n"
+        with patch.object(release_tests, "git", return_value=diff), patch.object(
+                release_tests, "test_files", return_value=[legacy, shared, changed, mirror]):
+            old = release_tests.candidates("repo", release_tests.MONOLITHIC_BASE, "head")
+            current = release_tests.candidates("repo", "f07ca06331e1", "head")
+        self.assertEqual(set(old), {legacy, shared, changed})
+        self.assertNotIn(legacy, current)
+        self.assertTrue({shared, changed, mirror, package}.issubset(current))
 
     def test_package_test_files_discovered_under_spark_ds41(self):
         pkg_files = release_tests.package_test_files()

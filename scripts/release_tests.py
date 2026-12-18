@@ -39,6 +39,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 CONFIG = ROOT / "config/release-tests.json"
 PACKAGE_TESTS = ROOT / "packages/spark_ds41/tests"
+# The 1022 and 1126 manifests predate the extracted package. Their B12X
+# implementations and tests were part of a single vLLM checkout.
+MONOLITHIC_BASE = "19f2c20ed4d64ae22bd009ceacadd85e2a81e354"
 STACK = re.compile(
     r"v4_1|v41|ds41|deepseek_v4|tilelang|engram|dspark|dflash|test_ced|_ced_|"
     r"startup_rendezvous|prepare_kernels|jit_monitor|sparknet|roce_|_roce",
@@ -105,11 +108,17 @@ def candidates(repo: str, base: str, head: str, pkg_tests: Path | None = PACKAGE
     """Each selected test file at HEAD (and in packages/spark_ds41/tests) with selection reasons."""
     changed = set(git(repo, "diff", "--name-only", "--diff-filter=AMR", base, head).split())
     seam_mirrors: set[str] = set()
-    for mod in changed:
-        seam_mirrors.update(seam_mirror_candidates(mod))
+    monolithic = base == MONOLITHIC_BASE
+    if monolithic:
+        # Preserve the published selection policy on that exact source only.
+        pkg_tests = None
+    else:
+        for mod in changed:
+            seam_mirrors.update(seam_mirror_candidates(mod))
     files: dict[str, list[str]] = {}
     for path in test_files(repo, head):
-        reasons = (["stack"] if STACK.search(path) else []) + (
+        is_stack = STACK.search(path) or (monolithic and "b12x" in path.lower())
+        reasons = (["stack"] if is_stack else []) + (
             ["changed by the series"] if path in changed else []) + (
             ["covers modified vllm module"] if path in seam_mirrors else [])
         if reasons:
@@ -166,6 +175,8 @@ def available_test_files(repo: str, head: str, pkg_tests: Path | None = PACKAGE_
 def check(repo: str, base: str, head: str, config_path: str = str(CONFIG),
           pkg_tests: Path | None = PACKAGE_TESTS) -> int:
     config = load_config(config_path)
+    if base == MONOLITHIC_BASE:
+        pkg_tests = None
     selected = candidates(repo, base, head, pkg_tests=pkg_tests)
     at_head = available_test_files(repo, head, pkg_tests=pkg_tests)
     problems = []
