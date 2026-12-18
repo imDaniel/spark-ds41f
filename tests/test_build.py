@@ -22,10 +22,10 @@ import spark_ds41f as spark
 class BuildDirectoryTest(unittest.TestCase):
     def setUp(self) -> None:
         self.inputs = spark.build_inputs(spark.read_json("releases/spark-ds41f-1107/upstreams.lock.json"))
-        self.promoted_inputs = spark.build_inputs(spark.read_json("releases/spark-ds41f-1126/upstreams.lock.json"))
+        self.promoted_inputs = spark.build_inputs(spark.read_json("upstreams.lock.json"))
 
     def test_inputs_come_from_the_lock_and_source_manifest(self) -> None:
-        for lock_path in ("releases/spark-ds41f-1107/upstreams.lock.json", "releases/spark-ds41f-1126/upstreams.lock.json"):
+        for lock_path in ("releases/spark-ds41f-1107/upstreams.lock.json", "upstreams.lock.json"):
             upstreams = spark.read_json(lock_path)
             manifest = spark.read_json(upstreams["source_manifest"])
             inputs = spark.build_inputs(upstreams)
@@ -85,7 +85,7 @@ class TileLangCoreBuildTest(unittest.TestCase):
     with only active upstream projects, contexts, stages and labels."""
 
     def setUp(self) -> None:
-        self.lock = spark.read_json("releases/spark-ds41f-1214/upstreams.lock.json")
+        self.lock = spark.read_json("upstreams.lock.json")
 
     def plan(self, lock: dict, max_compile_jobs=None) -> str:
         import argparse
@@ -94,7 +94,7 @@ class TileLangCoreBuildTest(unittest.TestCase):
         from unittest import mock
 
         output = io.StringIO()
-        cluster = spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-ring")
+        cluster = spark.read_cluster("config/cluster.json", "tp4-ring")
         with mock.patch.object(spark, "configuration", return_value=(cluster, None, lock)), \
                 mock.patch.object(spark, "build_problems", return_value=[]), \
                 mock.patch.object(spark, "repository_dirty", return_value=""), \
@@ -286,7 +286,7 @@ class CudaToolkitTest(unittest.TestCase):
         lock_1126 = spark.build_inputs(spark.read_json("releases/spark-ds41f-1126/upstreams.lock.json"))
         self.assertEqual(spark.tilelang_base_stage(lock_1126), "runtime-core-cuda-13-5")
         self.assertEqual(spark.cuda_stages(lock_1126), ("cuda-13-5", "runtime-core-cuda-13-5"))
-        promoted = spark.build_inputs(spark.read_json("releases/spark-ds41f-1214/upstreams.lock.json"))
+        promoted = spark.build_inputs(spark.read_json("upstreams.lock.json"))
         self.assertEqual(spark.tilelang_base_stage(promoted), "runtime-core-canonical")
         self.assertIsNone(spark.cuda_stages(promoted))
 

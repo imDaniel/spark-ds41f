@@ -61,7 +61,7 @@ class KernelBackendTest(unittest.TestCase):
         for shape in ("tp3-triangle", "tp3-triangle-4k"):
             with self.subTest(shape=shape):
                 cluster = spark.read_cluster("config/cluster.json", shape)
-                self.assertEqual(spark.read_json(cluster.get("upstreams_config", "upstreams.lock.json")), lock)
+                self.assertNotIn("upstreams_config", cluster)
                 self.assertEqual(cluster["promoted_baseline"], lock["generated_from_baseline"])
                 cluster["distributed"]["master_addr"] = self.candidate["distributed"]["master_addr"]
                 self.assertEqual(cluster["kernel_backend"], "tilelang")
@@ -77,8 +77,8 @@ class KernelBackendTest(unittest.TestCase):
         lock = spark.read_json("upstreams.lock.json")
         nodes = spark.read_json("config/examples/nodes-ring4.json")
         cluster = spark.read_cluster("config/cluster.json", "tp4-ring")
-        self.assertEqual(cluster["nodes_config"], "config/nodes-1022-attention.local.json")
-        self.assertEqual(spark.read_json(cluster.get("upstreams_config", "upstreams.lock.json")), lock)
+        self.assertEqual(cluster["nodes_config"], "config/nodes-ring4.local.json")
+        self.assertNotIn("upstreams_config", cluster)
         self.assertEqual(cluster["promoted_baseline"], lock["generated_from_baseline"])
         cluster["distributed"]["master_addr"] = next(n for n in nodes["nodes"] if n.get("head"))["management_ip"]
         self.assertEqual(cluster["kernel_backend"], "tilelang")
@@ -302,14 +302,14 @@ class KernelBackendTest(unittest.TestCase):
     def test_smoke_imports_tilelang_and_the_capability_module(self):
         _, lock, manifest, patch = self.ready()
         with patch:
-            script = spark.smoke_script(spark.read_json(
-                "releases/spark-ds41f-1214/upstreams.lock.json"))
+            script = spark.smoke_script(lock)
             compile(script, "smoke", "exec")
             for expected in ("import spark_ds41\n", "import spark_ds41.tilelang",
                              "import tilelang\n"):
                 self.assertIn(expected, script)
             self.assertNotIn("tile_kernels", script)
             legacy_lock = copy.deepcopy(lock)
+            legacy_lock["sources"].pop("spark_ds41", None)
             legacy_script = spark.smoke_script(legacy_lock)
             compile(legacy_script, "smoke", "exec")
             self.assertTrue(legacy_script.startswith(spark.SMOKE_SCRIPT))

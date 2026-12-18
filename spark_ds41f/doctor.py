@@ -2187,7 +2187,7 @@ def _run_node_hf_download(
     assert hf_args and hf_args[0] == "hf"
     subargs = shlex.join(hf_args[1:])
     hf_cache = host_path(cluster, "{home}/.cache/huggingface")
-    image = cluster.get("container", {}).get("image", "spark-ds41f:1209")
+    image = cluster.get("container", {}).get("image") or read_json(DEFAULT_CLUSTER_CONFIG)["container"]["image"]
     script = (
         "set -euo pipefail\n"
         f"mkdir -p {shlex.quote(hf_cache)}\n"
@@ -2202,7 +2202,7 @@ def _run_node_hf_download(
         "fi\n"
         f"if docker image inspect {shlex.quote(image)} >/dev/null 2>&1; then\n"
         '  tok_args=()\n'
-        '  if [ -n "${HF_TOKEN:-}" ]; then tok_args=(-e "HF_TOKEN=$HF_TOKEN"); fi\n'
+        '  if [ -n "${HF_TOKEN:-}" ]; then tok_args=(-e HF_TOKEN); fi\n'
         '  exec docker run --rm --pull=never -u "$(id -u):$(id -g)" "${tok_args[@]}" '
         f"-e HF_HOME=/hf-cache -v {shlex.quote(hf_cache)}:/hf-cache "
         f"--entrypoint hf {shlex.quote(image)} {subargs}\n"

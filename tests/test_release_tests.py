@@ -140,16 +140,16 @@ class BundleTest(unittest.TestCase):
             self.assertTrue((bundle / "deepseek_models.py").is_file())
         mounts = dict((destination, source) for source, destination in candidate["mounts"])
         self.assertEqual(mounts["/b/deepseek_models.py"], "deepseek_models.py")
-        self.assertEqual(mounts["/models"], profile["snapshot"].replace("{home}", "~"))
-        self.assertEqual(candidate["env"]["DS41F_SNAPSHOT"], "/models")
+        self.assertEqual(mounts["/hub"], profile["hub"].replace("{home}", "~"))
+        self.assertEqual(candidate["env"]["DS41F_SNAPSHOT"], f"/hub/{profile['snapshot']}")
         self.assertIn("deepseek_models", runner.pytest.__code__.co_consts)
 
 
 class DeepseekModelsTest(unittest.TestCase):
     def snapshot(self, root: Path) -> Path:
         """A hub entry like the served one: snapshot files linking into blobs."""
-        repo = root / "models--deepseek-ai--DeepSeek-V4.1-Flash-1017"
-        snapshot = repo / "snapshots" / "1bae0e10"
+        repo = root / "models--deepseek-ai--DeepSeek-V4.1-Flash-1214"
+        snapshot = repo / "snapshots" / "8108c1f4"
         (repo / "blobs").mkdir(parents=True)
         snapshot.mkdir(parents=True)
         for name in ("config.json", "tokenizer.json", "tokenizer_config.json",
@@ -164,15 +164,13 @@ class DeepseekModelsTest(unittest.TestCase):
             cache = Path(directory) / "overlay"
             deepseek_models.build_cache(snapshot, cache)
             for repo in deepseek_models.STAND_INS:
-                if repo == "deepseek-ai/DeepSeek-V4.1-Flash-1017":
-                    continue
                 root = deepseek_models.repo_dir(cache, repo)
-                self.assertEqual((root / "refs" / "main").read_text(), "1bae0e10")
-                files = sorted(p.name for p in (root / "snapshots" / "1bae0e10").iterdir())
+                self.assertEqual((root / "refs" / "main").read_text(), "8108c1f4")
+                files = sorted(p.name for p in (root / "snapshots" / "8108c1f4").iterdir())
                 self.assertEqual(files, sorted(deepseek_models.STAND_IN_FILES), repo)
-                self.assertEqual((root / "snapshots" / "1bae0e10" / "tokenizer.json").read_text(),
+                self.assertEqual((root / "snapshots" / "8108c1f4" / "tokenizer.json").read_text(),
                                  "tokenizer.json")
-            served = deepseek_models.repo_dir(cache, deepseek_models.REPO) / "snapshots" / "1bae0e10"
+            served = deepseek_models.repo_dir(cache, deepseek_models.REPO) / "snapshots" / "8108c1f4"
             self.assertEqual(len(list(served.iterdir())), 5)
             self.assertEqual((served / "model-00001-of-00048.safetensors").read_text(),
                              "model-00001-of-00048.safetensors")
@@ -199,28 +197,33 @@ class DeepseekModelsTest(unittest.TestCase):
         self.assertIsNone(refusal("AssertionError: assert 2 == 3"))
 
     def test_snapshot_is_found_in_the_hub_cache_or_named(self):
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
-            snapshot = self.snapshot(Path(directory) / "hub")
-            saved = {name: os.environ.pop(name, None) for name in ("DS41F_SNAPSHOT", "HF_HUB_CACHE")}
-            try:
-                os.environ["HF_HUB_CACHE"] = str(Path(directory) / "hub")
+            hub = Path(directory) / "hub"
+            old = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+            archive = deepseek_models.repo_dir(hub, old) / "snapshots" / "1bae0e10"
+            archive.mkdir(parents=True)
+            (archive / "config.json").write_text("{}")
+            with patch.dict(os.environ, HF_HUB_CACHE=str(hub), HF_HOME=directory, HOME=directory):
+                os.environ.pop("DS41F_SNAPSHOT", None)
+                self.assertIsNone(deepseek_models.find_snapshot())
+                snapshot = self.snapshot(hub)
                 self.assertEqual(deepseek_models.find_snapshot(), snapshot)
-                os.environ["DS41F_SNAPSHOT"] = str(Path(directory) / "missing")
+                os.environ["DS41F_SNAPSHOT"] = str(hub / "missing")
                 self.assertIsNone(deepseek_models.find_snapshot())
                 os.environ["DS41F_SNAPSHOT"] = str(snapshot)
                 self.assertEqual(deepseek_models.find_snapshot(), snapshot)
-                # When 1214 is also present alongside 1017, find_snapshot() prefers 1214.
-                repo_1214 = Path(directory) / "hub" / "models--deepseek-ai--DeepSeek-V4.1-Flash-1214"
-                snap_1214 = repo_1214 / "snapshots" / "8108c1f4"
-                snap_1214.mkdir(parents=True)
-                (snap_1214 / "config.json").write_text("{}")
-                os.environ.pop("DS41F_SNAPSHOT", None)
-                self.assertEqual(deepseek_models.find_snapshot(), snap_1214)
-            finally:
-                for name, value in saved.items():
-                    os.environ.pop(name, None)
-                    if value is not None:
-                        os.environ[name] = value
+                os.environ["DS41F_SNAPSHOT"] = str(archive)
+                self.assertEqual(deepseek_models.find_snapshot(), archive)
+                cache = Path(directory) / "cache"
+                deepseek_models.build_cache(archive, cache)
+                self.assertFalse(deepseek_models.repo_dir(cache, deepseek_models.REPO).exists())
+                self.assertTrue(deepseek_models.repo_dir(cache, old).is_dir())
+                other = snapshot.parent / "another"
+                other.mkdir()
+                (other / "config.json").write_text("{}")
+                os.environ.pop("DS41F_SNAPSHOT")
+                self.assertIsNone(deepseek_models.find_snapshot())
 
 
 class OfflineSkipTest(unittest.TestCase):

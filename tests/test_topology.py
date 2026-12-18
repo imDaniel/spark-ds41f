@@ -25,7 +25,7 @@ PRE_SPARKNET_BASE = "experiments/2026-10-05-tilelang-r6/r5p/cluster-64k.json"
 class TopologyTest(unittest.TestCase):
     def setUp(self):
         # The recipe's triangle (sparknet's oneshot-direct) is the base the tooling generates from.
-        self.base = spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp3-triangle")
+        self.base = spark.read_cluster("config/cluster.json", "tp3-triangle")
         # This fixture is a triangle even on a host configured for another shape.
         self.three = spark.read_json("config/nodes.example.json")
         head = next(node for node in self.three["nodes"] if node.get("head"))
@@ -321,7 +321,10 @@ class TopologyTest(unittest.TestCase):
 
     def test_former_repository_url_names_the_renamed_repository(self):
         current = "https://github.com/christopherowen/spark-ds41f.git"
-        self.assertEqual(self.base["deployment"]["repository"], current)
+        self.assertEqual(self.base["deployment"]["repository"], "https://github.com/imDaniel/spark-ds41f.git")
+        self.assertEqual(self.base["deployment"]["branch"], "homelab/main")
+        self.assertNotEqual(spark.normalized_repository_url(self.base["deployment"]["repository"]),
+                            spark.normalized_repository_url(current))
         for former in ("https://github.com/christopherowen/spark3-vllm-ds41f",
                        "https://github.com/christopherowen/spark3-vllm-ds41f.git/"):
             self.assertEqual(spark.normalized_repository_url(former),
@@ -341,7 +344,7 @@ class TopologyTest(unittest.TestCase):
 
 
     def test_two_node_switched_and_direct_topologies_are_valid(self):
-        switched = spark.read_cluster("releases/spark-ds41f-1126/cluster.json", "tp3-switched")
+        switched = spark.read_cluster("config/cluster.json", "tp3-switched")
         two_switched = spark.read_json("config/examples/nodes-switched.json")
         two_switched["nodes"] = [copy.deepcopy(n) for n in two_switched["nodes"][:2]]
         switched["distributed"]["master_addr"] = two_switched["nodes"][0]["management_ip"]

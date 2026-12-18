@@ -64,7 +64,7 @@ class ModelSnapshotTests(unittest.TestCase):
     """The pinned snapshot is checked before a start, by name and size only."""
 
     def setUp(self):
-        self.cluster = spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-ring")
+        self.cluster = spark.read_cluster("config/cluster.json", "tp4-ring")
         self.cluster["host"]["home"] = "/home/u"
         self.nodes = {"ssh_user": "u", "nodes": [{"name": "dgx2", "rank": 1, "head": False}]}
 

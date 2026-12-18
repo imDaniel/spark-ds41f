@@ -14,9 +14,9 @@
     },
     "container": {
       "name": "ds41f-1214-attention",
-      "image": "ds41f-1214-attention:970e85ad5c-be45011974",
+      "image": "ds41f-1214-attention:e8e38ba5ad-be45011974",
       "expected_labels": {
-        "local.spark-ds41f.vllm.tree": "970e85ad5cdf3e5a408e1b54ac55c37a6ea7b317",
+        "local.spark-ds41f.vllm.tree": "e8e38ba5ad71cea68688cbef2bc7a5b2e5c330e0",
         "local.spark-ds41f.spark_ds41.tree": "be45011974e6df8a6dc5b09a1851c174c8dc55e52746b43484244bd22571200c"
       },
       "mounts": [

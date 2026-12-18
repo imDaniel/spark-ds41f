@@ -4,7 +4,7 @@
   "vllm": {
     "base_revision": "f07ca06331e194be6b7ef56504f38a0f258535ee",
     "patch_series": "experiments/2026-12-18-1214-attention/vllm/series",
-    "verification": "Clean replay of the 24 candidate-83 seams and six downstream patches against canonical f07ca06331e1. Verified the intermediate 1214 head and the full Git tree.",
+    "verification": "Clean replay of the 24 candidate-83 seams and seven downstream patches against canonical f07ca06331e1. Verified the intermediate 1214 head and the full Git tree.",
     "capabilities": [
       "packed-bf16-lm-head",
       "streamed-vocabulary-weights",
@@ -175,10 +175,10 @@
       "attention-kv-isolation",
       "bounded-prefill-tp4"
     ],
-    "patch_head": "cb79026082ed24bf026e63fc960655a3ca08111b",
-    "expected_tree": "970e85ad5cdf3e5a408e1b54ac55c37a6ea7b317",
-    "patchset_sha256": "bf00a6a8e0e58d28b40037dce5f77279b6b369a3974c776d40a2d47fb8f4616e",
-    "patch_count": 30
+    "patch_head": "b888b9ffbbfd6ea26319db3a17a5f0a671088231",
+    "expected_tree": "e8e38ba5ad71cea68688cbef2bc7a5b2e5c330e0",
+    "patchset_sha256": "0f77086eb5af58d2fadc5d62689c163fca195319910e36502baeae60b6d4d338",
+    "patch_count": 31
   },
   "nccl": {
     "base_revision": "12df1a11afad322be5a204a2db890161cbf8131d",

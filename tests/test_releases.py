@@ -1,4 +1,4 @@
-"""Each release's frozen recipe is what it qualified; production follows the site's releases.
+"""Each release's frozen recipe is what it qualified; the fork tracks the latest release.
 
 A promotion adds ``releases/<name>/`` (the recipe and its lock, never edited afterwards) and a
 baseline manifest naming them, the arm each shape qualified on, and any change made to the
@@ -84,15 +84,16 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn(manifest["benchmark_reference"], references, name)
 
     def test_production_is_the_newest_release(self):
-        """Site production follows its own qualified release, independent of imported upstream releases."""
+        """Use the latest upstream runtime and source lock, deployed from the fork."""
         production = load("config/cluster.json")
         manifest = self.releases[production["promoted_baseline"]]
-        site_releases = {name: release for name, release in self.releases.items()
-                         if release.get("site_release") is True}
-        self.assertIn(production["promoted_baseline"], site_releases)
-        self.assertEqual(max(site_releases, key=lambda n: site_releases[n]["captured_at"]),
+        upstream = {name: release for name, release in self.releases.items()
+                    if not release.get("site_release")}
+        self.assertEqual(max(upstream, key=lambda name: upstream[name]["captured_at"]),
                          production["promoted_baseline"])
         frozen = load(manifest["recipe"])
+        frozen["deployment"].update(repository="https://github.com/imDaniel/spark-ds41f.git",
+                                    branch="homelab/main")
         for path in sorted((ROOT / "manifests/runtime-defaults").glob("*.json")):
             change = json.loads(path.read_text())
             self.assertIn(change["baseline"], self.releases)
@@ -126,24 +127,44 @@ class ReleaseTest(unittest.TestCase):
                 frozen["serve_args"].insert(after_index + 1, flag)
         self.assertEqual({k: v for k, v in production.items() if k != "upstreams_config"},
                          {k: v for k, v in frozen.items() if k != "upstreams_config"})
-        self.assertEqual(production["upstreams_config"], frozen["upstreams_config"])
+        self.assertNotIn("upstreams_config", production)
         self.assertEqual(load("upstreams.lock.json"), load(frozen["upstreams_config"]))
 
-    def test_imported_release_date_does_not_choose_site_production(self):
+    def test_local_archives_cannot_select_the_default_runtime(self):
         for release in self.releases.values():
-            if release.get("site_release") is not True:
+            if release.get("site_release"):
                 release["captured_at"] = "99991231T235959Z"
         self.test_production_is_the_newest_release()
 
-    def test_imported_arms_keep_the_upstream_recipe(self):
-        from spark_ds41f.config import IMPORTED_RECIPE_PROFILES
+    def test_historical_input_paths_never_redirect_the_current_recipe(self):
+        # These old inputs ask to unset a removed GLP field or provide obsolete
+        # variables. Reproduce their *original* setting only in this offline test.
+        # The active resolver must read exactly the requested base and reject an
+        # incompatible overlay. It must never silently select a different release.
+        from unittest.mock import patch
+        import spark_ds41f as config
 
-        for path in sorted(IMPORTED_RECIPE_PROFILES):
+        originals = {
+            "experiments/2026-11-03-site-tp4-1030-1017/candidate-arm-4k.json": "1030",
+            "experiments/2026-11-03-site-tp4-1030-1017/candidate-arm-64k.json": "1030",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp2-ring.json": "1120",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp2-socket.json": "1120",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp2-switched.json": "1120",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp3-switched.json": "1120",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp4-switched.json": "1120",
+        }
+        for path, archived in originals.items():
             with self.subTest(profile=path):
                 arm = load(path)
-                base = self.spark.read_cluster("releases/spark-ds41f-1126/cluster.json",
+                base = self.spark.read_cluster(f"releases/spark-ds41f-{archived}/cluster.json",
                                                arm["extends"]["shape"])
-                self.assertEqual(self.spark.read_cluster(path), recipe.overlay(arm, base))
+                replay = recipe.overlay(arm, base)
+                self.assertEqual(replay["container"]["image"], f"spark-ds41f:{archived}")
+                with patch.object(config, "read_json", wraps=config.read_json) as opened:
+                    with self.assertRaisesRegex(SystemExit, "unsets glp|typed feature config conflicts"):
+                        config.read_cluster(path)
+                self.assertEqual({c.args[0] for c in opened.call_args_list},
+                                 {path, "config/cluster.json"})
 
     def test_each_release_follows_the_one_it_names(self):
         for name, manifest in self.releases.items():
@@ -201,8 +222,8 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(reference["schema"], "accepted-matched-performance-reference/1")
             self.assertNotIn(self.releases[name]["benchmark_reference"],
                              {row["path"] for row in data["benchmarks"]})
-        production = load("releases/spark-ds41f-1214/cluster.json")
-        upstreams_lock = load("releases/spark-ds41f-1214/upstreams.lock.json")
+        production = load("config/cluster.json")
+        upstreams_lock = load("upstreams.lock.json")
         self.assertEqual(data["promoted_baseline"], production["promoted_baseline"])
         self.assertEqual(
             [u["patch_count"] for u in data["upstreams"] if u["name"] == "vllm"],

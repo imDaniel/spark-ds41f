@@ -99,7 +99,7 @@ class Attention1214Test(unittest.TestCase):
             series = ROOT / inputs["vllm"]["patch_series"]
             paths = [(series.parent / name).resolve() for name in spark.read_series(series)]
             self.assertEqual(paths[:24], [p.resolve() for p in prefix])
-            self.assertEqual(len(paths), 30)
+            self.assertEqual(len(paths), 31)
             package = inputs["spark_ds41"]
             self.assertEqual(package["patch_count"], 7 if variant else 4)
             self.assertEqual(package["base_tree"], upstream["sources"]["spark_ds41"]["expected_tree"])
@@ -113,6 +113,30 @@ class Attention1214Test(unittest.TestCase):
                               discovered)
                 tuned = "packages/spark_ds41/tests/v1/core/test_tp4_bounded_prefill.py"
                 self.assertEqual(tuned in discovered, bool(variant))
+
+    def test_current_defaults_and_fork_profiles_use_the_same_1214_foundation(self):
+        default = spark.read_json("config/cluster.json")
+        frozen = spark.read_json(f"{UPSTREAM}/cluster.json")
+        self.assertEqual(default["promoted_baseline"], "2026-12-14-spark-ds41f-1214")
+        self.assertEqual(default["deployment"]["branch"], "homelab/main")
+        self.assertEqual(default["model"], "v41-flash-1214")
+        self.assertEqual(default["shapes"], frozen["shapes"])
+        self.assertEqual(len(frozen["shapes"]), 16)
+        self.assertEqual(spark.read_json("upstreams.lock.json"),
+                         spark.read_json(f"{UPSTREAM}/upstreams.lock.json"))
+        for overlay in ("qualification/reference", "qualification/cluster"):
+            arm = spark.read_cluster(f"{ARM}/{overlay}.json")
+            self.assertEqual(arm["promoted_baseline"], default["promoted_baseline"])
+            self.assertIn("1214", arm["model"])
+            self.assertEqual(arm["container"]["name"], "ds41f-1214-attention")
+            self.assertNotIn("glp", arm)
+            source = spark.read_json(arm["upstreams_config"])
+            self.assertEqual(source["generated_from_baseline"], default["promoted_baseline"])
+            self.assertEqual(source["sources"]["model"]["repository"],
+                             "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+            self.assertNotIn("tile_kernels", source["sources"])
+            self.assertEqual(arm["serve_args"][arm["serve_args"].index("--host") + 1],
+                             "127.0.0.1")
 
     def test_qualification_uses_the_tuned_image_and_loopback_only(self):
         cluster = spark.read_cluster(f"{ARM}/qualification/cluster.json")

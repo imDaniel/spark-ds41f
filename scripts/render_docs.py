@@ -608,9 +608,8 @@ def _load_shape_memory(
 
 
 def collect_manifest_data() -> dict[str, Any]:
-    # The published comparison tables describe the imported upstream release.
-    cluster = json.loads((ROOT / "releases/spark-ds41f-1214/cluster.json").read_text())
-    upstreams = json.loads((ROOT / cluster["upstreams_config"]).read_text())
+    cluster = json.loads((ROOT / "config/cluster.json").read_text())
+    upstreams = json.loads((ROOT / "upstreams.lock.json").read_text())
     model_cfg = json.loads((ROOT / "state/config.json").read_text())
     kv_rows = kv_capacity.report(cluster, model_cfg.get("text_config", model_cfg), [])
 
@@ -767,8 +766,8 @@ def collect_manifest_data() -> dict[str, Any]:
         "built_as": promoted_manifest.get("build", {}).get("built_as"),
         "built_utc": promoted_manifest.get("build", {}).get("built_utc"),
         "model_key": cluster["model"],
-        "model_repo": src_id.get("model_repository", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
-        "model_revision": src_id.get("model_revision", "")[:8],
+        "model_repo": src_id.get("model_repository", upstreams["sources"]["model"]["repository"]),
+        "model_revision": src_id.get("model_revision", upstreams["sources"]["model"]["revision"])[:8],
         "served_models": [
             "deepseek-v4.1-flash",
             *(

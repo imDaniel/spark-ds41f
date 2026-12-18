@@ -143,6 +143,12 @@
         "experiments/2026-12-18-1214-attention/spark_ds41/0505-bounded-interleave.patch"
       ],
       "change": "Isolate #1413 WO overlap, the #1418 GEMM change and bounded scheduling in the tuned arm."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0506-engine-moe-default.patch"
+      ],
+      "change": "Resolve the KernelConfig factory when creating EngineArgs from Python. Keep explicit MoE backend choices."
     }
   ]
 }

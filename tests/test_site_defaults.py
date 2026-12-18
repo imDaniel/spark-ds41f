@@ -15,7 +15,7 @@ import spark_ds41f as spark
 
 class NodeHomeTest(unittest.TestCase):
     def test_the_recipe_names_the_variable_not_a_user(self) -> None:
-        self.assertEqual(spark.read_json("releases/spark-ds41f-1126/cluster.json")["host"]["home"], spark.HOME_VARIABLE)
+        self.assertEqual(spark.read_json("config/cluster.json")["host"]["home"], spark.HOME_VARIABLE)
 
     def test_a_written_path_is_kept(self) -> None:
         self.assertEqual(spark.node_home("/srv/spark", "ubuntu"), "/srv/spark")
@@ -36,7 +36,7 @@ class NodeHomeTest(unittest.TestCase):
             self.assertEqual(spark.node_home("$HOME", "ubuntu"), "/home/ubuntu")
 
     def test_checkout_and_mounts_follow_it(self) -> None:
-        cluster = spark.read_cluster("releases/spark-ds41f-1126/cluster.json", "tp3-triangle-4k")
+        cluster = spark.read_cluster("config/cluster.json", "tp3-triangle-4k")
         with patch.object(spark, "node_home", return_value="/home/j0n"):
             self.assertEqual(spark.repository_path(cluster), "/home/j0n/projects/spark-ds41f")
             self.assertEqual(spark.host_path(cluster, "{checkout}/cache"), "/home/j0n/projects/spark-ds41f/cache")
@@ -59,10 +59,10 @@ class LldpdTest(unittest.TestCase):
 
     def test_only_directly_cabled_nodes_are_checked(self) -> None:
         nodes = {"nodes": [{"name": "a"}, {"name": "b"}, {"name": "c"}]}
-        triangle = spark.read_cluster("releases/spark-ds41f-1126/cluster.json", "tp3-triangle-4k")
+        triangle = spark.read_cluster("config/cluster.json", "tp3-triangle-4k")
         self.assertTrue(spark.lldp_cabled(triangle, nodes))
         self.assertFalse(spark.lldp_cabled(triangle, {"nodes": nodes["nodes"][:1]}))
-        switched = spark.read_cluster("releases/spark-ds41f-1126/cluster.json", "tp3-switched")
+        switched = spark.read_cluster("config/cluster.json", "tp3-switched")
         self.assertFalse(spark.lldp_cabled(switched, nodes))
         self.assertEqual(spark.lldpd_warnings("a", {"lldpd": "inactive"}, cabled=False), [])
 

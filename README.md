@@ -1,9 +1,8 @@
 # spark-ds41f
 
-**Fork status.** The release recorded on `homelab/main` is [1126 Attention RC3](experiments/2026-11-28-pr60-tp4/RESULTS.md) with the 1017 weights. The [1214 Attention port](experiments/2026-12-18-1214-attention/README.md) uses new ressl directions and remains an offline experiment with launch disabled. The release overview below describes upstream 1214.
+**Fork baseline.** The default [recipe](config/cluster.json) and [source lock](upstreams.lock.json) use [spark-ds41f-1214](releases/spark-ds41f-1214/). Deployment uses this fork's `homelab/main`. The upstream performance tables below cover the unmodified release.
 
-[Site baseline](manifests/baselines/2026-11-28-homelab-1126-attention-fixes-rc3.json) · [Four-node qualification and matched performance](experiments/2026-11-28-pr60-tp4/RESULTS.md) · [Service controls](docs/site-service.md)
-
+The [TP4 Attention port](experiments/2026-12-18-1214-attention/README.md) adds request-scoped steering with the ressl 1214 directions and a separate 16-slot tuning profile. [Site operation](docs/site-service.md) · [Current state](docs/current-state.md)
 
 **DeepSeek V4.1 Flash on DGX Sparks. No switch required.\***
 

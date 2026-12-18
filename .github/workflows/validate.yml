@@ -30,9 +30,9 @@ jobs:
           for shape in $(python3 -c 'import json; print(*json.load(open("config/cluster.json"))["shapes"])'); do
             bin/spark --shape "$shape" doctor
           done
-      - name: Check the unpromoted 1214 Attention profiles
+      - name: Check the 1214 Attention profiles
         run: |
-          for config in experiments/2026-12-18-1214-attention/{cluster,cluster-tuned,qualification/cluster}.json; do
+          for config in experiments/2026-12-18-1214-attention/{cluster,cluster-tuned,qualification/reference,qualification/cluster}.json; do
             bin/spark --cluster-config "$config" doctor
           done
       - name: Compile helper
@@ -135,7 +135,8 @@ jobs:
           python3 - <<'PY'
           import spark_ds41f as spark
 
-          lock = spark.read_json("upstreams.lock.json")
+          # The old component is absent from the active 1214 build. Replay it only here.
+          lock = spark.read_json("releases/homelab-1126-attention-fixes-rc3/upstreams.lock.json")
           source = lock["sources"]["tile_kernels"]
           record = spark.read_json(lock["source_manifest"])["tile_kernels"]
           if (source["revision"] != record["base_revision"]

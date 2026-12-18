@@ -44,11 +44,11 @@ class BenchAbortCleanupTest(unittest.TestCase):
     def test_aborted_bench_saves_its_report_with_and_without_fan_control(self) -> None:
         for fan_control in (True, False):
             with self.subTest(fan_control=fan_control), tempfile.TemporaryDirectory() as tmp:
-                cluster = spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-ring")
+                cluster = spark.read_cluster("config/cluster.json", "tp4-ring")
                 cluster["host"]["fan_control"] = fan_control
                 nodes = spark.read_json("config/examples/nodes-ring4.json")
                 options = spark.parser().parse_args(
-                    ["--cluster-config", "releases/spark-ds41f-1214/cluster.json", "bench", "--compare", "none", "--output", tmp])
+                    ["--cluster-config", "config/cluster.json", "bench", "--compare", "none", "--output", tmp])
                 identity = {"live_warnings": [], "live_problems": []}
                 bench = mock.Mock(discarded=[])
                 bench.guard.thermal_summary.return_value = {}
@@ -123,10 +123,10 @@ class ReferenceShapeTest(unittest.TestCase):
         return status, output.getvalue()
 
     def test_qualified_shapes_name_a_reference_of_their_shape(self) -> None:
-        recipe = spark.read_json("releases/spark-ds41f-1126/cluster.json")
+        recipe = spark.read_json("config/cluster.json")
         for shape, entry in sorted(recipe["shapes"].items()):
             with self.subTest(shape=shape):
-                cluster, nodes = self.profile("releases/spark-ds41f-1126/cluster.json", shape)
+                cluster, nodes = self.profile("config/cluster.json", shape)
                 if "benchmark_reference" not in entry:
                     # Not yet benched with the recipe's image: no reference, and no production start.
                     self.assertNotIn("benchmark_reference", cluster)

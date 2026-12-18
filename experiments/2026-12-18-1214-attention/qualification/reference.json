@@ -1,0 +1,59 @@
+{
+  "extends": {
+    "config": "experiments/2026-12-18-1214-attention/cluster.json"
+  },
+  "set": {
+    "deployment": {
+      "launch_enabled": true
+    },
+    "container": {
+      "docker_run_args": [
+        "--network=host",
+        "--ipc=private",
+        "--gpus=all",
+        "--device=/dev/infiniband:/dev/infiniband:rwm",
+        "--cap-add=IPC_LOCK",
+        "--ulimit=memlock=-1:-1",
+        "--ulimit=stack=67108864:67108864",
+        "--ulimit=core=0",
+        "--security-opt=no-new-privileges",
+        "--security-opt=seccomp={checkout}/config/uring.local.json",
+        "--shm-size=16g",
+        "--memory=112g",
+        "--memory-swap=112g",
+        "--pids-limit=2048",
+        "--cpuset-cpus=0-9,15-19",
+        "--pull=never"
+      ],
+      "mounts": [
+        [
+          "{checkout}/cache/attention-1214-reference",
+          "/cache",
+          "rw"
+        ],
+        [
+          "{home}/.local/share/spark-ds41f/1214/profiles",
+          "/profiles",
+          "ro"
+        ]
+      ]
+    },
+    "host": {
+      "kernel": {
+        "release": "7.0.0-1027-nvidia-64k"
+      },
+      "kernel_policy": "experiments/2026-12-18-1214-attention/qualification/kernel.json"
+    },
+    "environment": {
+      "HF_HUB_OFFLINE": "1",
+      "NCCL_NET": "IB"
+    },
+    "distributed": {
+      "master_port": "29625"
+    }
+  },
+  "serve_options": {
+    "--host": "127.0.0.1"
+  },
+  "notes": "Matched 1214 reference with the Attention port and the upstream scheduling and kernel choices. Qualification only."
+}

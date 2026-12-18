@@ -454,7 +454,7 @@ class LabJobTest(unittest.TestCase):
 
 
 class ArmTest(unittest.TestCase):
-    def test_the_arm_is_production_but_its_port_and_usage_details(self) -> None:
+    def test_the_arm_is_the_upstream_release_but_its_port_and_usage_details(self) -> None:
         """The arm copies the recipe's serve_args; it must follow the recipe exactly otherwise."""
         recipe = lab.spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-ring")
         arm = lab.spark.read_cluster(ARM)

@@ -152,7 +152,7 @@ class QueueTest(unittest.TestCase):
     def setUp(self):
         self.local = FakeLocal({SPEC: json.dumps(SCREEN, indent=1) + "\n",
                                 PROFILE: json.dumps(CLEAN_PROFILE) + "\n",
-                                "config/cluster.json": (ROOT / "releases/spark-ds41f-1126/cluster.json").read_text()})
+                                "config/cluster.json": (ROOT / "config/cluster.json").read_text()})
         self.testbed = candidate.TESTBEDS["tp4-switched"]
 
     def handler(self, state: str, node_files: dict[str, str | None]):
@@ -640,7 +640,7 @@ class ShipTest(unittest.TestCase):
         folder = "experiments/2026-10-26-spark-ds41f-candidate/candidate-99"
         profile = {"extends": {"config": "config/cluster.json", "shape": "tp4-switched"},
                    "set": {"container": {"image": image}}}
-        recipe_text = (ROOT / "releases/spark-ds41f-1126/cluster.json").read_text()
+        recipe_text = (ROOT / "config/cluster.json").read_text()
         local = FakeLocal({f"{folder}/tp4-switched.json": json.dumps(profile) + "\n",
                            f"{folder}/tp3-switched.json": json.dumps(dict(profile, extends={
                                "config": "config/cluster.json", "shape": "tp3-switched"})) + "\n",
@@ -742,7 +742,7 @@ class ShipTest(unittest.TestCase):
         profile = {"extends": {"config": "config/cluster.json", "shape": "tp3-switched"},
                    "set": {"container": {"image": image}}}
         local = FakeLocal({f"{folder}/tp3-switched.json": json.dumps(profile) + "\n",
-                           "config/cluster.json": (ROOT / "releases/spark-ds41f-1126/cluster.json").read_text()})
+                           "config/cluster.json": (ROOT / "config/cluster.json").read_text()})
         loads: list = []
         relay, sha = self.relay_answer("e" * 64, loads)
         held = {"dgx1"}
@@ -795,7 +795,7 @@ class LintTest(unittest.TestCase):
         profile = {"notes": "candidate-99 at tp4-switched (tree 62df12dc)",
                    "extends": {"config": "config/cluster.json", "shape": "tp4-switched"}}
         files = {PROFILE: json.dumps(profile) + "\n",
-                 "config/cluster.json": (ROOT / "releases/spark-ds41f-1126/cluster.json").read_text()}
+                 "config/cluster.json": (ROOT / "config/cluster.json").read_text()}
         problems = candidate.lint_paths([PROFILE], self.read(files))
         self.assertEqual(len(problems), 1)
         self.assertIn("notes cite 62df12dc", problems[0])
@@ -806,7 +806,7 @@ class LintTest(unittest.TestCase):
                    "extends": {"config": "config/cluster.json", "shape": "tp4-switched"},
                    "set": {"container": {"expected_labels": {"local.spark-ds41f.vllm.tree": tree}}}}
         files = {PROFILE: json.dumps(profile) + "\n",
-                 "config/cluster.json": (ROOT / "releases/spark-ds41f-1126/cluster.json").read_text()}
+                 "config/cluster.json": (ROOT / "config/cluster.json").read_text()}
         self.assertEqual(candidate.lint_paths([PROFILE], self.read(files)), [])
 
     def test_numbers_and_words_are_not_hashes(self):

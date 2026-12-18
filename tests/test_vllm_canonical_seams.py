@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class CanonicalVllmSeamsTests(unittest.TestCase):
     def test_active_vllm_seam_series_has_provenance_hooks_and_no_retired_specs(self) -> None:
-        lock = json.loads((ROOT / "releases/spark-ds41f-1214/upstreams.lock.json").read_text(encoding="utf-8"))
+        lock = json.loads((ROOT / "upstreams.lock.json").read_text(encoding="utf-8"))
         series_rel = lock["sources"]["vllm"]["patch_series"]
         series_file = ROOT / series_rel
         series_dir = series_file.parent
@@ -122,19 +122,19 @@ class CanonicalVllmSeamsTests(unittest.TestCase):
         self.assertIn("CED_CUDAGRAPH_QUERY_LEN = 128", ced_py)
         self.assertIn("VLLM_DS41_CED_REPLAY_WINDOW", ced_py)
 
-        tp8 = spark_config.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp8-switched")
+        tp8 = spark_config.read_cluster("config/cluster.json", "tp8-switched")
         self.assertIn("SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES", tp8["environment"])
         self.assertEqual(tp8["environment"]["SPARKNET_ROCE_PROXY_CPU"], "big")
         self.assertNotIn("NCCL_IB_GID_INDEX", tp8["environment"])
 
-        tp3 = spark_config.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp3-triangle")
+        tp3 = spark_config.read_cluster("config/cluster.json", "tp3-triangle")
         self.assertEqual(tp3["environment"]["NCCL_BUFFSIZE"], "4194304")
         self.assertNotIn("NCCL_LL128_BUFFSIZE", tp3["environment"])
 
-        tp4s = spark_config.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-switched")
+        tp4s = spark_config.read_cluster("config/cluster.json", "tp4-switched")
         self.assertEqual(tp4s["environment"]["NCCL_BUFFSIZE"], "2097152")
 
-        tp3_4k = spark_config.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp3-triangle-4k")
+        tp3_4k = spark_config.read_cluster("config/cluster.json", "tp3-triangle-4k")
         self.assertEqual(
             tp3_4k["environment"]["PYTORCH_CUDA_ALLOC_CONF"],
             "garbage_collection_threshold:0.6",

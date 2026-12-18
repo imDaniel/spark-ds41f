@@ -138,7 +138,7 @@ class BenchIdentityGlpTest(unittest.TestCase):
                 mock.patch.object(spark, "repository_dirty", return_value=""),
                 mock.patch.object(spark, "repository_path", return_value="/deployment"),
             ):
-                ident = spark.bench_identity(cluster, nodes, "releases/spark-ds41f-1126/cluster.json", cfg_path)
+                ident = spark.bench_identity(cluster, nodes, "config/cluster.json", cfg_path)
 
         self.assertIn("glp", ident)
         self.assertEqual(ident["glp"]["alpha"], 2.0)

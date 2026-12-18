@@ -115,7 +115,7 @@ def host_mounts(cluster: dict) -> dict:
 
 class RecipeTest(unittest.TestCase):
     def setUp(self):
-        self.recipe = load("releases/spark-ds41f-1214/cluster.json")
+        self.recipe = load("config/cluster.json")
 
     def test_tp4_ring_was_r6ks_production_file(self):
         """The unification changed nothing for TP4: r6k's recipe, frozen at r6n's

@@ -15,7 +15,7 @@ from test_topology import spark, topology  # noqa: E402
 
 
 def fixture(count=4, shape='tp4-ring'):
-    cluster = spark.read_cluster('releases/spark-ds41f-1214/cluster.json', shape)
+    cluster = spark.read_cluster('config/cluster.json', shape)
     cluster['fabric'] = {'transport': 'oneshot-switched', 'topology': 'switched'}
     cluster.pop('benchmark_reference', None)
     ring = {**topology.fabric(cluster).render.RING_ENV, **topology.VLLM_RING_ENV}
@@ -96,7 +96,7 @@ class SwitchedTopologyTest(unittest.TestCase):
         self.assertNotIn('--disable-custom-all-reduce', result['serve_args'])
 
     def test_candidate_generation_from_switched_example_map_and_ring_base(self):
-        ring_base = spark.read_cluster('releases/spark-ds41f-1214/cluster.json', 'tp4-ring')
+        ring_base = spark.read_cluster('config/cluster.json', 'tp4-ring')
         switched_nodes = spark.read_json('config/examples/nodes-switched.json')
         result = topology.candidate(ring_base, switched_nodes, 'config/examples/nodes-switched.json')
         self.assertEqual(result['fabric'], {'transport': 'oneshot-switched', 'topology': 'switched'})
@@ -107,7 +107,7 @@ class SwitchedTopologyTest(unittest.TestCase):
         cluster, nodes = fixture()
         cluster['fabric']['transport'] = 'nccl-switched'
         cluster['deployment']['launch_enabled'] = False
-        findings = spark.local_doctor(cluster, nodes, spark.read_json('releases/spark-ds41f-1214/upstreams.lock.json'))
+        findings = spark.local_doctor(cluster, nodes, spark.read_json('upstreams.lock.json'))
         self.assertTrue(any('no runtime support' in str(p) for p in findings), findings)
 
     def test_explicit_switched_clique_without_weakening_ring(self):
@@ -124,7 +124,7 @@ class SwitchedTopologyTest(unittest.TestCase):
         # says so and the collective probe is the gate.
         cluster, nodes = fixture(count=3, shape='tp3-triangle')
         self.assertEqual(topology.problems(cluster, nodes), [])
-        triangle_base = spark.read_cluster('releases/spark-ds41f-1214/cluster.json', 'tp3-triangle')
+        triangle_base = spark.read_cluster('config/cluster.json', 'tp3-triangle')
         result = topology.candidate(triangle_base, nodes, 'switched-3.json')
         self.assertNotIn('NCCL_P2P_NET_CHUNKSIZE', result['environment'])
         self.assertEqual(topology.problems(result, nodes), [])
@@ -135,7 +135,7 @@ class SwitchedTopologyTest(unittest.TestCase):
             with self.subTest(count=count):
                 cluster, nodes = fixture(count=count)
                 self.assertEqual(topology.problems(cluster, nodes), [])
-                shape_cluster = spark.read_cluster('releases/spark-ds41f-1214/cluster.json', f'tp{count}-switched')
+                shape_cluster = spark.read_cluster('config/cluster.json', f'tp{count}-switched')
                 shape_cluster['distributed']['master_addr'] = nodes['nodes'][0]['management_ip']
                 self.assertEqual(topology.problems(shape_cluster, nodes), [])
                 for node in nodes['nodes']:

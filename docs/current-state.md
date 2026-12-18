@@ -1,37 +1,18 @@
 # Current state
 
-The last qualified site recipe in this fork is **2026-11-28-homelab-1126-attention-fixes-rc3** for its four-node TP4 ring.
-The qualified image ID begins with `5d6e6aa4`, the vLLM source tree with `50402286`,
-and the Attention profile SHA-256 with `c9c7663d`. The official 1017 model uses
-the original direction payload, alpha 2.5, layers 2–39 and request scales 0–4.
-The recipe provides 1,048,576 context tokens, 16 sequences, 8,192 requested
-batched tokens and 10.5 GiB KV per rank. Image admission is 999, with a 1 GiB
-processor cache and a 16,777,216-pixel input limit.
-[Release manifest](../manifests/baselines/2026-11-28-homelab-1126-attention-fixes-rc3.json) ·
-[Frozen recipe](../releases/homelab-1126-attention-fixes-rc3/cluster.json)
+The fork tracks [spark-ds41f-1214](../manifests/baselines/2026-12-14-spark-ds41f-1214.json).
+The default [recipe](../config/cluster.json) preserves all 16 upstream shapes. Only
+the deployment repository and branch select this fork. The [source lock](../upstreams.lock.json)
+is identical to the upstream release lock. The default model is the native
+DeepSeek-V4.1-Flash-1214 checkpoint. GLP is absent.
 
-The native GPU suite passed 16,232 cases across 195 files, with 357 skips.
-The real API preserved tool argument types, separated KV entries by scale and
-caller salt, and passed the established 46 functional requests and 13 cache
-scenarios. CUDA Graph capture and replay passed for both input variants.
-Capacity reached four simultaneous requests of 1,000,000 input and 16,384
-output tokens each. The functional image checks covered two image requests.
-[Hardware qualification](../experiments/2026-11-28-pr60-tp4/RESULTS.md)
+The [Attention profiles](../experiments/2026-12-18-1214-attention/README.md)
+apply the fork's patches to this same upstream release. They select 16 TP4
+request slots and a separate 1214 checkpoint inventory and profile. Their
+qualification overlay binds the HTTP listener to loopback. A profile must be
+selected explicitly. [Site operation](site-service.md)
 
-Compared with the two archived 1126 engine starts, the two RC3 starts measured
-0.27–0.46% lower aggregate output TPS. Throughput, average first-token latency
-and end-to-end P99 showed no directional change under the qualification rule.
-At scale 4 and concurrency 4 median decode time rose 0.441 ms per token. At
-scale 1 and concurrency 1 the longest visible stream gap rose 0.451 ms.
-[Matched performance](../experiments/2026-11-28-pr60-tp4/runs/performance-comparison.json)
-
-Activation coordinates all four checkouts at the exact merged revision. The former 1126 release at `63b0c0d31e43` retains its own frozen
-recipe, image and profile for recovery. [Service controls](site-service.md) ·
-[Previous 1126 release](../releases/homelab-1126-attention/cluster.json)
-
-## Upstream release reference
-
-The imported [1214 release](../releases/spark-ds41f-1214/cluster.json) is the base for a separate candidate. The following generated settings describe the imported release. They do not establish a new site qualification.
+## Upstream release settings
 
 <!-- BEGIN GENERATED: active-settings -->
 | Setting | Active value |

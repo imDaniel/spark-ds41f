@@ -2,18 +2,21 @@
 
 This experiment ports the [15 downstream changes from 1126 RC3](patch-map.json) to
 [upstream main at 759419e9](https://github.com/christopherowen/spark-ds41f/commit/759419e964f76b9df154a9828ebe1dd3760687a4).
-It retains the [1214 release](../../releases/spark-ds41f-1214/) and the promoted fork configuration.
-Both recipes disable launch. All results below are offline checks from 2026-12-18 UTC.
+The [1214 release](../../releases/spark-ds41f-1214/) supplies the default fork recipe.
+Both port build recipes disable launch. The [reference](qualification/reference.json)
+and [tuned](qualification/cluster.json) qualification overlays enable isolated
+loopback operation. The measurements below describe offline checks on 2026-12-18 UTC.
 
 ## What changed
 
 * [vllm/series](vllm/series) replays 24 upstream patches on `f07ca06331e1` to
-  `596a7f5a16e8` and applies six downstream patches. The result is
-  `cb79026082ed24bf026e63fc960655a3ca08111b` with Git tree
-  `970e85ad5cdf3e5a408e1b54ac55c37a6ea7b317`.
+  `596a7f5a16e8` and applies seven downstream patches. The result is
+  `b888b9ffbbfd6ea26319db3a17a5f0a671088231` with Git tree
+  `e8e38ba5ad71cea68688cbef2bc7a5b2e5c330e0`.
   This keeps the upstream model hook for CUDA graph selection. The port handles
   request validation, prefix isolation, dummy rows, graph memory accounting,
-  tool argument types and identities, nested controls and byte fallback.
+  tool argument types and identities, nested controls, byte fallback and
+  the programmatic MoE backend default.
 * The model now lives in [packages/spark_ds41](../../packages/spark_ds41).
   The build verifies the base package digest, replays a local series in a temporary
   tree and verifies the exported package. The base package stays untouched.

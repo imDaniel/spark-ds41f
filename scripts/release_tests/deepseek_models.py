@@ -14,6 +14,7 @@ like any other failure. A test whose setup DeepSeek V4.1's own config validation
 aligned prefill chunks without a threshold, DBO, a classic MTP draft, no tokenizer) is reported as
 skipped, naming the guard: it asks for a configuration this deployment cannot construct.
 
+Only the current model is discovered automatically. Explicit archives keep their own IDs.
 The checkpoint is found at ``$DS41F_SNAPSHOT``, else under ``$HF_HUB_CACHE`` or
 ``~/.cache/huggingface/hub``. Without it, nothing changes and the stand-ins stay offline.
 """
@@ -23,10 +24,6 @@ import tempfile
 from pathlib import Path
 
 REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-REPOS = (
-    REPO,
-    "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-)
 # Hub ids the tests use only for a tokenizer or a config. DeepSeek-V4.1-Flash's config and
 # tokenizer are shared across Flash, 1017, and 1214 ("config, tokenizer and tensor names unchanged").
 STAND_INS = ("gpt2", "openai-community/gpt2", "facebook/opt-125m", "Qwen/Qwen3-0.6B",
@@ -55,10 +52,11 @@ def find_snapshot() -> Path | None:
     roots = [os.environ.get("HF_HUB_CACHE"), os.environ.get("HF_HOME") and
              str(Path(os.environ["HF_HOME"]) / "hub"), str(Path.home() / ".cache/huggingface/hub")]
     for root in filter(None, roots):
-        for repo in REPOS:
-            snapshots = sorted((repo_dir(Path(root), repo) / "snapshots").glob("*/config.json"))
-            if len(snapshots) == 1:
-                return snapshots[0].parent
+        snapshots = sorted((repo_dir(Path(root), REPO) / "snapshots").glob("*/config.json"))
+        if len(snapshots) == 1:
+            return snapshots[0].parent
+        if snapshots:
+            return None
     return None
 
 
@@ -69,7 +67,6 @@ def build_cache(snapshot: Path, cache: Path) -> None:
     source_repo = _repo_from_snapshot(snapshot)
     full_names = sorted(p.name for p in snapshot.iterdir())
     entries: dict[str, list[str]] = {repo: list(STAND_IN_FILES) for repo in STAND_INS}
-    entries[REPO] = full_names
     entries[source_repo] = full_names
     for repo, names in entries.items():
         root = repo_dir(cache, repo)

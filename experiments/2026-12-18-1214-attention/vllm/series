@@ -5,3 +5,4 @@ include ../../2026-10-26-spark-ds41f-candidate/candidate-83/vllm/series
 0503-request-and-cache.patch
 0504-capture-profiling.patch
 0505-reject-truncated-text-arguments.patch
+0506-engine-moe-default.patch

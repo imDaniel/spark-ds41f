@@ -445,7 +445,7 @@ class UnqualifiedShapeTest(unittest.TestCase):
         self.assertEqual(self.start(stripped, unqualified_shape=True), "preflight reached")
 
         for shape in ("tp4-ring", "tp3-triangle", "tp3-triangle-4k"):
-            qualified = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1126/cluster.json"), shape)
+            qualified = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), shape)
             self.assertEqual(self.start(qualified), "preflight reached", shape)
         # The frozen r6n recipe still starts the ring it was released on.
         frozen = spark.cluster_recipe.resolve(spark.read_json("experiments/2026-10-16-r6s/r6n/cluster.json"), "tp4-ring")

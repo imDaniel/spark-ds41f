@@ -29,7 +29,7 @@ def _arg(args: list[str], flag: str) -> str | None:
 
 class PipelineParallelRecipeTest(unittest.TestCase):
     def setUp(self):
-        self.recipe = _load("releases/spark-ds41f-1214/cluster.json")
+        self.recipe = _load("config/cluster.json")
 
     def test_pp1_shapes_omit_pipeline_parallel_flag(self):
         resolved = recipe.resolve(self.recipe, "tp4-ring")
@@ -116,10 +116,10 @@ class PipelineParallelTopologyAndOverlaysTest(unittest.TestCase):
         return nodes
 
     def test_promoted_pp2_shapes_and_dev_overlays_validate(self):
-        lock = spark_config.read_json("releases/spark-ds41f-1214/upstreams.lock.json")
+        lock = spark_config.read_json("upstreams.lock.json")
         for shape_name, nodes_path, count, tp, pp, expected_transport in self.SHAPE_CASES:
             with self.subTest(shape=shape_name):
-                cluster = spark_config.read_cluster("releases/spark-ds41f-1214/cluster.json", shape_name)
+                cluster = spark_config.read_cluster("config/cluster.json", shape_name)
                 dev = recipe.overlay(
                     {"extends": {}, "set": {"environment": {"VLLM_SERVER_DEV_MODE": "1"}}},
                     cluster,
@@ -143,7 +143,7 @@ class PipelineParallelTopologyAndOverlaysTest(unittest.TestCase):
                 self.assertEqual(spark_doctor.qualified_recipe_problems(cluster, nodes, lock), [])
 
     def test_pp2_ring4_node_environment_splits_tp_and_pp_links(self):
-        cluster = spark_config.read_cluster("releases/spark-ds41f-1214/cluster.json", "pp2-tp2-ring")
+        cluster = spark_config.read_cluster("config/cluster.json", "pp2-tp2-ring")
         nodes = self._aligned_nodes(cluster, "config/examples/nodes-pp2-tp2.json")
         expected_tp_peers = {
             0: ("1", ["rocep1s0f0", "roceP2p1s0f0"]),
@@ -182,7 +182,7 @@ class PipelineParallelTopologyAndOverlaysTest(unittest.TestCase):
             self.assertIn("SPARKNET_ROCE_SUBNETS", env)
 
     def test_pp2_ring4_node_environment_without_gid_pin_sets_tp_and_pp_subnets(self):
-        cluster = spark_config.read_cluster("releases/spark-ds41f-1214/cluster.json", "pp2-tp2-ring")
+        cluster = spark_config.read_cluster("config/cluster.json", "pp2-tp2-ring")
         cluster["environment"].pop("NCCL_IB_GID_INDEX", None)
         nodes = self._aligned_nodes(cluster, "config/examples/nodes-pp2-tp2.json")
         env0 = topology.node_environment(cluster, nodes["nodes"][0])
@@ -203,12 +203,12 @@ class PipelineParallelTopologyAndOverlaysTest(unittest.TestCase):
             [(n["name"], n["rank"]) for n in derived["nodes"]],
             [("dgx1", 0), ("dgx2", 1), ("dgx4", 2), ("dgx3", 3)],
         )
-        cluster = spark_config.read_cluster("releases/spark-ds41f-1214/cluster.json", "pp2-tp2-ring")
+        cluster = spark_config.read_cluster("config/cluster.json", "pp2-tp2-ring")
         derived["nodes"][0]["management_ip"] = cluster["distributed"]["master_addr"]
         self.assertEqual(topology.problems(cluster, derived), [])
 
     def test_topology_rejects_invalid_pp_configurations(self):
-        ring = spark_config.read_cluster("releases/spark-ds41f-1214/cluster.json", "pp2-tp2-ring")
+        ring = spark_config.read_cluster("config/cluster.json", "pp2-tp2-ring")
         ring_nodes = self._aligned_nodes(ring, "config/examples/nodes-pp2-tp2.json")
 
         bad_bidir = copy.deepcopy(ring)

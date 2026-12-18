@@ -97,7 +97,7 @@ class DirectoryMappingTest(unittest.TestCase):
         return {directory["name"]: directory["host"] for directory in found}
 
     def test_the_promoted_recipe_maps_each_cache_through_the_cache_mount(self) -> None:
-        profile = spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-ring")
+        profile = spark.read_cluster("config/cluster.json", "tp4-ring")
         mount = spark.host_path(profile, "{checkout}/cache")
         self.assertTrue(mount.endswith("/spark-ds41f/cache"))
         self.assertEqual(self.directories(profile), {
@@ -105,7 +105,7 @@ class DirectoryMappingTest(unittest.TestCase):
             "triton": f"{mount}/spark-ds41f/jit/triton", "vllm": f"{mount}/spark-ds41f/jit/vllm"})
 
     def test_an_overlay_profile_maps_the_same_way(self) -> None:
-        base = spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-ring")
+        base = spark.read_cluster("config/cluster.json", "tp4-ring")
         profile = spark.cluster_recipe.overlay(
             {"extends": {}, "set": {"environment": {"VLLM_SERVER_DEV_MODE": "1"}}},
             base,
@@ -114,7 +114,7 @@ class DirectoryMappingTest(unittest.TestCase):
         self.assertEqual(self.directories(profile)["tilelang"], f"{mount}/spark-ds41f/jit/tilelang")
 
     def test_an_arm_with_its_own_tilelang_directory_names_that_one(self) -> None:
-        base = spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-ring")
+        base = spark.read_cluster("config/cluster.json", "tp4-ring")
         profile = spark.cluster_recipe.overlay(
             {"extends": {}, "set": {"environment": {"TILELANG_CACHE_DIR": "/cache/tilelang/custom-arm"}}},
             base,

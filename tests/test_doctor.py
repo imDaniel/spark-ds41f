@@ -370,7 +370,7 @@ class SeverityTest(unittest.TestCase):
         self.assertEqual(len(warn), 1)
         self.assertIsInstance(warn[0], spark.Warn)
         self.assertIn("/dev/dri/card0", warn[0])
-        self.assertFalse(spark.drm_carveout_enabled(spark.read_cluster("releases/spark-ds41f-1126/cluster.json", "tp3-triangle")))
+        self.assertFalse(spark.drm_carveout_enabled(spark.read_cluster("config/cluster.json", "tp3-triangle")))
         self.assertTrue(spark.drm_carveout_enabled(
             spark.read_cluster("releases/spark-ds41f-1107/cluster.json", "tp3-triangle")))
 
@@ -1621,14 +1621,14 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
         return spark.read_json(example_by_shape[shape])
 
     def test_canonical_production_profiles_and_dev_overlays_pass_cleanly(self) -> None:
-        prod_lock = spark.read_json("releases/spark-ds41f-1214/upstreams.lock.json")
+        prod_lock = spark.read_json("upstreams.lock.json")
         for shape in (
             "tp4-ring", "tp4-switched", "tp3-triangle", "tp3-switched",
             "tp3-triangle-4k", "tp5-switched", "tp6-switched", "tp7-switched", "tp8-switched",
             "pp2-tp2-ring", "pp2-tp2-switched", "pp2-tp3-switched", "pp2-tp4-switched",
         ):
             with self.subTest(config="production", shape=shape):
-                cluster = spark.read_cluster("releases/spark-ds41f-1214/cluster.json", shape)
+                cluster = spark.read_cluster("config/cluster.json", shape)
                 nodes = self._nodes(shape)
                 self.assertEqual(spark.qualified_recipe_problems(cluster, nodes, prod_lock), [])
                 dev = spark.cluster_recipe.overlay(
@@ -1640,7 +1640,7 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
         # A site without the GLP file serves stock names without config-drift warnings.
         for shape in ("tp4-ring", "tp3-triangle"):
             with self.subTest(config="production without optional steering file", shape=shape):
-                cluster = spark.cluster_recipe.without_glp(spark.read_cluster("releases/spark-ds41f-1214/cluster.json", shape))
+                cluster = spark.cluster_recipe.without_glp(spark.read_cluster("config/cluster.json", shape))
                 self.assertEqual(spark.qualified_recipe_problems(cluster, self._nodes(shape), prod_lock), [])
 
     def test_unset_or_wrong_l2_prefetch_budgets_warn_without_15_12_12_overlay(self) -> None:
@@ -1700,8 +1700,8 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
             self.assertTrue(any("WO_BANDS='17-32=10', expected qualified '17-32=12'" in w for w in warnings))
             self.assertTrue(any("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES=None, expected qualified '4194304'" in w for w in warnings))
 
-            cur_lock = spark.read_json("releases/spark-ds41f-1214/upstreams.lock.json")
-            wrong_tp4 = copy.deepcopy(spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-ring"))
+            cur_lock = spark.read_json("upstreams.lock.json")
+            wrong_tp4 = copy.deepcopy(spark.read_cluster("config/cluster.json", "tp4-ring"))
             wrong_tp4["environment"]["SPARKNET_ROCE_MAX_COLLECTIVE_BYTES"] = "4194304"
             wrong_tp4["serve_args"] = wrong_tp4["serve_args"] + ["--disable-log-requests"]
             warnings = spark.qualified_recipe_problems(wrong_tp4, self._nodes("tp4-ring"), cur_lock)
@@ -1712,8 +1712,8 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
     def test_profiler_arm_is_not_serve_args_drift(self) -> None:
         import copy
 
-        prod_lock = spark.read_json("releases/spark-ds41f-1214/upstreams.lock.json")
-        tp4 = spark.read_cluster("releases/spark-ds41f-1214/cluster.json", "tp4-ring")
+        prod_lock = spark.read_json("upstreams.lock.json")
+        tp4 = spark.read_cluster("config/cluster.json", "tp4-ring")
         nodes = self._nodes("tp4-ring")
         self.assertEqual(spark.qualified_recipe_problems(tp4, nodes, prod_lock), [])
         profiled = copy.deepcopy(tp4)
@@ -1780,7 +1780,7 @@ class ArtifactDownloadTest(unittest.TestCase):
         from unittest import mock
 
         base_glp = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1209/cluster.json"), "tp4-ring")
-        base_stock = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1214/cluster.json"), "tp4-ring")
+        base_stock = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), "tp4-ring")
         downloaded: list[tuple[str, list[str]]] = []
         state = {"model_ok": False, "glp_ok": False}
 
@@ -1818,7 +1818,7 @@ class ArtifactDownloadTest(unittest.TestCase):
         self.assertIn("deepseek-ai/DeepSeek-V4.1-Flash-1017", downloaded[0][1])
         self.assertIn("msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-27-L11-37-a3.5", downloaded[1][1])
 
-        # Without a ``glp`` block (releases/spark-ds41f-1214/cluster.json), only the configured 1214 snapshot is downloaded/verified.
+        # Without a ``glp`` block (config/cluster.json), only the configured 1214 snapshot is downloaded/verified.
         self.assertNotIn("glp", base_stock)
         downloaded.clear()
         state["model_ok"] = False
@@ -1859,6 +1859,16 @@ class ArtifactDownloadTest(unittest.TestCase):
                 min_free_gib=220.0,
                 label="model (v41-flash-1214)",
             )
+            default = spark._run_node_hf_download(
+                {"host": cluster["host"]}, nodes, nodes["nodes"][0],
+                ["hf", "download", "deepseek-ai/DeepSeek-V4.1-Flash-1214"],
+                min_free_gib=220.0, label="model (v41-flash-1214)",
+            )
+        self.assertIsNone(default)
+        self.assertEqual(len(captured_scripts), 2)
+        default_script = captured_scripts.pop()
+        self.assertIn("--entrypoint hf spark-ds41f:1214", default_script)
+        self.assertNotIn("HF_TOKEN=$HF_TOKEN", default_script)
         self.assertIsNone(err)
         self.assertEqual(len(captured_scripts), 1)
         self.assertIn(
