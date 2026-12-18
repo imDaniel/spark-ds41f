@@ -7,12 +7,17 @@ on:
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
+    inputs:
+      history:
+        description: Also run the archived steering and TileKernels checks
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: validate-${{ github.event.pull_request.number || github.ref }}
+  group: validate-${{ github.event.pull_request.number || github.ref }}-${{ inputs.history && 'history' || 'current' }}
   cancel-in-progress: true
 
 jobs:
@@ -25,17 +30,6 @@ jobs:
           fetch-depth: 2
       - name: Use the example site
         run: scripts/example_site.py
-      - name: Validate every shape of the recipe
-        run: |
-          for shape in $(python3 -c 'import json; print(*json.load(open("config/cluster.json"))["shapes"])'); do
-            bin/spark --shape "$shape" doctor
-          done
-      - name: Check the 1214 Attention profiles
-        run: |
-          bin/spark --cluster-config config/attention-1214.json doctor
-          for config in experiments/2026-12-18-1214-attention/{cluster,cluster-tuned,qualification/reference,qualification/cluster,qualification/bf16,qualification/parameters,qualification/prefill}.json; do
-            bin/spark --cluster-config "$config" doctor
-          done
       - name: Compile helper
         run: python3 -m py_compile bin/spark
       - name: Unit tests
@@ -97,7 +91,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       patches: ${{ steps.paths.outputs.patches }}
-      steering: ${{ steps.paths.outputs.steering }}
+      history: ${{ steps.paths.outputs.history }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -105,19 +99,27 @@ jobs:
       - id: paths
         env:
           EVENT: ${{ github.event_name }}
+          HISTORY: ${{ inputs.history && 'true' || 'false' }}
+        run: python3 scripts/validation_scope.py "$EVENT" --history "$HISTORY" >> "$GITHUB_OUTPUT"
+
+  # Run all recipe doctors alongside the unit tests on every PR.
+  recipes-1214:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Use the example site
+        run: scripts/example_site.py
+      - name: Validate every shape of the recipe
         run: |
-          if [ "$EVENT" != pull_request ] || git diff --name-only HEAD^1 HEAD | grep -qE \
-              '^(experiments/2026-12-18-1214-attention/|patches/|upstreams\.lock\.json$|bin/spark$|spark_ds41f/|experiments/[^/]+/(vllm|nccl[^/]*|tilelang|tile_kernels|sparknet)/|experiments/2026-10-03-balanced-policy/)'; then
-            echo patches=true >> "$GITHUB_OUTPUT"
-          else
-            echo patches=false >> "$GITHUB_OUTPUT"
-          fi
-          if [ "$EVENT" != pull_request ] || git diff --name-only HEAD^1 HEAD | grep -qE \
-              '^(experiments/(2026-10-18-request-steering|2026-10-18-steering-consume|2026-10-19-r6x-steering|2026-10-19-r6x-steering-gpu|2026-10-23-1022-attention-steering|2026-10-23-1022-attention-review|2026-10-23-1022-output-parser|2026-10-23-1022-release-fixtures|2026-10-23-1022-parser-byte-alignment|2026-11-28-1126-attention(-rc[0-9]+|-fixes(-rc[0-9]+)?)?)/|bin/spark$|spark_ds41f/|scripts/|requirements/|\.github/workflows/validate\.yml$)'; then
-            echo steering=true >> "$GITHUB_OUTPUT"
-          else
-            echo steering=false >> "$GITHUB_OUTPUT"
-          fi
+          for shape in $(python3 -c 'import json; print(*json.load(open("config/cluster.json"))["shapes"])'); do
+            bin/spark --shape "$shape" doctor
+          done
+      - name: Check the 1214 Attention profiles
+        run: |
+          bin/spark --cluster-config config/attention-1214.json doctor
+          for config in experiments/2026-12-18-1214-attention/{cluster,cluster-tuned,qualification/reference,qualification/cluster,qualification/bf16,qualification/parameters,qualification/prefill}.json; do
+            bin/spark --cluster-config "$config" doctor
+          done
 
   patch-stacks:
     needs: changes
@@ -125,13 +127,38 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        source: [vllm, nccl, tilelang, tile_kernels, sparknet]
+        source: [vllm, nccl, tilelang, sparknet]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Use the example site
+        run: scripts/example_site.py
+      - name: Apply the local series and check the recorded patch head and tree
+        run: bin/spark build prepare --only "${{ matrix.source }}"
+      - name: Replay the shared 1214 Attention vLLM series
+        if: matrix.source == 'vllm'
+        run: bin/spark --cluster-config experiments/2026-12-18-1214-attention/cluster.json build prepare --only vllm
+      - name: Check the 1214 packages and run the pinned CPU contracts
+        if: matrix.source == 'vllm'
+        run: |
+          python3 -m venv .work/attention-1214-venv
+          .work/attention-1214-venv/bin/python -m pip install --require-hashes -r requirements/steering-cpu-linux.txt
+          .work/attention-1214-venv/bin/python -B scripts/check_attention_1214.py
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.source == 'vllm'
+        with:
+          name: attention-1214-cpu
+          path: .work/attention-1214/*.xml
+          if-no-files-found: error
+
+  historical-tile-kernels:
+    needs: changes
+    if: needs.changes.outputs.history == 'true'
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - name: Use the example site
         run: scripts/example_site.py
       - name: Verify the historical 1126 TileKernels series
-        if: matrix.source == 'tile_kernels'
         run: |
           python3 - <<'PY'
           import spark_ds41f as spark
@@ -146,16 +173,10 @@ jobs:
               raise SystemExit("Historical TileKernels source or patch identity changed")
           spark.prepare_project(spark.ROOT / ".work" / "historical", "tile_kernels", {**source, **record})
           PY
-      - name: Apply the local series and check the recorded patch head and tree
-        if: matrix.source != 'tile_kernels'
-        run: bin/spark build prepare --only "${{ matrix.source }}"
-      - name: Replay the shared 1214 Attention vLLM series
-        if: matrix.source == 'vllm'
-        run: bin/spark --cluster-config experiments/2026-12-18-1214-attention/cluster.json build prepare --only vllm
 
   request-steering-stack:
     needs: changes
-    if: needs.changes.outputs.steering == 'true' || needs.changes.outputs.patches == 'true'
+    if: needs.changes.outputs.history == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -169,7 +190,7 @@ jobs:
   # Keep the previous stack gate; validate the new candidate independently.
   steering-consume-cpu:
     needs: changes
-    if: needs.changes.outputs.steering == 'true' || needs.changes.outputs.patches == 'true'
+    if: needs.changes.outputs.history == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -194,7 +215,7 @@ jobs:
   # Keep both historical steering gates and qualify the r6x replay separately.
   steering-r6x-cpu:
     needs: changes
-    if: needs.changes.outputs.steering == 'true' || needs.changes.outputs.patches == 'true'
+    if: needs.changes.outputs.history == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -222,7 +243,7 @@ jobs:
   # Passing the historical r6x gate does not qualify this integrated stack.
   steering-1022-cpu:
     needs: changes
-    if: needs.changes.outputs.steering == 'true' || needs.changes.outputs.patches == 'true'
+    if: needs.changes.outputs.history == 'true'
     runs-on: ubuntu-24.04
     strategy:
       matrix:

@@ -19,6 +19,36 @@ paths the workload takes; the release tests reach edge cases (null blocks, paddi
 NaN, capacity boundaries) the workload rarely hits; the cold boots exercise cache states no
 warm cluster has.
 
+## Downstream validation on GitHub
+
+The [fork workflow](../.github/workflows/validate.yml) runs the repository suite,
+recovery and window fault tests, and doctors for all shapes and 1214 Attention
+profiles on every pull request. The [path selector](../scripts/validation_scope.py)
+runs the current vLLM, NCCL, TileLang and Sparknet series and adaptive NCCL checks
+for changes to their inputs, on the weekly schedule and on manual runs.
+It reads the build locks and follows the same nested series includes as the
+builder. A patch can belong to both groups even when its file lives in an
+older experiment directory.
+
+The vLLM job reuses its verified 1214 checkout. It checks that the offline OPT
+worker overlay changes just the shared GPU memory budget. Real weight loading
+and heap freezing run on hardware. The job exports the reference, prefill
+and tuned Spark packages separately, checks all trees and release classifications,
+and compares every CPU result with the [pinned collection](../experiments/2026-12-18-1214-attention/cpu-cases.json).
+Each package executes 105 cases covering request selection, rows, state, identity,
+profiles and the consumer formula. The prefill and tuned packages also run
+17 bounded scheduler cases each. The shared engine runs 16 renderer and cache
+salt cases once. Skips, missing cases, duplicates and unexpected cases fail the gate.
+The `attention-1214-cpu` artifact contains the six JUnit reports. The serving
+image remains responsible for the wire models, full tokenizer, live cache, real
+worker and GPU tests.
+
+Select **Run workflow** and enable **history** to add all 15 earlier jobs to
+the current checks. Pull requests that edit archived inputs automatically
+run the historical checks. Changes to shared patches, CPU gate code or its
+dependency pins run both sets. Historical jobs replay source and CPU tests
+offline from service operations. Deployment and rollback stay on 1214.
+
 ## Release tests
 
 ### Selection and classification

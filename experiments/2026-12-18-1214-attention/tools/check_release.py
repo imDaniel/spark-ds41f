@@ -28,6 +28,11 @@ def main(tuned, manifest, *, prefill=False):
         raise SystemExit("\n".join(problems))
     vllm = str(build / "src/vllm")
     package = build / "context/spark_ds41-source/tests"
+    return check_sources(tuned, manifest, inputs, vllm, package)
+
+
+def check_sources(tuned, manifest, inputs, vllm, package):
+    """Classify the same test set for a full build or a verified CPU export."""
     config = release.load_config(ROOT / "config/release-tests.json")
     downstream = json.loads((EXPERIMENT / "release-tests.json").read_text())
     for path, reason in downstream["retired"].items():
