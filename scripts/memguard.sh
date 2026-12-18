@@ -8,6 +8,7 @@ set -euo pipefail
 : "${WAIT_FOR_CONTAINER_SECONDS:=0}"
 : "${MEMGUARD_WARN_GIB:=0}"
 : "${READY_FILE:=}"
+docker_bin=${MEMGUARD_DOCKER_BIN:-docker}
 : "${MEMGUARD_EVIDENCE_DIR:=/var/log/spark-memguard}"
 : "${MEMGUARD_PROC_DIR:=/proc}"
 : "${MEMGUARD_MEMINFO_FILE:=$MEMGUARD_PROC_DIR/meminfo}"
@@ -92,8 +93,8 @@ save_evidence() {
   fi
   printf '%s\n' "$meminfo" >"$dir/meminfo.txt" 2>/dev/null || true
   ps -eo pid,rss,vsz,comm --sort=-rss 2>/dev/null | head -n 25 >"$dir/ps-rss.txt" || true
-  timeout 30 docker inspect --format '{{json .State}}' "$CONTAINER_NAME" >"$dir/inspect.json" 2>/dev/null || true
-  timeout 60 docker logs --timestamps --tail 2000 "$CONTAINER_NAME" >"$dir/container.log" 2>&1 || true
+  timeout 30 "$docker_bin" inspect --format '{{json .State}}' "$CONTAINER_NAME" >"$dir/inspect.json" 2>/dev/null || true
+  timeout 60 "$docker_bin" logs --timestamps --tail 2000 "$CONTAINER_NAME" >"$dir/container.log" 2>&1 || true
   logger -t spark-memguard "evidence for the kill of $CONTAINER_NAME: $dir" || true
 }
 
@@ -105,7 +106,7 @@ while true; do
   else
     container_pid=
     container_starttime=
-    if ! inspect_out=$(docker inspect --format '{{.State.Running}} {{.State.Pid}}{{if not .State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.FinishedAt}} {{.Image}}{{end}}' "$CONTAINER_NAME" 2>/dev/null); then
+    if ! inspect_out=$("$docker_bin" inspect --format '{{.State.Running}} {{.State.Pid}}{{if not .State.Running}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.State.FinishedAt}} {{.Image}}{{end}}' "$CONTAINER_NAME" 2>/dev/null); then
       inspectable=false
       running=
     else
@@ -117,10 +118,19 @@ while true; do
       fi
     fi
   fi
+  # Before a prearmed guard signals readiness, distinguish a missing
+  # container from an inaccessible Docker daemon. A healthy memory sample
+  # alone cannot establish that the guard can observe its target.
+  if [[ "$inspectable" == false && "$observed_running" == false && "$ready" == false ]] &&
+     ((WAIT_FOR_CONTAINER_SECONDS > 0)) &&
+     ! "$docker_bin" ps --all --quiet --filter "name=^/${CONTAINER_NAME}$" >/dev/null 2>&1; then
+    echo "memguard cannot access Docker before launch" >&2
+    exit 1
+  fi
   if [[ "$inspectable" == "false" && "$observed_running" == "true" ]]; then
     logger -t spark-memguard \
       "cannot inspect $CONTAINER_NAME after startup during $MEMGUARD_PHASE; failing closed"
-    docker kill --signal KILL "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    "$docker_bin" kill --signal KILL "$CONTAINER_NAME" >/dev/null 2>&1 || true
     exit 1
   fi
   if [[ "$running" == "true" ]]; then
@@ -157,7 +167,7 @@ while true; do
     logger -t spark-memguard \
       "cannot read MemAvailable during $MEMGUARD_PHASE; failing closed"
     if [[ "$running" == "true" ]]; then
-      docker kill --signal KILL "$CONTAINER_NAME" >/dev/null
+      "$docker_bin" kill --signal KILL "$CONTAINER_NAME" >/dev/null
     fi
     exit 1
   fi
@@ -182,7 +192,7 @@ while true; do
     if [[ "$running" == "true" ]]; then
       { meminfo=$(<"$MEMGUARD_MEMINFO_FILE"); } 2>/dev/null || meminfo=
       logger -t spark-memguard "killing $CONTAINER_NAME during $MEMGUARD_PHASE: $breach"
-      docker kill --signal KILL "$CONTAINER_NAME" >/dev/null
+      "$docker_bin" kill --signal KILL "$CONTAINER_NAME" >/dev/null
       save_evidence "$meminfo"
     else
       logger -t spark-memguard "refusing to wait for $CONTAINER_NAME during $MEMGUARD_PHASE: $breach"

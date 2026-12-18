@@ -39,6 +39,9 @@ class MemguardTest(unittest.TestCase):
             """#!/usr/bin/env bash
 set -eu
 case "$1" in
+  ps)
+    [[ "${FAKE_DENY_DOCKER:-}" != "1" ]]
+    ;;
   inspect)
     if [[ -n "${FAKE_INSPECT_COUNT:-}" ]]; then
       count=$(cat "$FAKE_INSPECT_COUNT" 2>/dev/null || printf '0')
@@ -330,6 +333,7 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("mode prelaunch", result.stdout)
         actions = self.actions.read_text(encoding="utf-8")
+        self.assertIn(f"--setenv=MEMGUARD_DOCKER_BIN={self.bin / 'docker'}", actions)
         self.assertIn("--property=OOMScoreAdjust=-1000", actions)
         self.assertIn("--property=MemoryMin=64M", actions)
         self.assertIn("--property=CPUWeight=1000", actions)
@@ -340,6 +344,23 @@ fi
         self.assertIn("--setenv=CONTAINER_NAME=dsv41-karmic-kraken", actions)
         self.assertIn("--setenv=MEMGUARD_WARN_GIB=0", actions)
         self.assertIn("no warn line", result.stdout)
+
+    def test_prelaunch_does_not_signal_readiness_when_docker_is_unavailable(self):
+        with mock.patch.dict(os.environ, FAKE_DENY_DOCKER="1"):
+            result = self._run(state="absent", available_gib=48, wait_seconds=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot access Docker", result.stderr)
+        self.assertFalse(self.ready.exists())
+
+    def test_pinned_docker_client_survives_systemd_path_change(self):
+        wrapper = self.root / "site docker"
+        (self.bin / "docker").rename(wrapper)
+        self._write_command("docker", "#!/bin/sh\nexit 126\n")
+        with mock.patch.dict(os.environ, MEMGUARD_DOCKER_BIN=str(wrapper)):
+            result = self._run(state="true", available_gib=2, wait_seconds=120)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("kill kill --signal KILL candidate", self.actions.read_text())
+        self.assertEqual(self.state.read_text().strip(), "false")
 
     def test_low_headroom_warns_once_per_crossing(self) -> None:
         # Kill line 5 GiB, warn line 8: two crossings below 8 log two lines, and nothing dies.
