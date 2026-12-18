@@ -251,7 +251,10 @@ def patchset_sha256(source: dict) -> str:
         series_files, entries = ((), [])
         mtimes = None
     key = (ROOT, series, mtimes, commits)
-    if cacheable and key in _PATCHSET_SHA256_CACHE:
+    # A local package lock is verified again immediately before export.
+    # Payload edits do not necessarily touch the series index.
+    use_cache = cacheable and "base_tree" not in source
+    if use_cache and key in _PATCHSET_SHA256_CACHE:
         return _PATCHSET_SHA256_CACHE[key]
     digest = hashlib.sha256()
     for revision in commits:
@@ -274,7 +277,7 @@ def patchset_sha256(source: dict) -> str:
             digest.update(b"\0")
             digest.update((series_path.parent / patch_name).read_bytes())
     result = digest.hexdigest()
-    if cacheable:
+    if use_cache:
         _PATCHSET_SHA256_CACHE[key] = result
     return result
 
@@ -829,7 +832,12 @@ def sync_lock_and_arms(
     if isinstance(spark_ds41_source, dict) and spark_ds41_source.get("path"):
         spark_ds41_path = ROOT / spark_ds41_source["path"]
         if spark_ds41_path.is_dir():
-            spark_ds41_tree = tree_digest(spark_ds41_path)
+            if spark_ds41_source.get("patch_series"):
+                # A release imported by this fork owns the package tree.
+                # Sync must not replace the verified result by that base.
+                spark_ds41_tree = package_inputs(spark_ds41_source)["expected_tree"]
+            else:
+                spark_ds41_tree = tree_digest(spark_ds41_path)
             if "expected_tree" in spark_ds41_source and spark_ds41_source["expected_tree"] != spark_ds41_tree:
                 spark_ds41_source["expected_tree"] = spark_ds41_tree
                 lock_changed = True
@@ -989,15 +997,7 @@ def build_inputs(upstreams: dict, parts: list[str] | None = None) -> dict:
         }
         inputs["cutlass_dsl_wheels"] = expected_wheel_hashes()
     if "spark_ds41" in sources:
-        pkg = sources["spark_ds41"]
-        pkg_path = ROOT / pkg["path"]
-        if not pkg_path.is_dir():
-            raise SystemExit(f"spark_ds41: missing local package directory {pkg['path']}")
-        inputs["spark_ds41"] = {
-            "path": pkg["path"],
-            "version": pkg["version"],
-            "expected_tree": tree_digest(pkg_path),
-        }
+        inputs["spark_ds41"] = package_inputs(sources["spark_ds41"])
     for name in build_projects(sources):
         source = sources[name]
         missing = missing_patches(source)
@@ -1357,6 +1357,55 @@ def export_source(source: Path, destination: Path) -> None:
     replace_directory(temporary, destination)
 
 
+def package_inputs(pkg: dict) -> dict:
+    """Keep unpatched build identities stable. Bind both sides of a package series."""
+    path = repository_config_path(pkg["path"])
+    if not path.is_dir():
+        raise SystemExit(f"spark_ds41: missing local package directory {pkg['path']}")
+    actual = tree_digest(path)
+    record = {"path": pkg["path"], "version": pkg["version"], "expected_tree": actual}
+    if not pkg.get("patch_series"):
+        return record
+    if actual != pkg.get("base_tree"):
+        raise SystemExit("spark_ds41: package does not match the locked base tree")
+    series = repository_config_path(pkg["patch_series"])
+    if not series.is_file():
+        raise SystemExit("spark_ds41: missing local patch series")
+    files, names = series_files_and_entries(series)
+    patches = [(series.parent / name).resolve() for name in names]
+    if not patches or any(not p.resolve().is_relative_to(ROOT.resolve()) or not p.is_file()
+                          for p in (*files, *patches)):
+        raise SystemExit("spark_ds41: missing package patch or path outside checkout")
+    if len(names) != pkg.get("patch_count") or patchset_sha256(pkg) != pkg.get("patchset_sha256"):
+        raise SystemExit("spark_ds41: package patch series differs from its lock")
+    if not re.fullmatch(r"[0-9a-f]{64}", pkg.get("expected_tree", "")):
+        raise SystemExit("spark_ds41: missing package result tree")
+    for key in ("base_tree", "patch_series", "patch_count", "patchset_sha256", "expected_tree"):
+        record[key] = pkg[key]
+    return record
+
+
+def export_spark_package(record: dict, destination: Path) -> None:
+    """Apply local patches away from the checkout and verify before replacing a context."""
+    source = repository_config_path(record["path"])
+    if not record.get("patch_series"):
+        export_source(source, destination)
+        return
+    if package_inputs(record) != record:
+        raise SystemExit("spark_ds41: package inputs changed during preparation")
+    series = repository_config_path(record["patch_series"])
+    with tempfile.TemporaryDirectory(prefix="spark-package-") as tmp:
+        package = Path(tmp) / "package"
+        export_source(source, package)
+        # Never let git apply discover the parent deployment repository.
+        init_disposable_git_repo(package)
+        for name in read_series(series):
+            checked(["git", "apply", "--whitespace=error", str(series.parent / name)], cwd=package)
+        if tree_digest(package) != record["expected_tree"]:
+            raise SystemExit("spark_ds41: patched package differs from the locked result")
+        export_source(package, destination)
+
+
 def normalize_modes(root: Path) -> None:
     """Git's two file modes, so contexts do not depend on the host umask."""
     for path in [root, *root.rglob("*")]:
@@ -1403,6 +1452,10 @@ def build_problems(directory: Path, inputs: dict) -> list[str]:
             problems.append(f"{name}: context is missing")
         elif tree_digest(context) != digest:
             problems.append(f"{name}: context changed since it was prepared")
+    pkg = inputs.get("spark_ds41", {})
+    if (pkg.get("patch_series")
+            and record.get("contexts", {}).get("spark_ds41-source") != pkg["expected_tree"]):
+        problems.append("spark_ds41: prepared context differs from the locked package")
     if sorted(record.get("contexts", {})) != sorted(build_contexts(inputs)):
         problems.append("inputs.json does not record every build context")
     if "cutlass_dsl_wheels" in inputs:
@@ -1471,7 +1524,7 @@ def command_build_prepare(args: argparse.Namespace) -> int:
     for name in export_names:
         export_source(directory / "src" / name, context / f"{name}-source")
     if "spark_ds41" in inputs:
-        export_source(ROOT / inputs["spark_ds41"]["path"], context / "spark_ds41-source")
+        export_spark_package(inputs["spark_ds41"], context / "spark_ds41-source")
     deleted = vllm_deletions(directory, inputs)
     deletions = context / "vllm-deletions"
     deletions.mkdir(exist_ok=True)
@@ -1583,7 +1636,10 @@ def run_memory_guarded(command: list[str], reserve_gib: float) -> float:
 # GPU from serving, and a start that must not run beside another engine, recognise every such
 # name, whatever the profile at hand calls its own.
 SERVING_CONTAINER = "spark-ds41f"
-SERVING_NAMES = (SERVING_CONTAINER, "ds41f-1126-attention", "ds41f-1126-attention-fixes")
+SERVING_NAMES = (
+    SERVING_CONTAINER, "ds41f-1126-attention", "ds41f-1126-attention-fixes",
+    "ds41f-1214-attention", "x4-serving-1214",
+)
 LEGACY_SERVING_PREFIX = "dsv41-"
 
 

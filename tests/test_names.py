@@ -83,7 +83,8 @@ class ServingContainerTest(unittest.TestCase):
 
     def test_every_serving_name_is_recognised_whatever_the_profile_calls_its_own(self) -> None:
         for cluster in (self.OLD, self.NEW):
-            for name in ("spark-ds41f", "dsv41-karmic-kraken", "dsv41-other"):
+            for name in ("spark-ds41f", "dsv41-karmic-kraken", "dsv41-other",
+                         "ds41f-1214-attention", "x4-serving-1214"):
                 self.assertTrue(spark.serving_container(name, cluster), (name, cluster))
             for name in ("spark-ds41f-pre-1760000000-x", "tilelang-build", "dsv4-other"):
                 self.assertFalse(spark.serving_container(name, cluster), (name, cluster))
@@ -92,11 +93,14 @@ class ServingContainerTest(unittest.TestCase):
     def test_docker_filters_name_every_serving_container(self) -> None:
         self.assertEqual(spark.serving_filters(self.NEW),
                          ["--filter", "name=^spark-ds41f$", "--filter", "name=^ds41f-1126-attention$",
-                          "--filter", "name=^ds41f-1126-attention-fixes$", "--filter", "name=^dsv41-"])
+                          "--filter", "name=^ds41f-1126-attention-fixes$",
+                          "--filter", "name=^ds41f-1214-attention$",
+                          "--filter", "name=^x4-serving-1214$", "--filter", "name=^dsv41-"])
         self.assertEqual(spark.serving_filters(self.OLD),
                          ["--filter", "name=^dsv41-karmic-kraken$", "--filter", "name=^spark-ds41f$",
                           "--filter", "name=^ds41f-1126-attention$", "--filter", "name=^ds41f-1126-attention-fixes$",
-                          "--filter", "name=^dsv41-"])
+                          "--filter", "name=^ds41f-1214-attention$",
+                          "--filter", "name=^x4-serving-1214$", "--filter", "name=^dsv41-"])
 
     def test_a_build_refuses_either_service(self) -> None:
         for running in ("spark-ds41f\n", "dsv41-karmic-kraken\n"):
