@@ -7,24 +7,8 @@ from vllm import tilelang_utils
 tilelang_utils._ensure_tilelang_imported()
 import tilelang
 from tilelang import tvm
-import triton
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
-
 from spark_ds41.steering import ops, row_kernel
 from spark_ds41.tilelang import ced, mhc
-
-
-def build_triton(fn, types, constants, warps=8):
-    keys = list(fn.arg_names)
-    spec = dict(zip(keys, types + ["constexpr"] * len(constants), strict=True))
-    source = ASTSource(fn, signature=spec, constexprs=constants)
-    obj = triton.compile(source, target=GPUTarget("cuda", 121, 32),
-                         options={"num_warps": warps, "enable_fp_fusion": False})
-    image = obj.asm["cubin"]
-    if not image.startswith(b"\x7fELF"):
-        raise ValueError("Expected a CUDA binary")
-    print("Triton", fn.__name__, constants, len(image), flush=True)
 
 
 def build_tilelang(name, fn, *args, **kwargs):
@@ -50,14 +34,11 @@ def build_tilelang(name, fn, *args, **kwargs):
 
 
 def main():
-    build_triton(row_kernel._row_scales_kernel,
-                 ["*fp32", "*i64", "*i32", "*i1", "*fp32", "i32", "i32"],
-                 {"BLOCK": 128}, 4)
+    build_tilelang("Attention rows", row_kernel.row_scales_kernel)
     for world in (1, 4):
-        static = {"HIDDEN": 5120, "WORLD": world, "BLOCK": 8192}
-        build_triton(ops._dot_kernel, ["*bf16", "*fp32", "*fp32", "*fp32", "i32"], static)
-        build_triton(ops._project_kernel,
-                     ["*bf16", "*fp32", "*fp32", "*bf16", "i32", "i32", "fp32"], static)
+        for dots in (True, False):
+            build_tilelang(f"Attention TP{world} dots={dots}", ops.projection_kernel,
+                           5120, world, dots)
     for world in (1, 4):
         for steering in (True, False):
             build_tilelang(f"post_pre TP{world} steering={steering}", mhc.project_streams,

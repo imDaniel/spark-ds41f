@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:39:56 +0800
+Subject: [PATCH] Replay changing row layouts and assert the canonical worker
+ boundary
+
+Upstream base: christopherowen/spark-ds41f 759419e964f76b9df154a9828ebe1dd3760687a4, packages/spark_ds41
+Rationale: Cover empty requests, reordered slots, inactive padding and sub-ULP cancellation. The dead-row fixture now requests the canonical provider explicitly.
+Quality impact: Tests only. Retain the full-provider warmup and both dead-row policies.
+Tests: test_deepseek_v4_1_steering_gpu.py and test_prepare_kernels.py on SM121.
+Upstream status: Downstream regression tests.
+
+diff --git a/tests/models/test_deepseek_v4_1_steering_gpu.py b/tests/models/test_deepseek_v4_1_steering_gpu.py
+index 5e8329c..c22020e 100644
+--- a/tests/models/test_deepseek_v4_1_steering_gpu.py
++++ b/tests/models/test_deepseek_v4_1_steering_gpu.py
+@@ -251,3 +251,58 @@ def test_fused_consumer_graph_matches_independent_projection(
+     finally:
+         if owned_workspace:
+             reset_workspace_manager()
++
++
++@pytest.mark.parametrize("requests", [1, 2, 4, 16])
++def test_row_layout_changes_without_recapture(kernels, requests):
++    """A zero-length query or padded row never inherits another request's dose."""
++    _, row_kernel = kernels
++    doses = torch.arange(requests, device="cuda", dtype=torch.float32) / 4
++    slots = torch.arange(requests, device="cuda", dtype=torch.int64)
++    offsets = torch.arange(requests + 1, device="cuda", dtype=torch.int32) * 2
++    tokens = 2 * requests + 5
++    pad = torch.zeros(tokens, device="cuda", dtype=torch.bool)
++    rows = torch.full((tokens + 3,), -1.0, device="cuda")
++
++    def fill():
++        row_kernel.fill_row_scales(doses, slots, offsets, pad, rows, requests, tokens)
++
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        fill()
++    torch.cuda.current_stream().wait_stream(stream)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        fill()
++    for step in range(9):
++        lengths = [(i + step) % 3 for i in range(requests)]
++        index = [(i + step) % requests for i in range(requests)]
++        slots.copy_(torch.tensor(index, device="cuda"))
++        values = [0]
++        expected = torch.zeros(tokens, device="cuda")
++        for i, size in enumerate(lengths):
++            expected[values[-1]:values[-1] + size] = (index[i] + 1) / 4
++            values.append(values[-1] + size)
++        offsets.copy_(torch.tensor(values, dtype=torch.int32, device="cuda"))
++        mask = (torch.arange(tokens, device="cuda") + step) % 5 == 0
++        pad.copy_(mask)
++        expected[mask] = 0
++        doses.copy_((torch.arange(requests, device="cuda") + 1).float() / 4)
++        graph.replay()
++        assert torch.equal(rows[:tokens], expected)
++        assert (rows[tokens:] == -1).all()
++
++
++def test_dot_keeps_inactive_rows_untouched_and_resolves_cancellation(kernels):
++    ops, _ = kernels
++    writer = torch.ones((3, 5120), dtype=torch.bfloat16, device="cuda")
++    direction = torch.zeros(5120, device="cuda")
++    direction[0], direction[1], direction[-1] = 1.0, 2.0**-28, -1.0
++    writer[1].fill_(float("nan"))
++    dots = torch.full((3, 2), float("nan"), device="cuda")
++    # Pass an unaligned scale slice as seen in sequence-parallel shards.
++    scales = torch.tensor([0.0, 1.0, 0.0, 4.0], device="cuda")[1:]
++    ops.projection_dot(writer.unsqueeze(0), direction, scales, dots)
++    assert torch.isnan(dots[1]).all()
++    assert (dots[[0, 2]].double().sum(1) == 2.0**-28).all()
+diff --git a/tests/v1/worker/test_prepare_kernels.py b/tests/v1/worker/test_prepare_kernels.py
+index a2f8479..96f0443 100644
+--- a/tests/v1/worker/test_prepare_kernels.py
++++ b/tests/v1/worker/test_prepare_kernels.py
+@@ -276,7 +276,9 @@ def test_dead_row_caps_are_declared_before_the_manager_exists(monkeypatch):
+             model_config=SimpleNamespace(get_hidden_size=lambda: 4096),
+             dtype=torch.bfloat16,
+             _language_model=lambda: language_model,
+-            prompt_logprobs_worker=None,
++            # A canonical worker has no Spark projection warmup hook.
++            _use_spark_tilelang=False,
++            prompt_logprobs_worker=object(),
+             structured_outputs_worker=None,
+             sink=None,
+             _greedy_verification_available=lambda: False,

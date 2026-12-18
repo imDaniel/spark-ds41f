@@ -10,13 +10,14 @@ loopback operation. The measurements below describe offline checks on 2026-12-18
 ## What changed
 
 * [vllm/series](vllm/series) replays 24 upstream patches on `f07ca06331e1` to
-  `596a7f5a16e8` and applies eight downstream patches. The result is
-  `1f8abfa2cbf8771951d2053466d3490d6a7783bf` with Git tree
-  `f61108e751cd9b4b9bee949670ae8c38a89a4109`.
+  `596a7f5a16e8` and applies nine downstream patches. The result is
+  `1a1db55a7196d8f546fb32f2c8a0bb796a8e1136` with Git tree
+  `9ad853bb319af3cba058d041585039694bfc79e5`.
   This keeps the upstream model hook for CUDA graph selection. The port handles
   request validation, prefix isolation, dummy rows, graph memory accounting,
   tool argument types and identities, nested controls, byte fallback and
-  the programmatic MoE backend default and four scheduler invariants.
+  the programmatic MoE backend default. It restores four scheduler invariants
+  and covers unmanaged allocations during CUDA graph profiling.
 * The model now lives in [packages/spark_ds41](../../packages/spark_ds41).
   The build verifies the base package digest, replays a local series in a temporary
   tree and verifies the exported package. The base package stays untouched.
@@ -106,7 +107,7 @@ as a separate read-only input if it is absent from the checkpoint directory.
 The CPU runner defaults to the source roots under `/opt/spark-ds41f/candidate`.
 Use `--vllm` and `--package` for alternate prepared test roots and add `--tuned`
 for the tuned package. Ensure imports resolve to the matching prepared sources.
-The compiler check needs Triton, TileLang and nvcc.
+The compiler check needs the pinned TileLang package and nvcc.
 
 The converter verifies both input digests and reads a pinned storage member
 without unpickling. Its own file hash is part of the profile identity.
@@ -124,13 +125,13 @@ wheel matched the prepared sources. The exported wheels imported independently.
 | --- | ---: | ---: |
 | Release files classified with zero problems | 302 | 303 |
 | Files selected for the full release gate | 220 | 221 |
-| CPU tests passed | 1,345 | 1,363 |
-| Skipped cases | 94 | 94 |
+| CPU tests passed | 1,356 | 1,374 |
+| Skipped cases | 101 | 101 |
 | Deselected cases | 136 | 136 |
 | SM121 binaries compiled offline | 10 | 10 |
 
 Classification only enumerates the full gate. CPU counts include 283 engine,
-37 cache and 20 scheduler tests plus 1,005 or 1,023 package tests. Skips cover
+37 cache and 20 scheduler tests plus 1,016 or 1,034 package tests. Skips cover
 GPU execution and one optional GLP input. Selection preserves 28 upstream
 tokenizer exclusions and scopes the cache run to 37 relevant tests.
 [release-tests.json](release-tests.json) records two removed loop tests and
@@ -147,8 +148,21 @@ rejects their silent return. No new tokenizer deselections were added.
   In 32 completed tool turns with empty reasoning, the runtime omits the
   opening token 128821 and retains the closing token. The check permits only
   those exact differences and validates the grounding token in tool arguments.
-* Five Triton and five TileLang kernels compiled for SM121 in each variant.
-  This provides no measurements of device execution or distributed inference.
+* Ten TileLang kernels compiled for SM121 per variant. The row mapping and
+  compensated reductions use the upstream preparation registry. Both writers
+  use the same BF16 rounding and correction code as the fused mHC path.
+* With the 1214 integration sources restored, the real offline configurations
+  exposed six scheduler failures. The fix restores completed-prefix publication,
+  empty-draft statistics, encoder eviction ownership and lookahead progress.
+  All 22 focused cases passed with the unchanged assertions.
+* The isolated worker heap-freeze test loads the pinned OPT-125M checkpoint.
+  The Spark warmup registration now uses the same backend decision as worker
+  construction. All 58 GPU worker cases passed in the focused run.
+* In a follow-up device run, 227 cases in seven files passed with the corrected
+  sources mounted on the candidate image. This includes two real CUDA graph
+  pools, a controlled 0 or 256 MiB native allocation, changing request layouts
+  at 1, 2, 4 and 16 slots and the package-wide TileLang requirement.
+  These results are separate from full image qualification.
 
 Before promotion, build and qualify each full image on a reserved TP4 ring.
 Check cold and repeat boots, graph capture and memory at 16 slots, ordinary and

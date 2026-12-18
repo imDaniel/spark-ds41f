@@ -1,0 +1,573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:39:56 +0800
+Subject: [PATCH] Use the 1214 TileLang backend for every Attention kernel
+
+Upstream base: christopherowen/spark-ds41f 759419e964f76b9df154a9828ebe1dd3760687a4, packages/spark_ds41
+Rationale: The earlier port retained standalone Triton row and projection kernels. Declare and bind these calls through the package's TileLang registry.
+Quality impact: GPU query offsets, compensated dot products, rank-order BF16 writers and the mHC rounding sequence remain explicit. Zero-dose rows keep their original bits.
+Tests: SM121 compilation, FP64 oracle, CUDA replay, mixed rows, adaptive layouts and the package-wide backend check.
+Upstream status: Local implementation for the ressl Attention profile.
+
+diff --git a/spark_ds41/steering/ops.py b/spark_ds41/steering/ops.py
+index 864a9bb..f6c3e93 100644
+--- a/spark_ds41/steering/ops.py
++++ b/spark_ds41/steering/ops.py
+@@ -1,107 +1,181 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Opaque graph-safe projection at the attention writer -> mHC boundary."""
++"""Compensated TileLang projection at the BF16 Attention writer boundary."""
++from functools import cache
+ 
+ import torch
+-
+-from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+-    TritonWarmupTensor,
+-    triton_kernel_dispatcher_with_warmup,
+-    triton_warmup_inputs,
+-)
+-from vllm.triton_utils import tl, triton
+-
+-
+-@triton.jit
+-def _sum_pair(ah, al, bh, bl):
+-    total = ah + bh
+-    part = total - ah
+-    residual = (ah - (total - part)) + (bh - part)
+-    low = (al + bl) + residual
+-    low = tl.where(tl.abs(total) < float("inf"), low, 0.0)
+-    high = total + low
+-    part = high - total
+-    residual = (total - (high - part)) + (low - part)
+-    return high, tl.where(tl.abs(high) < float("inf"), residual, 0.0)
+-
+-
+-@triton.jit(do_not_specialize=["num_rows", "part_stride", "alpha"])
+-def _project_kernel(
+-    source,
+-    direction,
+-    scales,
+-    output,
+-    num_rows,
+-    part_stride,
+-    alpha,
+-    HIDDEN: tl.constexpr,
+-    WORLD: tl.constexpr,
+-    BLOCK: tl.constexpr,
+-):
+-    row = tl.program_id(0)
+-    scale = tl.load(scales + row).to(tl.float32)
+-    # A single writer can be left byte-for-byte intact. Rank parts must be
+-    # materialized even at zero dose, with the existing BF16 sum boundary.
+-    if (WORLD != 1) | ((scale != 0.0) & (alpha != 0.0)):
+-        h = tl.arange(0, BLOCK)
+-        value = tl.load(source + row * HIDDEN + h, h < HIDDEN, other=0).to(tl.float32)
+-        for rank in tl.static_range(1, WORLD):
+-            value = value + tl.load(
+-                source + rank * part_stride + row * HIDDEN + h, h < HIDDEN, other=0
+-            ).to(tl.float32)
+-        value = value.to(tl.bfloat16).to(tl.float32)
+-        if (scale != 0.0) & (alpha != 0.0):
+-            d = tl.load(direction + h, h < HIDDEN, other=0).to(tl.float32)
+-            product = value * d
+-            residual = tl.fma(value, d, -product)
+-            residual = tl.where(tl.abs(product) < float("inf"), residual, 0.0)
+-            dot_hi, dot_lo = tl.reduce(
+-                (product, residual), axis=0, combine_fn=_sum_pair
+-            )
+-            if tl.abs(dot_hi) < float("inf"):
+-                factor = scale * alpha
+-                factor_lo = tl.fma(scale, alpha, -factor)
+-                coefficient = factor * d
+-                coefficient_lo = tl.fma(factor, d, -coefficient) + factor_lo * d
+-                correction = (
+-                    coefficient * dot_lo + coefficient_lo * dot_hi
+-                ) + coefficient_lo * dot_lo
+-                value = tl.fma(-coefficient, dot_hi, value) - correction
+-            else:
+-                value = value - ((scale * alpha) * d) * dot_hi
+-        tl.store(output + row * HIDDEN + h, value.to(tl.bfloat16), h < HIDDEN)
+-
+-
+-def _warmup_inputs(*, hidden, world, scales_aligned):
+-    return triton_warmup_inputs(
+-        _project_kernel,
+-        TritonWarmupTensor(torch.bfloat16),
+-        TritonWarmupTensor(torch.float32),
+-        TritonWarmupTensor(torch.float32, aligned=scales_aligned),
+-        TritonWarmupTensor(torch.bfloat16),
+-        128,
+-        128 * hidden,
+-        2.5,
+-        HIDDEN=hidden,
+-        WORLD=world,
+-        BLOCK=triton.next_power_of_2(hidden),
+-        grid=(128,),
+-        num_warps=8,
+-        enable_fp_fusion=False,
++from vllm.tilelang_utils import T, tilelang
++
++from ..tilelang import prepare
++from .consume import project_columns
++
++
++@T.macro
++def _add_pair(a, bh, bl):
++    # Add two (hi, lo) FP32 expansions, keeping roundoff through both
++    # additions. Explicit IEEE operations prevent contraction/reassociation.
++    ah = a[0]
++    al = a[1]
++    total = T.ieee_add(ah, bh)
++    part = T.ieee_sub(total, ah)
++    residual = T.ieee_add(
++        T.ieee_sub(ah, T.ieee_sub(total, part)), T.ieee_sub(bh, part)
++    )
++    low = T.if_then_else(
++        T.abs(total) < T.float32(float("inf")),
++        T.ieee_add(T.ieee_add(al, bl), residual), T.float32(0),
++    )
++    high = T.ieee_add(total, low)
++    low_part = T.ieee_sub(high, total)
++    error = T.ieee_add(
++        T.ieee_sub(total, T.ieee_sub(high, low_part)), T.ieee_sub(low, low_part)
+     )
++    a[0] = high
++    a[1] = T.if_then_else(T.abs(high) < T.float32(float("inf")), error, T.float32(0))
++
++
++@T.macro
++def _warp_sum(a):
++    for step in T.unroll(5):
++        b_hi = T.shfl_xor(a[0], 1 << step)
++        b_lo = T.shfl_xor(a[1], 1 << step)
++        _add_pair(a, b_hi, b_lo)
++
++
++@tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
++def projection_kernel(hidden: int, world: int, dot_only: bool):
++    # One block per row. The same reduction serves the fused and standalone
++    # paths. No scratch allocation or host scalar read occurs during replay.
++    threads = 320
++    vec = 8
++    chunks = hidden // (threads * vec)
++    warps = threads // 32
++    assert world in (1, 4) and hidden > 0 and hidden % (threads * vec) == 0
++    tokens = T.dynamic("tokens")
++
++    @T.macro
++    def _project(parts, direction, scales, output, alpha, row):
++        tx = T.get_thread_binding()
++        dose = T.alloc_local((1,), T.float32)
++        dose[0] = scales[row]
++        # The entire block takes the same branch before any barrier. Rank
++        # parts still need materializing when the dose is zero.
++        if dot_only or world == 1:
++            if dose[0] == 0.0 or alpha == 0.0:
++                T.thread_return()
++        values = T.alloc_local((chunks * vec,), T.bfloat16)
++        pv = T.alloc_local((world * vec,), T.bfloat16)
++        total = T.alloc_var(T.float32)
++        pair = T.alloc_local((2,), T.float32)
++        partial = T.alloc_shared((warps, 2), T.float32)
++        dots = T.alloc_shared((1, 2), T.float32)
++        for c in T.unroll(chunks):
++            for r in T.unroll(world):
++                for v in T.vectorized(vec):
++                    pv[r * vec + v] = parts[r, row, (c * threads + tx) * vec + v]
++            for v in T.unroll(vec):
++                total = T.Cast(T.float32, pv[v])
++                for r in T.unroll(1, world):
++                    total = T.ieee_add(total, T.Cast(T.float32, pv[r * vec + v]))
++                values[c * vec + v] = T.Cast(T.bfloat16, total)
++        if dose[0] != 0.0 and alpha != 0.0:
++            pair[0] = T.float32(0)
++            pair[1] = T.float32(0)
++            for c in T.unroll(chunks):
++                for v in T.unroll(vec):
++                    value = T.Cast(T.float32, values[c * vec + v])
++                    d = direction[(c * threads + tx) * vec + v]
++                    product = T.ieee_mul(value, d)
++                    residual = T.if_then_else(
++                        T.abs(product) < T.float32(float("inf")),
++                        T.ieee_fmaf(value, d, -product), T.float32(0),
++                    )
++                    _add_pair(pair, product, residual)
++            _warp_sum(pair)
++            if tx % 32 == 0:
++                partial[tx // 32, 0] = pair[0]
++                partial[tx // 32, 1] = pair[1]
++            T.sync_threads()
++            if tx < 32:
++                pair[0] = T.if_then_else(tx < warps, partial[tx, 0], T.float32(0))
++                pair[1] = T.if_then_else(tx < warps, partial[tx, 1], T.float32(0))
++                _warp_sum(pair)
++                if tx == 0:
++                    if dot_only:
++                        output[row, 0] = pair[0]
++                        output[row, 1] = pair[1]
++                    else:
++                        dots[0, 0] = pair[0]
++                        dots[0, 1] = pair[1]
++        if not dot_only:
++            T.sync_threads()
++            xv = T.alloc_local((vec,), T.bfloat16)
++            for c in T.unroll(chunks):
++                col = (c * threads + tx) * vec
++                for v in T.unroll(vec):
++                    xv[v] = values[c * vec + v]
++                # Share the exact rounding sequence with the fused mHC fold.
++                project_columns(xv, direction, dose, dots, alpha, 0, col, vec)
++                for v in T.vectorized(vec):
++                    if world == 1:
++                        parts[0, row, col + v] = xv[v]
++                    else:
++                        output[row, col + v] = xv[v]
++
++    if dot_only:
++        @T.prim_func
++        def dot(
++            parts: T.Tensor((world, tokens, hidden), T.bfloat16),
++            direction: T.Tensor((hidden,), T.float32),
++            scales: T.Tensor((tokens,), T.float32),
++            dots: T.Tensor((tokens, 2), T.float32),
++        ):
++            with T.Kernel(tokens, threads=threads) as row:
++                _project(parts, direction, scales, dots, T.float32(1.0), row)
++        return dot
++
++    if world == 1:
++        @T.prim_func
++        def writer(
++            parts: T.Tensor((1, tokens, hidden), T.bfloat16),
++            direction: T.Tensor((hidden,), T.float32),
++            scales: T.Tensor((tokens,), T.float32),
++            alpha: T.float32,
++        ):
++            with T.Kernel(tokens, threads=threads) as row:
++                _project(parts, direction, scales, parts, alpha, row)
++        return writer
++
++    @T.prim_func
++    def project(
++        parts: T.Tensor((world, tokens, hidden), T.bfloat16),
++        direction: T.Tensor((hidden,), T.float32),
++        scales: T.Tensor((tokens,), T.float32),
++        output: T.Tensor((tokens, hidden), T.bfloat16),
++        alpha: T.float32,
++    ):
++        with T.Kernel(tokens, threads=threads) as row:
++            _project(parts, direction, scales, output, alpha, row)
++    return project
+ 
+ 
+-_launcher = triton_kernel_dispatcher_with_warmup(warmup_inputs=_warmup_inputs)(
+-    _project_kernel
+-)
++@cache
++def _bound(hidden, world, dot_only):
++    return projection_kernel(hidden, world, dot_only)
+ 
+ 
+ def register_projection_warmups(hidden, worlds=(1, 4)):
+-    for world in worlds:
+-        for scales_aligned in (True, False):
+-            _launcher.register_warmup(
+-                hidden=hidden, world=world, scales_aligned=scales_aligned
+-            )
++    prepare.declare(
++        lambda: [prepare.call(projection_kernel, hidden, w, False) for w in worlds],
++        bind=lambda: [_bound(hidden, w, False) for w in worlds],
++    )
++
++
++def register_dot_warmups(hidden):
++    prepare.declare(
++        lambda: [prepare.call(projection_kernel, hidden, 1, True)],
++        bind=lambda: _bound(hidden, 1, True),
++    )
+ 
+ 
+ def _launch(source, direction, scales, output, alpha, world):
+@@ -111,8 +185,9 @@ def _launch(source, direction, scales, output, alpha, world):
+         or source.dtype != torch.bfloat16
+         or direction.dtype != torch.float32
+         or scales.dtype != torch.float32
+-        or scales.numel() != rows
+-        or direction.numel() != hidden
++        or scales.shape != (rows,)
++        or direction.shape != (hidden,)
++        or any(t.device != source.device for t in (output, direction, scales))
+         or not source.is_contiguous()
+         or not output.is_contiguous()
+         or not direction.is_contiguous()
+@@ -120,20 +195,11 @@ def _launch(source, direction, scales, output, alpha, world):
+     ):
+         raise ValueError("Invalid steering projection tensor geometry/dtype/layout")
+     if rows:
+-        _launcher[(rows,)](
+-            source,
+-            direction,
+-            scales,
+-            output,
+-            rows,
+-            source.stride(0) if world != 1 else 0,
+-            alpha,
+-            HIDDEN=hidden,
+-            WORLD=world,
+-            BLOCK=triton.next_power_of_2(hidden),
+-            num_warps=8,
+-            enable_fp_fusion=False,
+-        )
++        kernel = _bound(hidden, world, False)
++        if world == 1:
++            kernel(source.unsqueeze(0), direction, scales, alpha)
++        else:
++            kernel(source, direction, scales, output, alpha)
+ 
+ 
+ @torch.library.custom_op("ds41_steering::project_writer", mutates_args=("writer",))
+@@ -179,67 +245,6 @@ def apply_projection(writer, direction, scales, scratch, alpha):
+     return writer
+ 
+ 
+-@triton.jit(do_not_specialize=["part_stride"])
+-def _dot_kernel(
+-    source,
+-    direction,
+-    scales,
+-    dots,
+-    part_stride,
+-    HIDDEN: tl.constexpr,
+-    WORLD: tl.constexpr,
+-    BLOCK: tl.constexpr,
+-):
+-    row = tl.program_id(0)
+-    # Inactive rows do not read the writer, direction or dot workspace. The
+-    # consumer takes the same branch before reading either component.
+-    if tl.load(scales + row) != 0.0:
+-        h = tl.arange(0, BLOCK)
+-        value = tl.load(source + row * HIDDEN + h, h < HIDDEN, other=0).to(tl.float32)
+-        for rank in tl.static_range(1, WORLD):
+-            value = value + tl.load(
+-                source + rank * part_stride + row * HIDDEN + h, h < HIDDEN, other=0
+-            ).to(tl.float32)
+-        value = value.to(tl.bfloat16).to(tl.float32)
+-        d = tl.load(direction + h, h < HIDDEN, other=0).to(tl.float32)
+-        product = value * d
+-        residual = tl.fma(value, d, -product)
+-        residual = tl.where(tl.abs(product) < float("inf"), residual, 0.0)
+-        hi, lo = tl.reduce((product, residual), axis=0, combine_fn=_sum_pair)
+-        tl.store(dots + row * 2, hi)
+-        tl.store(dots + row * 2 + 1, lo)
+-
+-
+-def _dot_warmup_inputs(*, hidden, world, scales_aligned):
+-    return triton_warmup_inputs(
+-        _dot_kernel,
+-        TritonWarmupTensor(torch.bfloat16),
+-        TritonWarmupTensor(torch.float32),
+-        TritonWarmupTensor(torch.float32, aligned=scales_aligned),
+-        TritonWarmupTensor(torch.float32),
+-        128 * hidden if world != 1 else 0,
+-        HIDDEN=hidden,
+-        WORLD=world,
+-        BLOCK=triton.next_power_of_2(hidden),
+-        grid=(128,),
+-        num_warps=8,
+-        enable_fp_fusion=False,
+-    )
+-
+-
+-_dot_launcher = triton_kernel_dispatcher_with_warmup(warmup_inputs=_dot_warmup_inputs)(
+-    _dot_kernel
+-)
+-
+-
+-def register_dot_warmups(hidden):
+-    for world in (1,):
+-        for aligned in (True, False):
+-            _dot_launcher.register_warmup(
+-                hidden=hidden, world=world, scales_aligned=aligned
+-            )
+-
+-
+ @torch.library.custom_op("ds41_steering::projection_dot", mutates_args=("dots",))
+ def projection_dot(
+     source: torch.Tensor,
+@@ -262,18 +267,7 @@ def projection_dot(
+     ):
+         raise ValueError("Invalid steering dot tensor geometry/dtype/layout/device")
+     if rows:
+-        _dot_launcher[(rows,)](
+-            source,
+-            direction,
+-            scales,
+-            dots,
+-            source.stride(0) if world != 1 else 0,
+-            HIDDEN=hidden,
+-            WORLD=world,
+-            BLOCK=triton.next_power_of_2(hidden),
+-            num_warps=8,
+-            enable_fp_fusion=False,
+-        )
++        _bound(hidden, world, True)(source, direction, scales, dots)
+ 
+ 
+ @projection_dot.register_fake
+diff --git a/spark_ds41/steering/row_kernel.py b/spark_ds41/steering/row_kernel.py
+index abbdf62..92d08b3 100644
+--- a/spark_ds41/steering/row_kernel.py
++++ b/spark_ds41/steering/row_kernel.py
+@@ -1,93 +1,80 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Expand scales using the runner's actual GPU offsets after adaptive verification."""
++"""Expand per-request scales from live device offsets after adaptive verification."""
++from functools import cache
+ 
+ import torch
++from vllm.tilelang_utils import T, tilelang
+ 
+-from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+-    TritonWarmupTensor,
+-    triton_kernel_dispatcher_with_warmup,
+-    triton_warmup_inputs,
+-)
+-from vllm.triton_utils import tl, triton
++from ..tilelang import ced, prepare
+ 
+ 
+-@triton.jit(do_not_specialize=["num_reqs", "num_rows"])
+-def _row_scales_kernel(
+-    request_scales,
+-    slots,
+-    offsets,
+-    padding,
+-    out,
+-    num_reqs,
+-    num_rows,
+-    BLOCK: tl.constexpr,
+-):
+-    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+-    valid = row < num_rows
+-    lo = tl.full((BLOCK,), 0, tl.int32)
+-    hi = tl.full((BLOCK,), num_reqs, tl.int32)
+-    while tl.sum((lo < hi).to(tl.int32), 0) > 0:
+-        mid = (lo + hi) // 2
+-        boundary = tl.load(
+-            offsets + mid + 1, mask=(mid < num_reqs) & valid, other=0x7FFFFFFF
+-        )
+-        right = row >= boundary
+-        searching = lo < hi
+-        lo = tl.where(searching & right, mid + 1, lo)
+-        hi = tl.where(searching & ~right, mid, hi)
+-    end = tl.load(offsets + num_reqs)
+-    live = valid & (row < end) & (lo < num_reqs)
+-    dead = tl.load(padding + row, mask=valid, other=1)
+-    slot = tl.load(slots + lo, mask=live & ~dead, other=0)
+-    scale = tl.load(request_scales + slot, mask=live & ~dead, other=0.0)
+-    tl.store(out + row, scale, mask=valid)
++@tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
++def row_scales_kernel():
++    tokens = T.dynamic("tokens")
++    requests = T.dynamic("requests")
++    capacity = T.dynamic("capacity")
++    bounds = T.dynamic("bounds")
+ 
++    @T.prim_func
++    def expand(
++        scales: T.Tensor((capacity,), T.float32),
++        slots: T.Tensor((requests,), T.int64),
++        offsets: T.Tensor((bounds,), T.int32),
++        padding: T.Tensor((tokens,), T.bool),
++        output: T.Tensor((tokens,), T.float32),
++    ):
++        with T.Kernel(T.ceildiv(tokens, 128), threads=128) as b:
++            row = b * 128 + T.get_thread_binding()
++            if row < tokens:
++                dose = T.alloc_var(T.float32, init=0.0)
++                if not padding[row] and row < offsets[requests]:
++                    # Upper bound skips empty requests, including repeated
++                    # boundaries. An inactive row never dereferences a slot.
++                    lo = T.alloc_var(T.int32, init=0)
++                    hi = T.alloc_var(T.int32)
++                    hi = requests
++                    while lo < hi:
++                        mid = (lo + hi) // 2
++                        if row >= offsets[mid + 1]:
++                            lo = mid + 1
++                        else:
++                            hi = mid
++                    if lo < requests and row >= offsets[lo]:
++                        dose = scales[slots[lo]]
++                output[row] = dose
+ 
+-def _warmup_inputs():
+-    return triton_warmup_inputs(
+-        _row_scales_kernel,
+-        TritonWarmupTensor(torch.float32),
+-        TritonWarmupTensor(torch.int64),
+-        TritonWarmupTensor(torch.int32),
+-        TritonWarmupTensor(torch.bool),
+-        TritonWarmupTensor(torch.float32),
+-        1,
+-        128,
+-        grid=(1,),
+-        BLOCK=128,
+-        num_warps=4,
+-    )
++    return expand
+ 
+ 
+-_launcher = triton_kernel_dispatcher_with_warmup(warmup_inputs=_warmup_inputs)(
+-    _row_scales_kernel
+-)
++@cache
++def _rows():
++    return row_scales_kernel()
+ 
+ 
+ def register_row_warmup():
+-    _launcher.register_warmup()
+-    from ..tilelang import ced, prepare
+-
+     prepare.declare(
+         lambda: [
++            prepare.call(row_scales_kernel),
+             prepare.call(
+                 ced.copy_rows_kernel, *ced.packed_copy_rows_key("float32", (), False)
+-            )
+-        ]
++            ),
++        ],
++        bind=_rows,
+     )
+ 
+ 
+ def fill_row_scales(request_scales, slots, offsets, padding, out, num_reqs, num_rows):
+-    if num_rows:
+-        _launcher[(triton.cdiv(num_rows, 128),)](
+-            request_scales,
+-            slots,
+-            offsets,
+-            padding,
+-            out,
+-            num_reqs,
+-            num_rows,
+-            BLOCK=128,
+-            num_warps=4,
+-        )
++    if (not 0 <= num_rows <= min(out.numel(), padding.numel())
++            or not 0 <= num_reqs <= min(slots.numel(), offsets.numel() - 1)
++            or slots.dtype != torch.int64 or offsets.dtype != torch.int32
++            or padding.dtype != torch.bool or request_scales.dtype != torch.float32
++            or out.dtype != torch.float32
++            or any(t.ndim != 1 or not t.is_contiguous() or t.device != out.device
++                   for t in (request_scales, slots, offsets, padding, out))):
++        raise ValueError("Invalid steering row tensors")
++    if num_rows and num_reqs:
++        _rows()(request_scales, slots[:num_reqs], offsets[:num_reqs + 1],
++                padding[:num_rows], out[:num_rows])
++    elif num_rows:
++        out[:num_rows].zero_()

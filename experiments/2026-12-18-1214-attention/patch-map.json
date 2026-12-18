@@ -173,6 +173,24 @@
         "experiments/2026-12-18-1214-attention/spark_ds41/0509-prompt-logprobs-warmups.patch"
       ],
       "change": "Register prompt-logprob kernels on the Spark TileLang provider only, so the canonical worker can load the offline OPT checkpoint."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0508-profile-native-allocations.patch"
+      ],
+      "change": "Keep the default graph profiler safe before model state attachment and exercise real unmanaged CUDA allocations on the exact Attention path."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0510-tilelang-attention.patch"
+      ],
+      "change": "Replace all standalone Attention kernels with registered TileLang calls using the same BF16 writer as the fused mHC path."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0511-tilelang-control-tests.patch"
+      ],
+      "change": "Exercise GPU row remapping and compensated cancellation, and identify the canonical prompt logprob provider in the warmup fixture."
     }
   ]
 }

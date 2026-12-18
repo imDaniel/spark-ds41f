@@ -14,10 +14,10 @@
     },
     "container": {
       "name": "ds41f-1214-attention",
-      "image": "ds41f-1214-attention:f61108e751-4e80e41af5",
+      "image": "ds41f-1214-attention:9ad853bb31-08039dcac4",
       "expected_labels": {
-        "local.spark-ds41f.vllm.tree": "f61108e751cd9b4b9bee949670ae8c38a89a4109",
-        "local.spark-ds41f.spark_ds41.tree": "4e80e41af5304ec5df2954c94bc1ebe56d2d7ddcfb8def7b949a29f61a829fc7"
+        "local.spark-ds41f.vllm.tree": "9ad853bb319af3cba058d041585039694bfc79e5",
+        "local.spark-ds41f.spark_ds41.tree": "08039dcac4953b425180962d82f3d992f7da5be5fb3d42f6e210c892f45a83fc"
       },
       "mounts": [
         [

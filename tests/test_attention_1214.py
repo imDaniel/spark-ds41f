@@ -99,15 +99,20 @@ class Attention1214Test(unittest.TestCase):
             series = ROOT / inputs["vllm"]["patch_series"]
             paths = [(series.parent / name).resolve() for name in spark.read_series(series)]
             self.assertEqual(paths[:24], [p.resolve() for p in prefix])
-            self.assertEqual(len(paths), 32)
+            self.assertEqual(len(paths), 33)
             package = inputs["spark_ds41"]
-            self.assertEqual(package["patch_count"], 10 if variant else 6)
+            self.assertEqual(package["patch_count"], 12 if variant else 8)
             self.assertEqual(package["base_tree"], upstream["sources"]["spark_ds41"]["expected_tree"])
             with tempfile.TemporaryDirectory() as work:
                 output = Path(work) / "export"
                 spark.export_spark_package(package, output)
                 self.assertEqual(spark.tree_digest(output), package["expected_tree"])
                 self.assertTrue((output / "spark_ds41/steering/profile.py").is_file())
+                for name in ("ops", "row_kernel"):
+                    source = (output / f"spark_ds41/steering/{name}.py").read_text()
+                    self.assertIn("@tilelang.jit", source)
+                    self.assertIn("prepare.declare(", source)
+                    self.assertNotIn("triton", source.lower())
                 discovered = release_tests.package_test_files(output / "tests")
                 self.assertIn("packages/spark_ds41/tests/models/test_deepseek_v4_1_steering_gpu.py",
                               discovered)
