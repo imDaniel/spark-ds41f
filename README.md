@@ -1,6 +1,8 @@
 # spark-ds41f
 
-This fork deploys from `homelab/main`. The site's four-node TP4 ring uses the **1126 Attention maintenance release (PR #60 RC3)** with typed tool arguments, isolated KV prefixes and CUDA Graph warmup for each input variant. It serves the official 1017 weights with the original Attention directions and request scales 0–4. The upstream release sections below describe the integration source. [Site baseline](manifests/baselines/2026-11-28-homelab-1126-attention-fixes-rc3.json) · [Four-node qualification and matched performance](experiments/2026-11-28-pr60-tp4/RESULTS.md) · [Service controls](docs/site-service.md)
+**Fork status.** The release recorded on `homelab/main` is [1126 Attention RC3](experiments/2026-11-28-pr60-tp4/RESULTS.md) with the 1017 weights. The [1214 Attention port](experiments/2026-12-18-1214-attention/README.md) uses new ressl directions and remains an offline experiment with launch disabled. The release overview below describes upstream 1214.
+
+[Site baseline](manifests/baselines/2026-11-28-homelab-1126-attention-fixes-rc3.json) · [Four-node qualification and matched performance](experiments/2026-11-28-pr60-tp4/RESULTS.md) · [Service controls](docs/site-service.md)
 
 
 **DeepSeek V4.1 Flash on DGX Sparks. No switch required.\***

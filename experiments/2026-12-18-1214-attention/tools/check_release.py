@@ -1,0 +1,57 @@
+"""Check the prepared candidate against the upstream gate and recorded 1214 changes."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+EXPERIMENT = Path(__file__).resolve().parents[1]
+ROOT = EXPERIMENT.parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+import release_tests as release  # noqa: E402
+import spark_ds41f as spark  # noqa: E402
+
+
+def main(tuned, manifest):
+    name = "upstreams-tuned.lock.json" if tuned else "upstreams.lock.json"
+    lock = json.loads((EXPERIMENT / name).read_text())
+    inputs = spark.build_inputs(lock)
+    build = spark.build_directory(inputs)
+    problems = spark.build_problems(build, inputs)
+    if problems:
+        raise SystemExit("\n".join(problems))
+    vllm = str(build / "src/vllm")
+    package = build / "context/spark_ds41-source/tests"
+    config = release.load_config(ROOT / "config/release-tests.json")
+    downstream = json.loads((EXPERIMENT / "release-tests.json").read_text())
+    for path, reason in downstream["retired"].items():
+        relative = Path(path).relative_to("packages/spark_ds41/tests")
+        if not reason or path not in config["gate"] or (package / relative).exists():
+            raise SystemExit(f"Review retired candidate-83 loop test: {path}")
+        del config["gate"][path]
+    for group in ("gate", "periodic"):
+        additions = dict(downstream[group])
+        if tuned:
+            additions.update(downstream["tuned"].get(group, {}))
+        for path, reason in additions.items():
+            if release.classify(path, config):
+                raise SystemExit(f"Already classified upstream: {path}")
+            config[group][path] = reason
+    with tempfile.TemporaryDirectory() as work:
+        merged = Path(work) / "release-tests.json"
+        merged.write_text(json.dumps(config))
+        base, head = inputs["vllm"]["revision"], inputs["vllm"]["patch_head"]
+        result = release.check(vllm, base, head, str(merged), pkg_tests=package)
+        if not result and manifest:
+            return release.gate(vllm, head, str(manifest), str(merged), pkg_tests=package)
+        return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tuned", action="store_true")
+    parser.add_argument("--manifest", type=Path)
+    options = parser.parse_args()
+    sys.exit(main(options.tuned, options.manifest))

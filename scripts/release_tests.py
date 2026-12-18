@@ -57,10 +57,15 @@ def test_files(repo: str, head: str) -> list[str]:
 
 
 def package_test_files(pkg_tests: Path | None = PACKAGE_TESTS) -> list[str]:
-    if pkg_tests is None or not pkg_tests.is_dir():
+    if pkg_tests is None:
         return []
+    pkg_tests = Path(pkg_tests)
+    if not pkg_tests.is_dir():
+        return []
+    # Prepared downstream packages keep the same in-image test path.
+    prefix = PACKAGE_TESTS.relative_to(ROOT)
     return sorted(
-        p.relative_to(ROOT).as_posix()
+        (prefix / p.relative_to(pkg_tests)).as_posix()
         for p in pkg_tests.rglob("test_*.py")
         if p.is_file()
     )

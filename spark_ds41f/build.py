@@ -667,6 +667,16 @@ def source_identifier_problems(
     """Problems when an upstream lock, its source manifest and its patch series disagree."""
     problems: list[str] = []
     sources = upstreams.get("sources", {})
+    pkg = sources.get("spark_ds41", {})
+    if not projects and pkg.get("patch_series"):
+        try:
+            package_inputs(pkg)
+        except (SystemExit, OSError) as exc:
+            problems.append(str(exc))
+        manifest_pkg = source_manifest.get("spark_ds41", {})
+        for key in ("base_tree", "patch_series", "patch_count", "patchset_sha256", "expected_tree"):
+            if pkg.get(key) != manifest_pkg.get(key):
+                problems.append(f"spark_ds41: lock {key} differs from source manifest")
     for name in projects or build_projects(sources):
         source = sources.get(name)
         if source is None or missing_patches(source):

@@ -30,6 +30,11 @@ jobs:
           for shape in $(python3 -c 'import json; print(*json.load(open("config/cluster.json"))["shapes"])'); do
             bin/spark --shape "$shape" doctor
           done
+      - name: Check both unpromoted 1214 Attention profiles
+        run: |
+          for config in experiments/2026-12-18-1214-attention/cluster{,-tuned}.json; do
+            bin/spark --cluster-config "$config" doctor
+          done
       - name: Compile helper
         run: python3 -m py_compile bin/spark
       - name: Unit tests
@@ -101,7 +106,7 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           if [ "$EVENT" != pull_request ] || git diff --name-only HEAD^1 HEAD | grep -qE \
-              '^(patches/|upstreams\.lock\.json$|bin/spark$|spark_ds41f/|experiments/[^/]+/(vllm|nccl[^/]*|tilelang|tile_kernels|sparknet)/|experiments/2026-10-03-balanced-policy/)'; then
+              '^(experiments/2026-12-18-1214-attention/|patches/|upstreams\.lock\.json$|bin/spark$|spark_ds41f/|experiments/[^/]+/(vllm|nccl[^/]*|tilelang|tile_kernels|sparknet)/|experiments/2026-10-03-balanced-policy/)'; then
             echo patches=true >> "$GITHUB_OUTPUT"
           else
             echo patches=false >> "$GITHUB_OUTPUT"
@@ -126,6 +131,9 @@ jobs:
         run: scripts/example_site.py
       - name: Apply the local series and check the recorded patch head and tree
         run: bin/spark build prepare --only "${{ matrix.source }}"
+      - name: Replay the shared 1214 Attention vLLM series
+        if: matrix.source == 'vllm'
+        run: bin/spark --cluster-config experiments/2026-12-18-1214-attention/cluster.json build prepare --only vllm
 
   request-steering-stack:
     needs: changes

@@ -84,7 +84,8 @@ GLP_HUB = "{home}/.cache/huggingface/hub"
 GLP_KEYS = ("served_model_name", "repo", "revision", "file", "sha256")
 SIZING_KEYS = ("max_model_len", "max_num_seqs", "max_num_batched_tokens", "kv_cache_memory_bytes",
                "prefix_cache_retention_interval")
-TYPED_FEATURE_KEYS = ("ced", "scheduler", "l2_prefetch", "expert_offload", "pipeline_parallel", "sink")
+TYPED_FEATURE_KEYS = ("ced", "scheduler", "l2_prefetch", "expert_offload", "pipeline_parallel", "sink",
+                      "ds41_steering")
 # Keys a shape may set beside its sizing; anything else belongs to every shape.
 SHAPE_KEYS = {"extends", "nodes", "pipeline_parallel_size", "nodes_config", "fabric", "sizing",
               "cudagraph_mode", "speculative", "environment", "host", "engram_on_disk",
@@ -661,6 +662,24 @@ def _with_additional_config(
     additional: dict[str, object] = {}
     forbidden_env: set[str] = set()
     forbid_expert_prefix = False
+
+    if "ds41_steering" in cluster:
+        # An arm is rendered again after applying its typed scheduler and sink.
+        # Keep Attention in the same payload through shape and site resolution.
+        cfg = cluster["ds41_steering"]
+        required = {"schema_version", "operator_version", "profile_path", "profile_sha256"}
+        if (not isinstance(cfg, dict) or set(cfg) != required
+                or not _is_int(cfg["schema_version"]) or cfg["schema_version"] != 1
+                or cfg["operator_version"] != "attn-writer-project-bf16-rank-order-v1"
+                or not isinstance(cfg["profile_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", cfg["profile_sha256"])
+                or not isinstance(cfg["profile_path"], str)
+                or not cfg["profile_path"].startswith(("/", "hf:"))):
+            raise SystemExit("invalid ds41_steering startup profile")
+        if cluster.get("glp"):
+            raise SystemExit("Attention and GLP require separate startup configurations")
+        forbidden_env.update((STEER_PATH, STEER_MODEL))
+        additional["ds41_steering"] = dict(cfg)
 
     if "ced" in cluster:
         additional["ced"] = _validate_ced(cluster["ced"])

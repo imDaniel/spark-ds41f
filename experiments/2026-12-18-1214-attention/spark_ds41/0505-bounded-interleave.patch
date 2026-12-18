@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:16:35 +0800
+Subject: [PATCH] Gate bounded mixed-prefill scheduling behind the TP4 tuning
+ option
+
+Upstream base: christopherowen/spark-ds41f 759419e964f76b9df154a9828ebe1dd3760687a4, packages/spark_ds41
+Rationale: Limit short-stream priority while a large prefill is running and account for an initial prefix hit.
+Quality impact: Off by default. Opting in trades single long-prefill latency for bounded decode progress.
+Tests: test_tp4_bounded_prefill.py, test_prefill_yield.py and test_aligned_prefill_chunks.py.
+Upstream status: Downstream TP4 scheduler. Behavior and constants ported from the 1214 ring experiment.
+
+diff --git a/spark_ds41/scheduler/mixin.py b/spark_ds41/scheduler/mixin.py
+index 5615945..c0c416b 100644
+--- a/spark_ds41/scheduler/mixin.py
++++ b/spark_ds41/scheduler/mixin.py
+@@ -5,6 +5,7 @@ placeholder widening, and attention-sink provisional draft-zero helpers."""
+ 
+ from __future__ import annotations
+ 
++import os
+ import time
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -62,13 +63,16 @@ class SparkSchedulerMixin:
+             _wrapped_update_from_output._spark_corrupt_wrapped = True  # type: ignore[attr-defined]
+             cls.update_from_output = _wrapped_update_from_output  # type: ignore[assignment]
+ 
+-    _DEEP_CONTEXT_THRESHOLD_TOKENS: int = 262144
++    # Select only in the qualified shape's experimental TP4 process. Keep
++    # upstream behavior when running stock scheduler contracts in this image.
++    _BOUNDED_TP4 = os.environ.get("SPARK_DS41F_BOUNDED_TP4") == "1"
++    _DEEP_CONTEXT_THRESHOLD_TOKENS: int = 0 if _BOUNDED_TP4 else 262144
+     _ULTRA_DEEP_CONTEXT_THRESHOLD_TOKENS: int = 524288
+     _DEEP_CONTEXT_CHUNK_GRID: int = 2048
+-    _DEEP_CONTEXT_CHUNK_TIER: int = 4096
++    _DEEP_CONTEXT_CHUNK_TIER: int = 6144 if _BOUNDED_TP4 else 4096
+     _ULTRA_DEEP_CONTEXT_CHUNK_TIER: int = 2048
+-    _PREFILL_DECODE_INTERLEAVE_STEPS: int = 2
+-    _PREFILL_DECODE_STALL_THRESHOLD_S: float = 1.0
++    _PREFILL_DECODE_INTERLEAVE_STEPS: int = 64 if _BOUNDED_TP4 else 2
++    _PREFILL_DECODE_STALL_THRESHOLD_S: float = 0.15 if _BOUNDED_TP4 else 1.0
+     _PREFILL_STEP_FIXED_S: float = 0.1517
+     _PREFILL_STEP_MARGINAL_S_PER_TOK: float = 1.969e-4
+     _PREFILL_STEP_ATTN_S_PER_TOK2: float = 2.044e-9
+@@ -182,6 +186,14 @@ class SparkSchedulerMixin:
+         )
+         if threshold <= 0:
+             return num_new_tokens
++        if (
++            SparkSchedulerMixin._BOUNDED_TP4
++            and not num_runnable_decodes
++            and getattr(self, "prefill_yield", False)
++            and threshold == 16192
++            and num_computed_tokens + num_new_tokens >= threshold
++        ):
++            threshold = 4096 if num_computed_tokens < 8192 else 12288
+         return min(num_new_tokens, threshold - num_computed_tokens % threshold)
+ 
+     def _spark_context_aware_chunk_threshold(
+@@ -319,6 +331,48 @@ class SparkSchedulerMixin:
+             yield_now, num_runnable_decodes=num_runnable_decodes
+         )
+ 
++    def _x4_interleave_steps(self, num_runnable_decodes: int) -> int:
++        """Grant bounded extra decode steps to short streams beside a long prompt."""
++        # Re-evaluate at a chunk boundary, never on the CUDA critical path.
++        if 1 <= num_runnable_decodes <= 4 and any(
++            not r.is_prefill_chunk
++            and not self._needs_no_more_steps(r)
++            and r.num_prompt_tokens < self.scheduler_config.long_prefill_token_threshold
++            and r.num_output_tokens < 256
++            and (r.num_output_tokens < 16
++                 or r.num_output_tokens < (getattr(r, "max_tokens", 0) or 0)
++                    <= r.num_output_tokens + 256)
++            for r in self.running
++        ):
++            # Charge at grant time, even if a short stream ends early. A new
++            # arrival cannot renew the budget of an unfinished long prefill.
++            pending = [r for r in self.running if r.is_prefill_chunk]
++            pending.extend(self._inflight_prefills)
++            # Do not delay a medium prompt just because it needed a second chunk.
++            def uncached_length(r):
++                # Initial local+external prefix hit, not the running progress of
++                # the current prefill. Never change the length test mid-prompt.
++                stats = getattr(r, "prefill_stats", None)
++                if (not getattr(r, "num_preemptions", 0)
++                        and getattr(stats, "num_prompt_tokens", 0) == r.num_prompt_tokens):
++                    cached = getattr(stats, "num_cached_tokens", 0)
++                    if 0 < cached <= r.num_prompt_tokens:
++                        return r.num_prompt_tokens - cached
++                return r.num_prompt_tokens
++            smallest = min((uncached_length(r) for r in pending), default=0)
++            ceiling = min(128, (smallest - 16192) // 128)
++            if ceiling <= 0:
++                return 2
++            ids = {r.request_id for r in pending}
++            if not ids:
++                return 2
++            spent = getattr(self, "_x4_decode_grants", {})
++            available = ceiling - max(spent.get(k, 0) for k in ids)
++            extra = min(self._PREFILL_DECODE_INTERLEAVE_STEPS - 2, max(0, available))
++            self._x4_decode_grants = {k: spent.get(k, 0) + extra for k in ids}
++            return 2 + extra
++        return 2
++
+     def _spark_begin_step_yield(
+         self,
+         long_prefill_threshold: int,
+@@ -355,7 +409,9 @@ class SparkSchedulerMixin:
+             self._last_prefill_output_id = None
+             if self._prefill_stall_accum_s >= self._PREFILL_DECODE_STALL_THRESHOLD_S:
+                 self._prefill_decode_interleave_remaining = (
+-                    self._PREFILL_DECODE_INTERLEAVE_STEPS
++                    self._x4_interleave_steps(num_runnable_decodes)
++                    if SparkSchedulerMixin._BOUNDED_TP4
++                    else self._PREFILL_DECODE_INTERLEAVE_STEPS
+                 )
+                 self._prefill_stall_accum_s = 0.0
+ 
+@@ -446,6 +502,8 @@ class SparkSchedulerMixin:
+             self._last_prefill_output_id = None
+ 
+     def _spark_forget_request(self, request_id: str) -> None:
++        if SparkSchedulerMixin._BOUNDED_TP4 and hasattr(self, "_x4_decode_grants"):
++            self._x4_decode_grants.pop(request_id, None)
+         if hasattr(self, "_prefill_yield_since"):
+             self._prefill_yield_since.pop(request_id, None)
+         if hasattr(self, "_first_decode_due"):
+diff --git a/tests/v1/core/test_tp4_bounded_prefill.py b/tests/v1/core/test_tp4_bounded_prefill.py
+new file mode 100644
+index 0000000..9795c5e
+--- /dev/null
++++ b/tests/v1/core/test_tp4_bounded_prefill.py
+@@ -0,0 +1,113 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Tail latency guardrails for the optional TP4 scheduler."""
++
++from types import SimpleNamespace as NS
++
++import pytest
++
++from spark_ds41.scheduler.mixin import SparkSchedulerMixin as Scheduler
++
++
++def pending(prompt, cached=0, preemptions=0, request_id="large"):
++    return NS(
++        request_id=request_id,
++        num_prompt_tokens=prompt,
++        is_prefill_chunk=True,
++        num_preemptions=preemptions,
++        prefill_stats=NS(num_prompt_tokens=prompt, num_cached_tokens=cached),
++    )
++
++
++@pytest.fixture
++def scheduler(monkeypatch):
++    engine = Scheduler.__new__(Scheduler)
++    engine.scheduler_config = NS(long_prefill_token_threshold=16192)
++    engine.prefill_yield = True
++    engine.running = [
++        NS(
++            request_id="small",
++            num_prompt_tokens=34,
++            num_output_tokens=10,
++            is_prefill_chunk=False,
++            max_tokens=1024,
++        ),
++        pending(50000),
++    ]
++    engine._inflight_prefills = []
++    engine._needs_no_more_steps = lambda _: False
++    for name, value in (
++        ("_BOUNDED_TP4", True),
++        ("_DEEP_CONTEXT_THRESHOLD_TOKENS", 0),
++        ("_DEEP_CONTEXT_CHUNK_TIER", 6144),
++        ("_PREFILL_DECODE_INTERLEAVE_STEPS", 64),
++        ("_PREFILL_DECODE_STALL_THRESHOLD_S", 0.15),
++    ):
++        monkeypatch.setattr(Scheduler, name, value)
++    return engine
++
++
++@pytest.mark.parametrize(
++    "start,remaining,concurrent,expected",
++    [
++        (0, 1000, 0, 1000),
++        (0, 16192, 0, 4096),
++        (4096, 50000, 0, 4096),
++        (8192, 50000, 0, 4096),
++        (12288, 50000, 0, 12288),
++        (0, 50000, 1, 6144),
++        (12288, 50000, 4, 6144),
++        (524288, 50000, 1, 2048),
++    ],
++)
++def test_bounded_prefill_alignment(scheduler, start, remaining, concurrent, expected):
++    assert scheduler._aligned_prefill_chunk(start, remaining, concurrent) == expected
++
++
++def test_decode_grants_follow_pending_request_lifetime(scheduler):
++    grant = scheduler._x4_interleave_steps
++    assert grant(0) == grant(5) == 2
++    assert grant(1) == grant(4) == 64
++    scheduler.running[0].request_id = "a-new-short-stream"
++    assert grant(1) == 6
++    assert grant(1) == 2
++    assert scheduler._x4_decode_grants == {"large": 128}
++    scheduler._spark_forget_request("large")
++    assert not scheduler._x4_decode_grants
++
++
++def test_smallest_uncached_prompt_bounds_grant(scheduler):
++    grant = scheduler._x4_interleave_steps
++    scheduler._inflight_prefills = [pending(50000, cached=40000, request_id="cached")]
++    assert grant(1) == 2
++    scheduler._inflight_prefills = [pending(16192 + 128 * 3, request_id="medium")]
++    assert grant(1) == 5
++    assert grant(1) == 2
++    scheduler._inflight_prefills = []
++    assert grant(1) == 64
++
++
++def test_bound_never_renews_during_preemption(scheduler):
++    scheduler.running[1] = pending(50000, cached=40000, preemptions=1)
++    assert scheduler._x4_interleave_steps(1) == 64
++    scheduler.running[1].num_preemptions += 1
++    assert scheduler._x4_interleave_steps(1) == 64
++    assert scheduler._x4_interleave_steps(1) == 6
++
++
++@pytest.mark.parametrize(
++    "output,limit,expected",
++    [
++        (15, 1000, 64),
++        (16, 1000, 2),
++        (200, 456, 64),
++        (200, 457, 2),
++        (256, 300, 2),
++        (20, 20, 2),
++    ],
++)
++def test_only_early_or_finishing_streams_get_priority(
++    scheduler, output, limit, expected
++):
++    scheduler.running[0].num_output_tokens = output
++    scheduler.running[0].max_tokens = limit
++    assert scheduler._x4_interleave_steps(1) == expected

@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:26:19 +0800
+Subject: [PATCH] Require rejection of partial DSML calls in both extraction
+ paths
+
+Upstream base: christopherowen/spark-ds41f 759419e964f76b9df154a9828ebe1dd3760687a4, packages/spark_ds41
+Rationale: Exercise the two truncated cases against whole text and four streaming chunk widths. Keep the diagnostic switch observable.
+Quality impact: Assert an explicit generation error and protect raw argument values. Complete tool contracts remain unchanged.
+Tests: test_deepseek_v41_structural_closers.py on the actual 1214 tokenizer.
+Upstream status: Downstream 1214 contract aligned with seam 0022 and the companion text-path fix.
+
+diff --git a/tests/parser/test_deepseek_v41_structural_closers.py b/tests/parser/test_deepseek_v41_structural_closers.py
+index 4351a50..fc0476c 100644
+--- a/tests/parser/test_deepseek_v41_structural_closers.py
++++ b/tests/parser/test_deepseek_v41_structural_closers.py
+@@ -14,6 +14,7 @@ import pytest
+ 
+ import vllm.parser.deepseek_v41 as v41mod
+ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
++from vllm.exceptions import GenerationError
+ from vllm.parser.engine.registered_adapters import (
+     DeepSeekV41ParserReasoningAdapter,
+ )
+@@ -113,7 +114,6 @@ UNCHANGED = {
+     "K_missing_string_attr",
+     "L_omit_invoke_end",
+     "M_omit_param_close_before_next_head",
+-    "O_truncated_mid_value",
+     "T_text_after_block",
+     "U_json_body",
+ }
+@@ -256,17 +256,25 @@ def test_structural_dsml_active_by_default() -> None:
+ @pytest.mark.parametrize("case_name", sorted(CASES))
+ def test_structural_closer_matrix_case(tokenizer, case_name: str) -> None:
+     text = CASES[case_name]
++    if case_name in TRUNCATION:
++        # An incomplete second argument must never authorize a path-only call.
++        for chunk in (0, 1, 3, 7, 10**6):
++            with pytest.raises(GenerationError, match="incomplete DSML parameter") as exc:
++                if chunk:
++                    _run_stream(tokenizer, text, chunk)
++                else:
++                    _run_nonstream(tokenizer, text)
++            assert "a.txt" not in str(exc.value)
++            assert "partial tex" not in str(exc.value)
++        return
+     ns = _run_nonstream(tokenizer, text)
+     for chunk in (1, 3, 7, 10**6):
+         st = _run_stream(tokenizer, text, chunk)
+         for call in st["calls"]:
+-            if case_name in TRUNCATION:
+-                continue
+             assert call["json_ok"], f"G1 {case_name} chunk={chunk}: {call['args']!r}"
+-        if case_name not in TRUNCATION:
+-            assert _calls_of(st) == _calls_of(ns), (
+-                f"G2 {case_name} chunk={chunk}: stream {_calls_of(st)} != nonstream {_calls_of(ns)}"
+-            )
++        assert _calls_of(st) == _calls_of(ns), (
++            f"G2 {case_name} chunk={chunk}: stream {_calls_of(st)} != nonstream {_calls_of(ns)}"
++        )
+     if case_name in FIXED:
+         assert _calls_of(ns) == FIXED[case_name]
+     if case_name in ("N_omit_param_close_then_invoke_end", "N2_omit_param_close_then_invoke_end_eos"):
+@@ -379,11 +387,11 @@ sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
+ import tests.conftest  # noqa: F401
+ from vllm.tokenizers import get_tokenizer
+ from tests.parser.test_deepseek_v41_structural_closers import (
+-    CASES, UNCHANGED, FIXED, _run_nonstream, _run_stream, _calls_of,
++    CASES, UNCHANGED, FIXED, TRUNCATION, _run_nonstream, _run_stream, _calls_of,
+ )
+ tok = get_tokenizer({tokenizer_path!r}, tokenizer_mode="deepseek_v41")
+ out = {{}}
+-for k in sorted(UNCHANGED | set(FIXED)):
++for k in sorted(UNCHANGED | set(FIXED) | TRUNCATION):
+     out[k] = {{
+         "ns": _run_nonstream(tok, CASES[k]),
+         "s1": _run_stream(tok, CASES[k], 1),
+@@ -399,6 +407,10 @@ print(json.dumps(out))
+         text=True,
+     )
+     kill = json.loads(proc.stdout)
++    for k in TRUNCATION:
++        # The disabled diagnostic path still exhibits the old partial result.
++        assert _calls_of(kill[k]["ns"]) == [("write_file", {"path": "a.txt"})]
++        assert _calls_of(kill[k]["s1"])
+     for k in UNCHANGED:
+         assert kill[k]["ns"] == _run_nonstream(tokenizer, CASES[k])
+         assert kill[k]["s1"] == _run_stream(tokenizer, CASES[k], 1)

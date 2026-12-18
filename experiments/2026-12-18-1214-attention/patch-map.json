@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "previous": "f5fd75493c85dd0f2c5b68d04a7b77f61f07a0a9",
+  "upstream": "759419e964f76b9df154a9828ebe1dd3760687a4",
+  "ports": [
+    {
+      "previous": "experiments/2026-11-28-1126-attention/vllm/0500-Bind-attention-profiles-to-request-and-prefix-cache-.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0503-request-and-cache.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0501-attention-runtime.patch"
+      ],
+      "change": "Bind the profile at startup and validate per-request selection before cache admission."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention/vllm/0501-Track-attention-scales-across-V2-request-slots-and-g.patch",
+      "current": [
+        "experiments/2026-10-26-spark-ds41f-candidate/candidate-83/vllm/0024-Specialize-unsteered-and-steered-CUDA-graphs-via-Mod.patch",
+        "experiments/2026-12-18-1214-attention/vllm/0504-capture-profiling.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0501-attention-runtime.patch"
+      ],
+      "change": "Move V2 slot tracking and CED row controls into the package. Use the model hook for graph dispatch."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention/vllm/0502-Apply-request-scaled-attention-projection-to-1126-wr.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0501-attention-runtime.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0502-attention-contracts.patch"
+      ],
+      "change": "Project the rank-ordered BF16 writer before mHC in the package kernel path."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention/vllm/0503-Protect-literal-controls-in-nested-JSON-keys-and-val.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0500-protocol-key-subtrees.patch",
+        "experiments/2026-12-18-1214-attention/vllm/0501-tool-history.patch"
+      ],
+      "change": "Use the protocol key subtrees from #1409 and retain nested value and type checks."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention/vllm/0504-Align-byte-fallback-text-before-matching-stripped-st.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0502-byte-fallback.patch"
+      ],
+      "change": "Preserve byte-aligned fallback decoding for stripped controls."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention/vllm/0505-Verify-attention-hooks-and-kernel-contracts-on-1126.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0502-attention-contracts.patch",
+        "experiments/2026-12-18-1214-attention/vllm/0503-request-and-cache.patch"
+      ],
+      "change": "Move model contracts and kernel coverage into the package and keep engine boundary tests in vLLM."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention-rc2/vllm/0500-config-fixtures-and-live-mxfp8-rows.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0502-attention-contracts.patch"
+      ],
+      "change": "Update configuration fixtures and MXFP8 live row tests for the 1214 package."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention-rc3/vllm/0500-real-capture-descriptors-and-variant-memory.patch",
+      "current": [
+        "experiments/2026-10-26-spark-ds41f-candidate/candidate-83/vllm/0024-Specialize-unsteered-and-steered-CUDA-graphs-via-Mod.patch",
+        "experiments/2026-12-18-1214-attention/vllm/0504-capture-profiling.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0501-attention-runtime.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0502-attention-contracts.patch"
+      ],
+      "change": "Retain real capture descriptors and account for both variants in the fixed KV memory path."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention-fixes/vllm/0500-preserve-tool-argument-types.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0501-tool-history.patch"
+      ],
+      "change": "Preserve the original types of tool arguments."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention-fixes/vllm/0501-isolate-attention-prefix-cache-keys.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0503-request-and-cache.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0501-attention-runtime.patch"
+      ],
+      "change": "Separate prefix-cache keys by operator, profile and effective scale."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention-fixes/vllm/0502-warm-each-graph-input-variant.patch",
+      "current": [
+        "experiments/2026-10-26-spark-ds41f-candidate/candidate-83/vllm/0024-Specialize-unsteered-and-steered-CUDA-graphs-via-Mod.patch",
+        "experiments/2026-12-18-1214-attention/vllm/0504-capture-profiling.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0501-attention-runtime.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0502-attention-contracts.patch"
+      ],
+      "change": "Reuse upstream graph specialization and warm both input variants."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention-fixes-rc2/vllm/0503-preserve-tool-argument-json-depth.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0501-tool-history.patch"
+      ],
+      "change": "Preserve nested JSON depth across tool history serialization."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention-fixes-rc2/vllm/0504-validate-cache-salt-and-snapshot-attention-requests.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0503-request-and-cache.patch"
+      ],
+      "change": "Validate the salt and snapshot request controls before hashing."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention-fixes-rc2/vllm/0505-preserve-tool-result-identity.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0501-tool-history.patch"
+      ],
+      "change": "Keep result identities when reconstructing tool history."
+    },
+    {
+      "previous": "experiments/2026-11-28-1126-attention-fixes-rc3/vllm/0506-validate-request-salt-before-frontend-registration.patch",
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0503-request-and-cache.patch"
+      ],
+      "change": "Reject invalid salts before front-end registration."
+    }
+  ],
+  "additions": [
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0500-greedy-verification.patch"
+      ],
+      "change": "Use the greedy verification fix from #1409 in both variants."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0505-reject-truncated-text-arguments.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0506-structural-closer-contract.patch"
+      ],
+      "change": "Reject truncated text-mode DSML arguments and verify all structural closers."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0503-tp4-wo-overlap.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0504-k64-prefill.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0505-bounded-interleave.patch"
+      ],
+      "change": "Isolate #1413 WO overlap, the #1418 GEMM change and bounded scheduling in the tuned arm."
+    }
+  ]
+}

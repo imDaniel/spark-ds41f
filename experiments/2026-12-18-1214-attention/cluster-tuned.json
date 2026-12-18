@@ -1,0 +1,36 @@
+{
+  "extends": {
+    "config": "experiments/2026-12-18-1214-attention/cluster.json"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-18-1214-attention/upstreams-tuned.lock.json",
+    "container": {
+      "name": "ds41f-1214-attention",
+      "image": "ds41f-1214-attention:970e85ad5c-73ab091dcb",
+      "expected_labels": {
+        "local.spark-ds41f.vllm.tree": "970e85ad5cdf3e5a408e1b54ac55c37a6ea7b317",
+        "local.spark-ds41f.spark_ds41.tree": "73ab091dcbad9e72ec88c8519b52775e4e4f8913ceb755e26c935b0d267df076"
+      }
+    },
+    "environment": {
+      "SPARK_DS41F_BOUNDED_TP4": "1",
+      "SPARK_DS41F_PREFILL_FP8_K64": "1",
+      "SPARK_DS41F_MOE_SLICE_TOKENS": "32768"
+    },
+    "speculative": {
+      "num_speculative_tokens": 4,
+      "adaptive_verification_row_cost": 0.045
+    },
+    "l2_prefetch": {
+      "wo_mb": 18,
+      "ffn_mb": 20,
+      "next_mb": 20,
+      "grid": 2
+    },
+    "scheduler": {
+      "idle_burst_coalesce_ms": 40,
+      "late_admission_layer": 30
+    }
+  },
+  "notes": "Optional interaction test for bounded prefill, WO overlap, K64 and a four-token draft budget. Requires hardware qualification."
+}
