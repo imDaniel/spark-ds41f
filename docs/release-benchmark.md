@@ -408,7 +408,7 @@ Boot the candidate at the recipe shape and compare its outputs with the previous
 ```
 
 ```bash
-python3 scripts/lab.py queue add <experiment>/gate-tp4-1017.json
+python3 scripts/lab.py queue add <experiment>/gate-tp4-1214.json
 ```
 
 Without the lab, the same scripts run against the live service (`http://<head>:8000`):
@@ -497,7 +497,7 @@ and a candidate measured only once. Without `"reference"`, list the previous rel
 between the candidate's two boots, as before.
 
 ```bash
-python3 scripts/lab.py queue add <experiment>/release-tp4-1017.json
+python3 scripts/lab.py queue add <experiment>/release-tp4-1214.json
 ```
 
 Each arm boots, then runs every suite into `results/private/suites/<run>/<label>` (companions

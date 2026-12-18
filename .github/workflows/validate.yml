@@ -33,7 +33,7 @@ jobs:
       - name: Check the 1214 Attention profiles
         run: |
           bin/spark --cluster-config config/attention-1214.json doctor
-          for config in experiments/2026-12-18-1214-attention/{cluster,cluster-tuned,qualification/reference,qualification/cluster}.json; do
+          for config in experiments/2026-12-18-1214-attention/{cluster,cluster-tuned,qualification/reference,qualification/cluster,qualification/bf16,qualification/parameters,qualification/prefill}.json; do
             bin/spark --cluster-config "$config" doctor
           done
       - name: Compile helper

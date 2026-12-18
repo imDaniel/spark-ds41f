@@ -5,8 +5,9 @@ The optional [Attention service](../config/attention-1214.json) selects a
 four-rank overlay of that release. It uses the official 1214 tensors, a read-only
 ressl 1214 profile, separate caches and a loopback API. The service ID is
 `deepseek-1214-attention` and the container is `ds41f-1214-attention`.
-The tuning experiment and its comparison arm have separate launch profiles.
-[Source and qualification details](../experiments/2026-12-18-1214-attention/README.md)
+The [qualification results](../experiments/2026-12-18-1214-attention/RESULTS.md)
+identify the selected variant. The [source and profile notes](../experiments/2026-12-18-1214-attention/README.md)
+describe how to build it. The fixed profile remains separate from the default.
 
 ## Before any change
 
@@ -16,8 +17,8 @@ The tuning experiment and its comparison arm have separate launch profiles.
    management path and fabric routes. Use a single maintenance window.
 2. Inspect `bin/spark --cluster-config config/attention-1214.json doctor` and
    the plan from `bin/spark --cluster-config config/attention-1214.json cluster start`.
-   A clean plan alone does not grant launch permission. The release profile and
-   host renderer require qualification before adoption.
+   Verify the [accepted image and recipe](../experiments/2026-12-18-1214-attention/qualification/accepted.json)
+   against the intended target before applying the plan.
 3. A historical checkout or a different model needs a separate migration.
    Stage the verified 1214 checkout and assets while the older service is
    untouched. Keep the previous checkout for evidence. Check ownership,

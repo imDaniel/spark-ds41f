@@ -35,7 +35,7 @@ def fleet(policy,executor):
  code='P='+repr(policy)+r'''
 import hashlib,json,subprocess,sys
 from pathlib import Path
-r=Path(P['repository']);q=subprocess.run(['/usr/bin/docker','inspect',P['container']],capture_output=True,text=True)
+r=Path(P['repository']);q=subprocess.run(['/usr/bin/docker','container','inspect',P['container']],capture_output=True,text=True)
 row={'present':q.returncode==0,'running':False,'valid':False,'gpu_pids':[],'errors':[]}
 profile=Path(P['profile_path'])
 checks=[hashlib.sha256((r/P['cluster_config']).read_bytes()).hexdigest()==P['config_sha256'],hashlib.sha256(profile.read_bytes()).hexdigest()==P['profile_sha256'],subprocess.check_output(['git','-C',str(r),'rev-parse','HEAD'],text=True).strip()==P['revision'],not subprocess.check_output(['git','-C',str(r),'status','--porcelain'])]
@@ -44,12 +44,17 @@ if not all(checks):row['errors'].append('Production inputs changed')
 row['memguard']=subprocess.run(['/usr/bin/systemctl','is-active',P['container']+'-memguard.service'],capture_output=True,text=True).stdout.strip()
 
 row['valid']=all(checks)
-if q.returncode==0:
+if q.returncode:
+ # Only an explicit absence is a stopped service. A denied client has no inventory.
+ absent='No such container: '+P['container']
+ if q.returncode!=1 or q.stderr.strip() not in (absent,'Error: '+absent,'Error response from daemon: '+absent):
+  row['valid']=False
+  row['errors'].append('Cannot inspect the service container')
+else:
  c=json.loads(q.stdout)[0];row['running']=c['State']['Running'];row['failed']=bool(c['State'].get('OOMKilled') or c['State'].get('ExitCode'))
- if not row['running']:
-  row['valid']=all(checks);print(json.dumps(row));sys.exit(0)
  mounts={m['Destination']:m for m in c['Mounts']};cmd=c['Config']['Cmd'];env=dict(x.split('=',1) for x in c['Config'].get('Env',[]) if '=' in x)
- def arg(k,v):return k in cmd and cmd.index(k)+1<len(cmd) and cmd[cmd.index(k)+1]==str(v)
+ label=(c['Config'].get('Labels') or {}).get('spark.cluster-config')
+ checks.append(label is None or label==P['cluster_config'])
  expected=P['ranks'][str(NODE)]
  checks += [c['Image']==P['image_id'],cmd==expected['command'],all(env.get(k)==v for k,v in expected['environment'].items())]
  checks += [set(mounts)==set(P['mounts'])]
@@ -58,7 +63,7 @@ if q.returncode==0:
   steering=json.loads(cmd[cmd.index('--additional-config')+1])['ds41_steering']
   checks += [steering['profile_path']==P['container_profile_path'],steering['profile_sha256']==P['profile_sha256'],steering['operator_version']==P['operator_version']]
  except (KeyError,ValueError,IndexError):checks.append(False)
- checks.append(row['memguard']=='active')
+ if row['running']:checks.append(row['memguard']=='active')
  row['valid']=all(checks)
  if not row['valid']:row['errors'].append('Production identity mismatch')
  if row['running']:
@@ -119,6 +124,8 @@ def transition(policy,ds,executor,action):
   plan=subprocess.run(args,cwd=policy['repository'],env=ds.power.ENV,capture_output=True,text=True,check=True,timeout=60)
   print(plan.stdout,flush=True)
   if 'live:' not in plan.stdout or (action=='start' and not any(x in plan.stdout for x in ('shape:   unchanged','shape:   new engine'))):raise RuntimeError('Production plan needs a different runtime shape')
+  if '--apply would refuse' in plan.stdout or (action=='start' and 'preflight: clean' not in plan.stdout.splitlines()):
+   raise RuntimeError('The coordinated command refused its preflight')
   if action=='start':
    for n in range(1,5):
     if executor.run(n,['/usr/bin/nvidia-smi','--query-compute-apps=pid','--format=csv,noheader,nounits'],timeout=10).strip():raise RuntimeError('GPU is not drained')

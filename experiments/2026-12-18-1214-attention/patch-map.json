@@ -142,7 +142,7 @@
         "experiments/2026-12-18-1214-attention/spark_ds41/0504-k64-prefill.patch",
         "experiments/2026-12-18-1214-attention/spark_ds41/0505-bounded-interleave.patch"
       ],
-      "change": "Isolate #1413 WO overlap, the #1418 GEMM change and bounded scheduling in the tuned arm."
+      "change": "The prefill series adds the #1418 GEMM change and bounded scheduling. The separate tuned series also includes #1413 WO-A MXFP8 and communication overlap. The common series needs none of these."
     },
     {
       "current": [

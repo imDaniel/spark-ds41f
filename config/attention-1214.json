@@ -1,12 +1,12 @@
 {
   "extends": {
-    "config": "experiments/2026-12-18-1214-attention/qualification/cluster.json"
+    "config": "experiments/2026-12-18-1214-attention/qualification/prefill.json"
   },
   "set": {
     "deployment": {
-      "launch_enabled": false,
+      "launch_enabled": true,
       "branch": "homelab/main"
     }
   },
-  "notes": "Fixed four-node Attention profile for this fork. Use the published deployment branch and an accepted 1214 image."
+  "notes": "Validated TP4 Attention profile with upstream BF16 WO-A arithmetic. Use the published deployment branch and accepted image."
 }

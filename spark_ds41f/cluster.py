@@ -131,8 +131,10 @@ def local_image(cluster: dict, tag: str, cluster_config: str) -> tuple[dict | No
                         f"bin/spark --cluster-config {cluster_config} build image --apply")
         raise SystemExit(f"cannot inspect {tag} on this host: {detail}")
     image, identity = inspected_image(result.stdout, f"this host's {tag}")
+    labels = image["Config"].get("Labels") or {}
+    if retired_image_labels(labels):
+        return None, f"{tag} resolves to a retired image and cannot be distributed"
     if tag == cluster["container"]["image"]:
-        labels = image["Config"].get("Labels") or {}
         for key, wanted in cluster["container"].get("expected_labels", {}).items():
             if labels.get(key) != wanted:
                 return None, (
@@ -444,6 +446,8 @@ def node_runtime_problems(
             ))
     else:
         labels = json.loads(image.stdout)[0]["Config"].get("Labels") or {}
+        if retired_image_labels(labels):
+            problems.append(f"{node['name']}: refusing retired runtime image {cluster['container']['image']}")
         for key, wanted in cluster["container"]["expected_labels"].items():
             if labels.get(key) != wanted:
                 finding = f"{node['name']}: image label {key}={labels.get(key)!r}, expected {wanted!r}"
@@ -583,7 +587,7 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
     require_current_deployment(upstreams)
     if args.revision:
         # A named commit or ref may be newer than this checkout's last fetch (a hash just
-        # merged, or origin/main): fetch before resolving it.
+        # merged, or the deployment branch): fetch before resolving it.
         checked(["git", "fetch", "--quiet", "--prune", "origin"], cwd=ROOT)
     revision = repository_revision(args.revision or "HEAD")
     path = repository_path(cluster)
@@ -602,8 +606,8 @@ def command_cluster_sync(args: argparse.Namespace) -> int:
     local_revision = require_local_deployment_state(cluster, nodes, upstreams)
     if revision != local_revision and args.revision is None:
         raise SystemExit("resolved deployment revision changed unexpectedly")
-    # Only published commits deploy. A configured branch (the promoted config
-    # uses main) restricts deployment to that branch; without one, any commit
+    # Only published commits deploy. The configured branch restricts deployment
+    # to that branch. Without a branch setting, any commit
     # reachable from a branch on origin qualifies, so experiment configs keep
     # working after their branch is merged and deleted.
     branch = cluster["deployment"].get("branch")
@@ -1081,6 +1085,11 @@ def replacement_inventory(cluster: dict, nodes: dict) -> dict[str, tuple[str, bo
             valid = (re.fullmatch("[0-9a-f]{64}", ident) and container["Name"] == "/" + name
                      and re.fullmatch(r"sha256:[0-9a-f]{64}", container["Image"])
                      and config["Image"] == target["image"]
+                     and not retired_deployment({
+                         "serve_args": (config.get("Entrypoint"), cmd),
+                         "environment": config.get("Env"),
+                         "container": {"expected_labels": labels, "mounts": container["Mounts"]},
+                     })
                      and type(state["Running"]) is bool and not state.get("Restarting") and not state.get("Paused")
                      and cmd[0] == expected_command(cluster, node)[0]
                      and required and all(labels.get(key) == val for key, val in required.items())

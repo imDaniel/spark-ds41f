@@ -256,8 +256,8 @@ before the first boot. `run --dry-run` prints the problems.
 
     ```sh
     scripts/agentx.py install
-    scripts/agentx.py prepare --tokenizer deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-      --tokenizer-revision 1bae0e1088993b9b82de08f59de5be5a34e42170 \
+    scripts/agentx.py prepare --tokenizer deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+      --tokenizer-revision 8108c1f477ea07125394e8be834696f6f9b13cfe \
       --hf-hub-cache ~/.cache/huggingface/hub --avoid-cpus 5-9,15-19
     ```
 - **Telemetry:** every bench and script step of a `measure` job samples, on each node:

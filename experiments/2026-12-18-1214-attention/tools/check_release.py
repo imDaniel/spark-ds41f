@@ -14,8 +14,12 @@ import release_tests as release  # noqa: E402
 import spark_ds41f as spark  # noqa: E402
 
 
-def main(tuned, manifest):
-    name = "upstreams-tuned.lock.json" if tuned else "upstreams.lock.json"
+def main(tuned, manifest, *, prefill=False):
+    name = "upstreams-prefill.lock.json" if prefill else (
+        "upstreams-tuned.lock.json" if tuned else "upstreams.lock.json"
+    )
+    # Both optional packages include the bounded scheduler and its tests.
+    tuned = tuned or prefill
     lock = json.loads((EXPERIMENT / name).read_text())
     inputs = spark.build_inputs(lock)
     build = spark.build_directory(inputs)
@@ -51,7 +55,9 @@ def main(tuned, manifest):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tuned", action="store_true")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--tuned", action="store_true")
+    variants.add_argument("--prefill", action="store_true")
     parser.add_argument("--manifest", type=Path)
     options = parser.parse_args()
-    sys.exit(main(options.tuned, options.manifest))
+    sys.exit(main(options.tuned, options.manifest, prefill=options.prefill))

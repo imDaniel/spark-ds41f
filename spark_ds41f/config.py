@@ -27,7 +27,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +38,12 @@ import kernel_backend
 import kernel_readiness
 import topology
 import recipe as cluster_recipe
+
+from . import release_guard
+from .release_guard import (
+    CURRENT_RELEASE, RETIRED_VLLM_TREES, require_current_deployment,
+    retired_deployment, retired_image_labels,
+)
 
 def read_json(relative: str) -> dict:
     path = ROOT / relative
@@ -758,34 +764,19 @@ def node_model_problems(cluster: dict, nodes: dict, node: dict) -> list[str]:
     return problems
 
 
-CURRENT_RELEASE = "2026-12-14-spark-ds41f-1214"
-RETIRED_RELEASE = re.compile(r"(?<![A-Za-z0-9])1126(?![A-Za-z0-9])", re.IGNORECASE)
-
-
-def retired_deployment(cluster: dict, relative: str = "") -> bool:
-    """Inspect executable settings only. The model catalogue and notes are historical data."""
-    container = cluster.get("container", {})
-    deployment = cluster.get("deployment", {})
-    identities = (relative, cluster.get("promoted_baseline"), cluster.get("upstreams_config"),
-                  cluster.get("generated_from_baseline"), cluster.get("source_manifest"),
-                  container.get("image"), container.get("name"), container.get("mounts"),
-                  container.get("docker_run_args"), container.get("env"), cluster.get("serve_args"),
-                  deployment.get("path"), deployment.get("branch"))
-    return any(RETIRED_RELEASE.search(str(value)) for value in identities)
-
-
-def require_current_deployment(cluster: dict, relative: str = "") -> None:
-    if retired_deployment(cluster, relative):
-        raise SystemExit("Retired profile is not authorized for launch, distribution or recovery")
-
-
-def verify_deployment_revision(revision: str, relative: str, *, tracked: bool = True) -> None:
+def verify_deployment_revision(revision: str, relative: str, *, tracked: bool = True,
+                               reader: Callable[[str], str | None] | None = None) -> None:
     """Read untrusted revision data without checking it out or executing any of its code."""
     def read(path: str) -> dict:
         repository_config_path(path)
         try:
-            raw = subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT,
-                                          stderr=subprocess.PIPE, text=True)
+            if reader is None:
+                raw = subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT,
+                                              stderr=subprocess.PIPE, text=True)
+            else:
+                raw = reader(path)
+                if raw is None:
+                    raise ValueError
             result = json.loads(raw)
             if not isinstance(result, dict):
                 raise ValueError
@@ -793,25 +784,11 @@ def verify_deployment_revision(revision: str, relative: str, *, tracked: bool = 
         except (subprocess.CalledProcessError, ValueError):
             raise SystemExit(f"Cannot verify {path} at {revision}. Keep the current checkout.") from None
 
-    root = read(DEFAULT_CLUSTER_CONFIG)
-    lock = read("upstreams.lock.json")
-    if (root.get("promoted_baseline") != CURRENT_RELEASE or root.get("model") != "v41-flash-1214"
-            or lock.get("generated_from_baseline") != CURRENT_RELEASE):
-        raise SystemExit(f"Refusing a different deployment baseline at {revision}")
-    require_current_deployment(root)
-    require_current_deployment(lock)
-    # An operator-local, untracked profile stays in place across checkout.
-    path = relative
-    seen = set()
-    while path and path != DEFAULT_CLUSTER_CONFIG:
-        if path in seen:
-            raise SystemExit(f"Cyclic profile inheritance at {revision}")
-        seen.add(path)
-        data = read(path) if tracked else read_json(path)
-        tracked = True
-        require_current_deployment(data, path)
-        require_current_deployment(data.get("set", {}), path)
-        path = data.get("extends", {}).get("config")
+    def local(path: str) -> dict:
+        repository_config_path(path)
+        return read_json(path)
+
+    release_guard.verify_inputs(revision, DEFAULT_CLUSTER_CONFIG, relative, read, None if tracked else local)
 
 
 def repository_revision(revision: str = "HEAD") -> str:

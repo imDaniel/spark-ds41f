@@ -1,7 +1,7 @@
 """pytest plugin: upstream tests' stand-in hub models resolve to the deployed DeepSeek checkpoint.
 
 The release tests run offline, with only the served DeepSeek V4.1 Flash checkpoint on the node.
-Upstream vLLM tests name small hub models (``gpt2``, ``facebook/opt-125m``, ``Qwen/Qwen3-0.6B``)
+Upstream vLLM tests name small hub models (``gpt2``, ``Qwen/Qwen3-0.6B``)
 when they only need a tokenizer or a model config: ``create_scheduler``'s default model,
 ``ModelConfig``'s default model, a structured-output tokenizer. Offline, those tests can only
 skip (``offline_skip``).
@@ -26,7 +26,8 @@ from pathlib import Path
 REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 # Hub ids the tests use only for a tokenizer or a config. DeepSeek-V4.1-Flash's config and
 # tokenizer are shared across Flash, 1017, and 1214 ("config, tokenizer and tensor names unchanged").
-STAND_INS = ("gpt2", "openai-community/gpt2", "facebook/opt-125m", "Qwen/Qwen3-0.6B",
+# The worker heap-freeze test loads real OPT weights. Never give it a DeepSeek config.
+STAND_INS = ("gpt2", "openai-community/gpt2", "Qwen/Qwen3-0.6B",
              "deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4.1-Flash-1017")
 # What a stand-in gets: the config and the tokenizer, never weights.
 STAND_IN_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")

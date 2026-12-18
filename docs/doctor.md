@@ -21,15 +21,13 @@ bin/spark --shape tp3-triangle doctor  # the recipe at another shape
 | `bin/spark doctor --live --stream-rate` | the head node | as `--live`, the profile's image on every node, and GPUs you may use | every live check, then the [memory read rate](#memory) of every node whose GPU is idle |
 | `bin/spark doctor --fragmentation-commands` | the head node | SSH | prints `e4defrag` commands for fragmented checkpoint shards; never runs them |
 
-Output is one line per finding, then a summary. With `--live`, two lines come
-first and say what the nodes hold even when nothing is wrong with it: the kernel
-every node runs (or which nodes run which), and the profile's
-[GLP steering file](#glp-steering-file) where it is in place (a node without it
-is the warning's to report):
+The command prints one line per finding and a summary. With `--live`, it first
+reports the running kernels. Profiles with a `glp` block also report the
+[GLP steering file](#glp-steering-file). Both the default 1214 recipe and the
+optional 1214 Attention profile omit this block.
 
 ```text
 kernel: 7.0.0-1019-nvidia-64k, 65536-byte pages on all 4 nodes (the qualified kernel)
-GLP: glp.deepseek-v41-flash-1017-GLP-27-L11-37-a3.5.gguf with the pinned sha256 on all 4 nodes
 WARN: dgx4: 46/48 weight shards are not at ext4's best extent count (...)
 configuration OK; live cluster matches with 1 warning
 ```

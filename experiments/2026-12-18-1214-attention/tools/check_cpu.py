@@ -86,9 +86,13 @@ def main(options):
         "tests/v1/core/test_aligned_prefill_chunks.py", "tests/v1/core/test_prefill_yield.py",
     ], env)
     files = list(PACKAGE)
-    if options.tuned:
-        env.update(SPARK_DS41F_BOUNDED_TP4="1", SPARK_DS41F_PREFILL_FP8_K64="1",
-                   SPARK_DS41F_MOE_SLICE_TOKENS="32768")
+    if options.tuned or options.prefill:
+        env.update(SPARK_DS41F_BOUNDED_TP4="1", SPARK_DS41F_PREFILL_FP8_K64="1")
+        if options.tuned:
+            env["SPARK_DS41F_MOE_SLICE_TOKENS"] = "32768"
+        else:
+            env.pop("SPARK_DS41F_MOE_SLICE_TOKENS", None)
+            env.pop("SPARK_DS41F_WOA_MXFP8", None)
         files.append("tests/v1/core/test_tp4_bounded_prefill.py")
     run(options.package, "package", files, env)
 
@@ -98,5 +102,7 @@ if __name__ == "__main__":
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--vllm", type=Path, default=SOURCE / "vllm")
     parser.add_argument("--package", type=Path, default=SOURCE / "spark_ds41")
-    parser.add_argument("--tuned", action="store_true")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--tuned", action="store_true")
+    variants.add_argument("--prefill", action="store_true")
     main(parser.parse_args())

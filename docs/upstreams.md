@@ -36,10 +36,10 @@ NVIDIA/nccl v2.32.3-1
           rings, balanced channels), replacing the base
           image's nvidia-nccl-cu13 libnccl.so.2
 
-deepseek-ai/DeepSeek-V4.1-Flash-1017 (the recipe's model; unchanged native
-        FP8/FP4/BF16 weights; uneven TP shard padding is in serving source)
-msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-27-L11-37-a3.5
-        (optional pinned GLP steering vector for deepseek-v4.1-flash-weightless)
+deepseek-ai/DeepSeek-V4.1-Flash-1214 (unchanged native FP8/FP4/BF16 weights)
+        The serving code pads uneven TP shards.
+ressl/DeepSeek-V4.1-Flash-1214-uncensored (direction data only)
+        Only the opt-in Attention profile reads the converted vectors.
 ```
 
 Canonical `vllm-project/vllm` (`cu135-nightly`) supplies the native CUDA 13.5 /
@@ -65,7 +65,7 @@ earlier) remain reproducible from their frozen `releases/` manifests.
 | `cutlass_dsl` | NVIDIA packages on PyPI | not applicable | SHA-256-locked ARM64 CuTe DSL wheel set (historical locks; native in `cu135-nightly`) |
 | `torch` | PyTorch's wheel index (`download.pytorch.org/whl/nightly/cu135`) | not applicable | optional wheel lock for non-`cu135-nightly` bases |
 | `flashinfer` | `flashinfer-ai/flashinfer` | not created yet | supplied by the runtime base image; tracked for upstream review only |
-| `model` | `deepseek-ai/DeepSeek-V4.1-Flash` (`1017` revision) | not applicable | unchanged native FP8/FP4/BF16 model weights and tokenizer |
+| `model` | `deepseek-ai/DeepSeek-V4.1-Flash-1214` (`8108c1f4` in the default lock) | not applicable | unchanged native FP8/FP4/BF16 model weights and tokenizer |
 
 Three additional pinned dependencies live outside the image build lock because they are
 host-side tools or optional runtime weights rather than container image inputs:
@@ -78,9 +78,10 @@ host-side tools or optional runtime weights rather than container image inputs:
 - [dgx-spark-memory-saver](https://github.com/christopherowen/dgx-spark-memory-saver): the
   signed DKMS kernel module required on 64 KiB DGX Spark profiles for UVM leaf-table packing
   ([setup.md](setup.md#2-kernel-64-kib-profiles)).
-- **GLP steering vector** (`msuiche/DeepSeek-V4.1-Flash-1017-abliterated-cyber-GLP-27-L11-37-a3.5`):
-  pinned by repository, commit revision, filename, and SHA-256 in `config/cluster.json` under
-  `glp` to serve `deepseek-v4.1-flash-weightless` beside the unchanged stock model.
+- **Attention directions** from [ressl's 1214 input](https://huggingface.co/ressl/DeepSeek-V4.1-Flash-1214-uncensored/tree/a16ae994d7c0c91e74287361023fb3868d365734/abliteration)
+  are private runtime inputs to the optional TP4 profile. Follow the
+  [conversion and verification instructions](../experiments/2026-12-18-1214-attention/README.md).
+  Keep the official DeepSeek checkpoint. The default 1214 recipe has no GLP vector.
 
 The URL and full immutable revision in `upstreams.lock.json`, not a directory
 name or Docker tag, define identity. The `tracking_ref` says which canonical

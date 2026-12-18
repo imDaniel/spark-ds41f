@@ -125,7 +125,7 @@ def parser() -> argparse.ArgumentParser:
         "profile's image from this host to every node whose copy differs"
     )
     cluster_sync.add_argument("--revision", help="published commit or ref, resolved after a fetch "
-                                                    "(origin/main is the latest main); defaults to local HEAD")
+                                                    "(e.g. origin/homelab/main), defaulting to local HEAD")
     cluster_sync.add_argument(
         "--apply", action="store_true", help="perform the planned synchronization"
     )

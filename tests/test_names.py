@@ -189,6 +189,20 @@ class RenamedRecipeTest(unittest.TestCase):
     image built before the rename never reads; its literal expected labels make a start (and
     doctor --live) refuse such an image instead of serving it under the wrong names."""
 
+    def test_start_checks_actual_image_labels_even_with_no_tree_requirement(self) -> None:
+        recipe = spark.read_cluster(FIXTURE, "tp4-ring")
+        expected = recipe["container"]["expected_labels"]
+        current = expected.pop(source_labels.PREFIX + "vllm.tree")
+        retired = next(iter(spark.RETIRED_VLLM_TREES))
+        for extra in ({source_labels.PREFIX + "vllm.tree": retired},
+                      {source_labels.LEGACY_PREFIX + "vllm.tree": retired,
+                       source_labels.PREFIX + "vllm.tree": current},
+                      {"spark.cluster-config": "releases/spark-ds41f-1126/cluster.json"}):
+            with self.subTest(extra=extra):
+                problems = start_problems(recipe, "", image_labels={**expected, **extra})
+                self.assertTrue(any("retired runtime image" in row for row in problems), problems)
+        self.assertEqual(start_problems(recipe, "", image_labels=expected), [])
+
     def test_the_renamed_recipe_refuses_an_image_built_before_the_rename(self) -> None:
         recipe = spark.read_cluster(FIXTURE, "tp4-ring")
         self.assertTrue(all(key.startswith(source_labels.PREFIX) for key in recipe["container"]["expected_labels"]))

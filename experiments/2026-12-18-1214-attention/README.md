@@ -3,9 +3,12 @@
 This experiment ports the [15 downstream changes from 1126 RC3](patch-map.json) to
 [upstream main at 759419e9](https://github.com/christopherowen/spark-ds41f/commit/759419e964f76b9df154a9828ebe1dd3760687a4).
 The [1214 release](../../releases/spark-ds41f-1214/) supplies the default fork recipe.
-Both port build recipes disable launch. The [reference](qualification/reference.json)
-and [tuned](qualification/cluster.json) qualification overlays enable isolated
-loopback operation. The measurements below describe offline checks on 2026-12-18 UTC.
+Use the [fixed TP4 profile](../../config/attention-1214.json) to enable Attention.
+The reference and tuned build recipes disable launch. Five loopback profiles
+support isolated tests on three packages. The reference package also serves
+the parameter-only test. The prefill package uses the original WO-A and
+communication code. The tuned package serves the two WO-A comparison tests. See the [hardware results and selection](RESULTS.md)
+for the accepted image, limitations and performance.
 
 ## What changed
 
@@ -21,18 +24,48 @@ loopback operation. The measurements below describe offline checks on 2026-12-18
 * The model now lives in [packages/spark_ds41](../../packages/spark_ds41).
   The build verifies the base package digest, replays a local series in a temporary
   tree and verifies the exported package. The base package stays untouched.
-  The primary [source record](source.json) and [tuned record](source-tuned.json)
-  pin the series digests, Git trees and build input digests.
-* Both TP4 recipes use 16 request slots, a 1,048,576 token limit, the V2 runner,
+  The [reference](source.json), [prefill](source-prefill.json) and
+  [tuned](source-tuned.json) records pin the series digests, Git trees and
+  build input digests.
+* All TP4 Attention profiles use 16 request slots, a 1,048,576 token limit, the V2 runner,
   and the tokenizer and greedy verification fixes from
   [#1409](https://github.com/christopherowen/spark-ds41f/pull/1409).
-  [cluster.json](cluster.json) is the reference for this port.
+  [cluster.json](cluster.json) is the base for the
+  [reference test](qualification/reference.json).
+* [parameters.json](qualification/parameters.json) applies the same four-token
+  draft budget, verification cost, L2 and coalescing settings as the tuned
+  recipe to the reference image. It has a separate compilation cache and
+  includes no changes from #1413 or #1418.
+* [prefill.json](qualification/prefill.json) uses the same serving arguments
+  as the parameter-only profile. Its [series](spark_ds41/prefill/series)
+  includes the shared series, the K64 prefill GEMM from
+  [#1418](https://github.com/christopherowen/spark-ds41f/pull/1418) and
+  bounded interleaving. The two additional runtime files change tile
+  scheduling for existing MXFP8 projections and the balance between
+  long prefills and ongoing decodes. The package excludes #1413.
 * [cluster-tuned.json](cluster-tuned.json) is a separate interaction test. It adds
   [#1413](https://github.com/christopherowen/spark-ds41f/pull/1413) TP4 WO overlap,
   the GEMM change from [#1418](https://github.com/christopherowen/spark-ds41f/pull/1418),
   bounded prefill interleaving and four speculative tokens. Its L2 prefetch values
   of 18/20/20 MiB trigger three expected doctor warnings against 15/12/12 MiB.
-  It needs its own accuracy and performance measurements.
+  The tuned package defaults to MXFP8 for WO-A. This can change ordinary
+  outputs even with steering disabled. The [BF16 overlay](qualification/bf16.json) sets
+  `SPARK_DS41F_WOA_MXFP8=0` on the same image.
+
+The upstream package already uses MXFP8 in its [output projection](../../packages/spark_ds41/spark_ds41/tilelang/wo.py)
+and MoE kernels. WO-A normally expands the FP8 weights to BF16 and accumulates
+in FP32. WO-B consumes block-scaled MXFP8 activations. The optional tuned
+series adds a different WO-A implementation. It feeds the packed values and
+scales from sparse MLA directly to an MXFP8 GEMM. It keeps the same checkpoint
+files. This can change the output even when a request omits steering.
+
+The reference and prefill packages have no dependency on the fused WO-A kernel.
+The tuned image controls it with `SPARK_DS41F_WOA_MXFP8`. A separate
+`SPARK_DS41F_WO_SP_OVERLAP` switch allows eligible prefill slices to overlap
+projection with communication when WO-A uses BF16. The same experimental patch
+also adds conditional WQ-B overlap, grouping of four-rank relay operations and
+a transposed sparse MLA route for eight local heads. These changes are outside
+the common Attention series.
 
 ## Request contract
 
@@ -55,6 +88,39 @@ direction per layer and a base coefficient of 2.5 multiplied by the request scal
 Applying a projection at runtime can round differently from editing and repacking
 FP8 weights. Equivalence to a separately modified checkpoint has not been established.
 
+## Updating the fork
+
+1. Record the new stable tag, its commit and the upstream main commit. Inspect
+   the changes between them before choosing the release inputs. Merge upstream
+   in an integration branch of the fork. Keep the upstream package, release
+   directory and default lock intact. Diff the resolved commands for every
+   shape against a separate checkout of the same upstream commit.
+   Update the release and model identities in the
+   [deployment guard](../../spark_ds41f/release_guard.py) after review.
+   Keep the retired image identities in that file.
+2. Start a new experiment from that release. Keep the direction file bound to
+   its checkpoint and check the model layout, layer range, dtype and hashes.
+   Reuse the upstream request, graph and cache interfaces where they exist.
+   Track each downstream change in a [patch map](patch-map.json).
+3. Replay the common series first. Run the regression cases against the new
+   upstream implementation before carrying any bug fix forward. Drop the
+   downstream fix from the new series when upstream covers the same case.
+   Keep published experiments and their historical test inputs intact.
+4. Compare the unmodified image and the Attention image with the same
+   settings. Check ordinary and zero-scale requests first. Repeat active
+   and mixed-scale cases, tool calls, cache reuse, cancellation and capacity.
+   Measure parameter changes on the same image before adding kernel changes.
+5. Re-evaluate optional kernel work on its own branch of the experiment.
+   Replay the [prefill series](spark_ds41/prefill/series) directly on the
+   common series. The [tuned series](spark_ds41/tuned-series) includes
+   other changes to the same GEMM file and has its own tree. Check the upstream WO-A implementation and the status
+   of [#1413](https://github.com/christopherowen/spark-ds41f/pull/1413)
+   before carrying that patch forward. Compare the generated tokens and
+   first-step probabilities even when steering is off.
+6. Pin the new source trees, build digests, operator and recipe. Collect fresh
+   native and two-start hardware evidence before updating the fixed profile.
+   Preserve the last accepted checkout and recovery plan throughout testing.
+
 ## Reproduce the offline checks
 
 Use a clean checkout. Initialize example maps only on a checkout without site
@@ -63,12 +129,13 @@ configuration. Supply the pinned build dependencies and run from the repository 
 ```sh
 arm=experiments/2026-12-18-1214-attention
 scripts/example_site.py
-for config in "$arm/cluster.json" "$arm/cluster-tuned.json"; do
+for config in "$arm/cluster.json" "$arm/qualification/prefill.json" "$arm/cluster-tuned.json"; do
     bin/spark --cluster-config "$config" doctor
     bin/spark --cluster-config "$config" build prepare
     bin/spark --cluster-config "$config" build check
 done
 python3 "$arm/tools/check_release.py"
+python3 "$arm/tools/check_release.py" --prefill
 python3 "$arm/tools/check_release.py" --tuned
 ```
 
@@ -105,8 +172,8 @@ python3 "$arm/tools/check_sm121.py"
 Use the [pinned encoder](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/encoding/encoding.py)
 as a separate read-only input if it is absent from the checkpoint directory.
 The CPU runner defaults to the source roots under `/opt/spark-ds41f/candidate`.
-Use `--vllm` and `--package` for alternate prepared test roots and add `--tuned`
-for the tuned package. Ensure imports resolve to the matching prepared sources.
+Use `--vllm` and `--package` for alternate prepared test roots. Add `--prefill`
+or `--tuned` to match the selected package. Ensure imports resolve to the matching prepared sources.
 The compiler check needs the pinned TileLang package and nvcc.
 
 The converter verifies both input digests and reads a pinned storage member
@@ -114,9 +181,9 @@ without unpickling. Its own file hash is part of the profile identity.
 [profile.json](profile.json) records the deterministic 780,264-byte output.
 Changing the converter requires a new receipt and recipe binding.
 
-## Evidence and limits
+## Offline evidence and limits
 
-The checks used an isolated arm64 1214 runtime with native dependencies and the
+The initial reference and tuned checks used an isolated arm64 1214 runtime with native dependencies and the
 prepared Python sources mounted read-only. No GPU was exposed. Both clean source
 replays, build input checks and wheel builds passed. All 147 Python files in each
 wheel matched the prepared sources. The exported wheels imported independently.
@@ -169,8 +236,6 @@ rejects their silent return. No new tokenizer deselections were added.
   at 1, 2, 4 and 16 slots and the package-wide TileLang requirement.
   These results are separate from full image qualification.
 
-Before promotion, build and qualify each full image on a reserved TP4 ring.
-Check cold and repeat boots, graph capture and memory at 16 slots, ordinary and
-zero-scale parity, mixed-scale cache separation, tool streaming, and active output
-quality. Compare single-user and 1–4 concurrent latency and throughput, then
-exercise 16 concurrent requests and sustained stability. No speedup is claimed.
+[Hardware qualification](RESULTS.md) covers cold and repeat starts, traffic,
+mixed-scale isolation, response tails, long contexts and recovery. Repeat the
+checks when changing the engine, kernel, profile or measured recipe.

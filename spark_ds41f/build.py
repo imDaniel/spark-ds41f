@@ -1849,13 +1849,19 @@ def command_build_image(args: argparse.Namespace) -> int:
 def command_build_smoke(args: argparse.Namespace) -> int:
     cluster, _, upstreams = configuration(args)
     require_current_deployment(cluster, args.image or "")
-    smoke_image(cluster, args.image or cluster["container"]["image"], smoke_script(upstreams))
+    require_current_deployment(upstreams)
+    tag = args.image or cluster["container"]["image"]
+    image = image_labels(tag)
+    if not image or retired_image_labels(image["labels"]):
+        raise SystemExit(f"Cannot smoke test missing or retired image {tag}")
+    smoke_image(cluster, image["id"], smoke_script(upstreams))
     return 0
 
 
 def command_build_distribute(args: argparse.Namespace) -> int:
     require_named_profile(args)
-    cluster, nodes, _ = configuration(args)
+    cluster, nodes, upstreams = configuration(args)
+    require_current_deployment(upstreams)
     tag = getattr(args, "tag", None) or cluster["container"]["image"]
     require_current_deployment(cluster, tag)
     if not args.apply:

@@ -30,6 +30,8 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable
 
+from . import config as deployment
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -686,8 +688,31 @@ def deployment_ref() -> str:
     return "origin/" + (cluster.get("deployment", {}).get("branch") or "main")
 
 
-def fetch_detach_command(ref: str) -> str:
-    return f"git fetch -q origin && git checkout -q --detach {shlex.quote(ref)} && git rev-parse HEAD"
+def checked_reader(local: Local, commit: str | None, *, profiles=(), specs=()):
+    """Check the target before a checkout, queue write or image transfer."""
+    if not commit or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise Refused("Cannot resolve the published deployment revision")
+    read = local.reader(commit)
+    try:
+        deployment.verify_deployment_revision(commit, PRODUCTION_CONFIG, reader=read)
+        targets = set(profiles)
+        for spec in specs:
+            data = read(spec)
+            if data is None:
+                raise Refused(f"{spec} is missing at {commit[:12]}")
+            targets.update(spec_profiles(json.loads(data)))
+        for path in sorted(targets):
+            deployment.verify_deployment_revision(commit, path, reader=read)
+    except (SystemExit, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise Refused(f"Deployment check at {commit[:12]} refused: {error}") from None
+    return read
+
+
+def fetch_detach_command(ref: str, commit: str) -> str:
+    pinned = shlex.quote(commit)
+    branch = shlex.quote("refs/heads/" + ref.removeprefix("origin/"))
+    return (f'git fetch -q origin {branch} && test "$(git rev-parse --verify FETCH_HEAD)" = {pinned} && '
+            f"git checkout -q --detach {pinned} && git rev-parse HEAD")
 
 
 def sync_command() -> str:
@@ -779,10 +804,11 @@ def queue_specs(ssh: Ssh, local: Local, testbed: Testbed, specs: list[str], *, a
     local.fetch()
     ref = deployment_ref()
     origin = local.rev_parse(ref)
+    read_origin = checked_reader(local, origin, specs=specs)
     queued_runs = {run for entry, run in state.runs.items() if entry in state.pending + state.running}
 
     def add_all() -> None:
-        runs = spec_runs(local.reader(origin), specs)
+        runs = spec_runs(read_origin, specs)
         for spec in specs:
             if runs.get(spec) and runs[spec] in queued_runs:
                 say(f"  {spec}: run {runs[spec]} is already pending or running; not queued again")
@@ -811,7 +837,7 @@ def queue_specs(ssh: Ssh, local: Local, testbed: Testbed, specs: list[str], *, a
         say(f"{testbed.name}: a job is running or about to ({what}); the checkout stays where it is "
             f"({state.head[:12]}). Each job's sync moves it to {ref} when it starts.")
         nodes = parse_node_files(ssh.call(head, in_checkout(testbed, node_files_script(specs))).stdout)
-        read_origin = local.reader(origin)
+        checked_reader(local, state.head)
         problems = []
         for spec in specs:
             theirs, ours = nodes.get(spec), read_origin(spec)
@@ -831,30 +857,24 @@ def queue_specs(ssh: Ssh, local: Local, testbed: Testbed, specs: list[str], *, a
             say("plan only; pass --apply to queue")
         return 0
 
+    lint_or_refuse(read_origin, specs, f"{ref} {origin[:12]}")
     say(f"{testbed.name}: nothing is running; the checkout moves to {ref} first")
-    say(f"  {head}$ {in_checkout(testbed, fetch_detach_command(ref))}")
+    say(f"  {head}$ {in_checkout(testbed, fetch_detach_command(ref, origin))}")
     say(f"  {head}$ {in_checkout(testbed, sync_command())}")
     for spec in specs:
         say(f"  {head}$ {in_checkout(testbed, dry_run_command(spec))}   (refuse on any problem)")
     if not apply:
-        lint_or_refuse(local.reader(origin), specs, f"local {ref} {origin[:12] if origin else '?'}")
         add_all()
         if not (state.hold_is_queue or state.watchers):
             say(f"  {head}$ {in_checkout(testbed, watcher_command(idle_minutes, log_name))}")
         say("plan only; pass --apply to queue")
         return 0
-    detached = ssh.call(head, in_checkout(testbed, fetch_detach_command(ref)), timeout=300)
+    detached = ssh.call(head, in_checkout(testbed, fetch_detach_command(ref, origin)), timeout=300)
     commit = last_commit(detached.stdout)
-    if detached.returncode or not commit:
+    if detached.returncode or commit != origin:
         raise Refused(f"{head}: fetch and detach failed (exit {detached.returncode}): "
                       f"{(detached.stdout + detached.stderr).strip()[-400:]}")
     say(f"  {head} detached at {commit[:12]}")
-    if not local.rev_parse(commit):
-        local.fetch()
-    if not local.rev_parse(commit):
-        raise Refused(f"{head} detached at {commit[:12]}, which this checkout cannot read after a fetch")
-    origin = commit
-    lint_or_refuse(local.reader(commit), specs, f"{commit[:12]}")
     synced = ssh.call(head, in_checkout(testbed, sync_command()), timeout=1800)
     say("    " + (synced.stdout + synced.stderr).strip().replace("\n", "\n    "))
     if synced.returncode:
@@ -890,13 +910,25 @@ def command_queue(args: argparse.Namespace, ssh: Ssh | None = None, local: Local
 # ---------------------------------------------------------------- ship
 
 def image_id_command(image: str) -> str:
-    return f"docker image inspect --format '{{{{.Id}}}}' {shlex.quote(image)}"
+    return f"docker image inspect --format '{{{{.Id}}}} {{{{json .Config.Labels}}}}' {shlex.quote(image)}"
 
 
 def image_id(ssh: Ssh, host: str, image: str) -> str | None:
     result = ssh.call(host, image_id_command(image))
-    found = re.search(r"sha256:[0-9a-f]{64}", result.stdout)
-    return found.group(0) if result.returncode == 0 and found else None
+    if result.returncode:
+        return None
+    found = re.search(r"^(sha256:[0-9a-f]{64}) (.+)$", result.stdout, re.MULTILINE)
+    try:
+        if not found:
+            raise ValueError
+        labels = json.loads(found.group(2))
+        if labels is not None and not isinstance(labels, dict):
+            raise ValueError
+    except ValueError:
+        raise Refused(f"{host}: cannot read image identity for {image}") from None
+    if deployment.retired_deployment({"container": {"image": image, "expected_labels": labels}}):
+        raise Refused(f"{host}: refusing retired image {image}")
+    return found.group(1)
 
 
 def image_ids(ssh: Ssh, hosts: Iterable[str], image: str) -> dict[str, str | None]:
@@ -1182,7 +1214,9 @@ def command_ship(args: argparse.Namespace, ssh: Ssh | None = None, local: Local 
     say("every remote command runs under bash -lc on its node")
     local.fetch()
     ref = deployment_ref()
-    read = local.reader(local.rev_parse(ref))
+    origin = local.rev_parse(ref)
+    profiles = [f"{profile_dir}/{testbed.profile}" for testbed in testbeds]
+    read = checked_reader(local, origin, profiles=profiles)
     for testbed in testbeds:
         profile = f"{profile_dir}/{testbed.profile}"
         try:
@@ -1209,7 +1243,7 @@ def command_ship(args: argparse.Namespace, ssh: Ssh | None = None, local: Local 
         for testbed in testbeds:
             profile = f"{profile_dir}/{testbed.profile}"
             say(f"  {testbed.name}: wait until its queue runs nothing, then")
-            say(f"    {testbed.head}$ {in_checkout(testbed, fetch_detach_command(ref))}")
+            say(f"    {testbed.head}$ {in_checkout(testbed, fetch_detach_command(ref, origin))}")
             say(f"    {testbed.head}$ {in_checkout(testbed, sync_command())}")
             say(f"    {testbed.head}$ {in_checkout(testbed, f'bin/spark --cluster-config {shlex.quote(profile)} build distribute --apply')}")
             say(f"    verify {image} on {', '.join(testbed.nodes)} has the source's ID")
@@ -1271,9 +1305,9 @@ def command_ship(args: argparse.Namespace, ssh: Ssh | None = None, local: Local 
                     raise Refused(f"{testbed.name}: held by {state.hold.get('holder')!r}; not distributing")
                 return state if not state.running else None
             wait_until(idle, f"{testbed.name}'s queue to run nothing", args.wait_timeout, args.interval, sleep=sleep)
-            detached = ssh.call(testbed.head, in_checkout(testbed, fetch_detach_command(ref)), timeout=300)
+            detached = ssh.call(testbed.head, in_checkout(testbed, fetch_detach_command(ref, origin)), timeout=300)
             commit = last_commit(detached.stdout)
-            if detached.returncode or not commit:
+            if detached.returncode or commit != origin:
                 raise Refused(f"{testbed.head}: fetch and detach failed: {(detached.stdout + detached.stderr).strip()[-400:]}")
             say(f"{testbed.head}: detached at {commit[:12]}")
             synced = ssh.call(testbed.head, in_checkout(testbed, sync_command()), timeout=1800)

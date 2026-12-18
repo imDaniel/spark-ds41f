@@ -60,6 +60,12 @@ class Restores(unittest.TestCase):
             ("old labels", lambda c: c["Config"].update(Labels=old["container"]["expected_labels"])),
             ("model", lambda c: c["Config"]["Cmd"].__setitem__(0, "/old-model")),
             ("old command", lambda c: c["Config"].update(Cmd=old["serve_args"])),
+            ("old tokenizer", lambda c: c["Config"]["Cmd"].extend(["--tokenizer", "/models/1126"])),
+            ("old entrypoint", lambda c: c["Config"].update(Entrypoint=["/srv/1126/launch"])),
+            ("old hub", lambda c: c["Config"].update(Env=["HF_HOME=/path/1126"])),
+            ("nested mount", lambda c: c["Mounts"].append(
+                dict(Source="/old/1126", Destination="/models/extra", RW=False))),
+            ("retired profile label", lambda c: c["Config"]["Labels"].update({"spark.cluster-config": HISTORICAL})),
             ("old model bind", lambda c: c["Mounts"][0].update(Source="/retired")),
             ("writable profile", lambda c: c["Mounts"][-1].update(RW=True)),
             ("mixed image", lambda c: c.update(Image="sha256:" + "2" * 64)),
@@ -139,11 +145,52 @@ class Restores(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("Retired deployment tool", result.stderr)
 
+    def test_renaming_a_profile_or_tag_cannot_reactivate_a_retired_tree(self):
+        locks = list((spark.ROOT / "releases").glob("*1126*/upstreams.lock.json"))
+        locks.extend((spark.ROOT / "experiments").glob("*1126-attention*/upstreams.lock.json"))
+        trees = {}
+        for path in locks:
+            source = json.loads(path.read_text())["sources"]["vllm"]
+            trees[source["expected_tree"]] = source["patch_head"]
+            for field in ("expected_tree", "patch_head"):
+                self.assertTrue(spark.retired_deployment({"sources": {"vllm": {field: source[field]}}}))
+            self.assertTrue(spark.retired_deployment({"sources": {"vllm": source}}))
+            labels = {"local.spark-ds41f.vllm.tree": source["expected_tree"]}
+            self.assertTrue(spark.retired_deployment({"container": {"expected_labels": labels}}))
+            image = {"Config": {"Labels": labels}, "RootFS": {"Layers": ["sha256:" + "a" * 64]}}
+            result = subprocess.CompletedProcess([], 0, json.dumps([image]), "")
+            with mock.patch.object(spark.subprocess, "run", return_value=result):
+                identity, problem = spark.local_image(self.config, "local:renamed", PROFILE)
+            self.assertIsNone(identity)
+            self.assertIn("retired image", problem)
+        self.assertEqual(trees, spark.RETIRED_VLLM_TREES)
+
+    def test_selected_inputs_and_aliased_locks_are_checked_before_restore(self):
+        old = {"sources": {"vllm": {"patch_head": next(iter(spark.RETIRED_VLLM_TREES.values()))}}}
+        for config in ({"environment": {"PYTHONPATH": "/build/1126/modules"}},
+                       {"ds41_steering": {"profile_path": "/profiles/1126/legacy"}},
+                       {"model": "deployed", "models": {"deployed": {"snapshot": "/weights/1126"}}}):
+            self.assertTrue(spark.retired_deployment(config))
+        self.assertFalse(spark.retired_deployment({"notes": "1126", "model": "current",
+                                                   "models": {"inactive": {"path": "/weights/1126"}}}))
+        with mock.patch.object(lab.spark, "read_cluster", return_value={"upstreams_config": "alias.json"}), \
+                mock.patch.object(lab.spark, "read_json", return_value=old), self.assertRaises(SystemExit):
+            lab.check_restore_target(PROFILE)
+        args = argparse.Namespace(image="local:renamed")
+        with mock.patch.object(spark, "configuration", return_value=(self.config, NODES, {})), \
+                mock.patch.object(spark, "smoke_image", side_effect=AssertionError("ran a retired image")), \
+                mock.patch.object(spark, "image_labels", return_value={
+                    "labels": {"local.spark-ds41f.vllm.tree": next(iter(spark.RETIRED_VLLM_TREES))}
+                }), self.assertRaises(SystemExit):
+            spark.command_build_smoke(args)
+
     def test_sync_checks_root_lock_and_parents_before_checkout(self):
         def read(args, **kwargs):
             name = args[2].split(":", 1)[1]
             return json.dumps(overrides.get(name, spark.read_json(name)))
-        for overrides in ({}, {"config/cluster.json": spark.read_json(HISTORICAL)},
+        retired = {"sources": {"vllm": {"patch_head": next(iter(spark.RETIRED_VLLM_TREES.values()))}}}
+        custom = self.config["upstreams_config"]
+        for overrides in ({}, {custom: retired}, {"config/cluster.json": spark.read_json(HISTORICAL)},
                           {"upstreams.lock.json": {"generated_from_baseline": "1126"}},
                           {PROFILE: {"extends": {"config": HISTORICAL}}},
                           {PROFILE: {"set": {"container": {"image": "spark-ds41f:1126"}}}}):
@@ -153,6 +200,52 @@ class Restores(unittest.TestCase):
                         spark.verify_deployment_revision("a" * 40, PROFILE)
                 else:
                     spark.verify_deployment_revision("a" * 40, PROFILE)
+
+    def test_revision_verifies_root_and_shape_locks_before_checkout(self):
+        path = "config/alternate.lock.json"
+        for target in ("root", "shape"):
+            root = spark.read_json("config/cluster.json")
+            owner = root if target == "root" else root["shapes"]["tp4-ring"]
+            owner["upstreams_config"] = path
+            for baseline in (spark.CURRENT_RELEASE, "1126"):
+                files = {"config/cluster.json": root,
+                         "upstreams.lock.json": spark.read_json("upstreams.lock.json"),
+                         path: {"generated_from_baseline": baseline}}
+                def reader(name):
+                    return json.dumps(files[name])
+                with self.subTest(target=target, baseline=baseline):
+                    if baseline == "1126":
+                        with self.assertRaises(SystemExit):
+                            spark.verify_deployment_revision("a" * 40, "config/cluster.json", reader=reader)
+                    else:
+                        spark.verify_deployment_revision("a" * 40, "config/cluster.json", reader=reader)
+
+    def test_sync_resolves_inherited_settings_before_checkout(self):
+        base = "releases/spark-ds41f-1214/cluster.json"
+        for case in ("unused", "selected", "environment", "tokenizer", "hub"):
+            parent = spark.read_json(base)
+            parent["models"]["alternate"] = {"snapshot": "/archive/1126/model"}
+            arm = {"extends": {"config": base, "shape": "tp4-ring"}, "set": {}}
+            if case == "selected":
+                arm["set"]["model"] = "alternate"
+            elif case == "environment":
+                parent["shapes"]["tp4-ring"]["environment"]["PYTHONPATH"] = "/archive/1126/lib"
+            elif case == "tokenizer":
+                arm["add_serve_options"] = {"--tokenizer": "/archive/1126/tokenizer"}
+            elif case == "hub":
+                parent["models"][parent["model"]] = {"hub": "/archive/1126", "snapshot": "weights"}
+
+            def reader(name):
+                if name == PROFILE:
+                    return json.dumps(arm)
+                return json.dumps(parent if name == base else spark.read_json(name))
+
+            with self.subTest(case=case):
+                if case == "unused":
+                    spark.verify_deployment_revision("a" * 40, PROFILE, reader=reader)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "Retired profile"):
+                        spark.verify_deployment_revision("a" * 40, PROFILE, reader=reader)
 
     def test_lab_never_checks_out_an_unverified_branch(self):
         for failed_fetch in (False, True):

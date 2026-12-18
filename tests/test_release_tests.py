@@ -163,6 +163,7 @@ class DeepseekModelsTest(unittest.TestCase):
             snapshot = self.snapshot(Path(directory) / "hub")
             cache = Path(directory) / "overlay"
             deepseek_models.build_cache(snapshot, cache)
+            self.assertFalse(deepseek_models.repo_dir(cache, "facebook/opt-125m").exists())
             for repo in deepseek_models.STAND_INS:
                 root = deepseek_models.repo_dir(cache, repo)
                 self.assertEqual((root / "refs" / "main").read_text(), "8108c1f4")

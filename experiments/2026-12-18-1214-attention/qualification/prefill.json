@@ -1,0 +1,55 @@
+{
+  "extends": {
+    "config": "experiments/2026-12-18-1214-attention/qualification/reference.json"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-18-1214-attention/upstreams-prefill.lock.json",
+    "container": {
+      "name": "ds41f-1214-attention",
+      "image": "ds41f-1214-attention:ea6fc59f0c-067d850788",
+      "mounts": [
+        [
+          "{home}/.local/share/spark-ds41f/1214/models/1589ebaad349c28fa53ee02584ff0b48c1728522",
+          "/models",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/attention-1214-prefill",
+          "/cache",
+          "rw"
+        ],
+        [
+          "{home}/.local/share/spark-ds41f/1214/profiles",
+          "/profiles",
+          "ro"
+        ]
+      ],
+      "expected_labels": {
+        "local.spark-ds41f.vllm.tree": "ea6fc59f0cadbf6709c91eb85a98cc72d3f542f9",
+        "local.spark-ds41f.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217",
+        "local.spark-ds41f.tilelang.tree": "272ad5cae8234df9ceaacb93f93c8fb575510c34",
+        "local.spark-ds41f.sparknet.tree": "515b443891a95eed8dad98b58ec87005c45ecd34",
+        "local.spark-ds41f.spark_ds41.tree": "067d850788908212ce800c32a8c007d4abdda9ce0d70a6f1918d7e276f5eddae"
+      }
+    },
+    "environment": {
+      "SPARK_DS41F_BOUNDED_TP4": "1",
+      "SPARK_DS41F_PREFILL_FP8_K64": "1"
+    },
+    "speculative": {
+      "num_speculative_tokens": 4,
+      "adaptive_verification_row_cost": 0.045
+    },
+    "l2_prefetch": {
+      "wo_mb": 18,
+      "ffn_mb": 20,
+      "next_mb": 20,
+      "grid": 2
+    },
+    "scheduler": {
+      "idle_burst_coalesce_ms": 40,
+      "late_admission_layer": 30
+    }
+  },
+  "notes": "Same Attention image inputs with two additional patches for cold prefill and overlapping requests. Uses the upstream WO-A and communication code."
+}

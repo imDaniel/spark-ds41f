@@ -78,7 +78,7 @@ class FakeLocal:
     """The laptop checkout: files at the published deployment ref from a dict."""
 
     def __init__(self, files: dict[str, str]):
-        self.files = files
+        self.files = {"upstreams.lock.json": (ROOT / "upstreams.lock.json").read_text(), **files}
         self.fetches = 0
 
     def fetch(self) -> None:
@@ -162,7 +162,7 @@ class QueueTest(unittest.TestCase):
             if "@@file" in script or "@@missing" in script:
                 return 0, "\n".join(f"@@missing {p}" if text is None else f"@@file {p}\n{text}\n@@eof"
                                     for p, text in node_files.items())
-            return 0, "4" * 40
+            return 0, "a" * 40
         return answer
 
     def queue(self, ssh, apply: bool):
@@ -221,10 +221,30 @@ class QueueTest(unittest.TestCase):
         code, out = quiet(self.queue, ssh, True)
         self.assertEqual(code, 0)
         order = [next(i for i, (_, s) in enumerate(run.calls) if word in s)
-                 for word in (f"git checkout -q --detach {candidate.deployment_ref()}", "cluster sync --apply",
+                 for word in ("git checkout -q --detach " + "a" * 40, "cluster sync --apply",
                               "run --dry-run", "queue add", "lab_idle_start.sh")]
         self.assertEqual(order, sorted(order))
+        self.assertIn("refs/heads/homelab/main", run.calls[order[0]][1])
+        self.assertIn("git rev-parse --verify FETCH_HEAD", run.calls[order[0]][1])
         self.assertIn("setsid -f", run.calls[order[-1]][1])
+
+    def test_publication_and_arm_checked_before_detach(self):
+        for name, bad in (("upstreams.lock.json", {"generated_from_baseline": "old"}),
+                          (PROFILE, {"set": {"container": {"image": "spark-ds41f:1126"}}})):
+            with self.subTest(name=name), unittest.mock.patch.dict(self.local.files, {name: json.dumps(bad)}):
+                ssh, run = fake_ssh(self.handler(state_output(), {}))
+                with self.assertRaises(candidate.Refused):
+                    quiet(self.queue, ssh, True)
+                self.assertEqual(len(run.calls), 1)
+
+    def test_changed_revision_cannot_run_sync_or_add(self):
+        def answer(host, script):
+            return (0, state_output()) if "@@section hold" in script else (0, "b" * 40)
+        ssh, run = fake_ssh(answer)
+        with self.assertRaises(candidate.Refused):
+            quiet(self.queue, ssh, True)
+        self.assertNotIn("cluster sync", run.scripts())
+        self.assertNotIn("queue add", run.scripts())
 
     def test_idle_apply_refuses_dry_run_problems(self):
         def answer(host, script):
@@ -232,7 +252,7 @@ class QueueTest(unittest.TestCase):
                 return 0, state_output()
             if "--dry-run" in script:
                 return 0, "run x: 3 steps\n  problem: arm configuration x.json does not exist"
-            return 0, "4" * 40
+            return 0, "a" * 40
         ssh, run = fake_ssh(answer)
         with self.assertRaises(candidate.Refused):
             quiet(self.queue, ssh, True)
@@ -634,6 +654,15 @@ class ApplyTest(unittest.TestCase):
 
 
 class ShipTest(unittest.TestCase):
+    def test_ship_refuses_renamed_legacy_image_and_unreadable_labels(self):
+        tree, head = next(iter(candidate.deployment.RETIRED_VLLM_TREES.items()))
+        for labels in (json.dumps({"local.spark-ds41f.vllm.tree": tree}),
+                       json.dumps({"local.spark3.vllm.patch-head": head}), 'invalid'):
+            ssh, run = fake_ssh(lambda *_: (0, "sha256:" + "9" * 64 + " " + labels))
+            with self.assertRaises(candidate.Refused):
+                candidate.image_id(ssh, "dgx1", "build:alias")
+            self.assertEqual(len(run.calls), 1)
+
     def test_resumes_skipping_nodes_that_hold_the_image(self):
         image, wanted = "spark-ds41f:candidate-99", "sha256:" + "1" * 64
         held = {"dgx1", "sp1", "sp2", "sp3", "sp4"}  # tp4-switched already done; sp5..sp7 lack it
@@ -648,7 +677,7 @@ class ShipTest(unittest.TestCase):
 
         def answer(host, script):
             if script.startswith("docker image inspect"):
-                return (0, wanted) if host in held else (1, "")
+                return (0, wanted + " {}") if host in held else (1, "")
             if "docker save" in script and "| ssh" in script:
                 held.add("sp5")
                 return 0, "Loaded image: " + image
@@ -657,7 +686,7 @@ class ShipTest(unittest.TestCase):
             if "build distribute" in script:
                 held.update({"sp6", "sp7"})
                 return 0, "sp6: loaded"
-            return 0, "5" * 40
+            return 0, "a" * 40
         ssh, run = fake_ssh(answer)
         ssh.popen = lambda *a, **k: self.fail("streamed through the laptop although sp1 holds the image")
         args = argparse.Namespace(image=image, source="dgx1", to=["tp4-switched", "tp3-switched"], profile_dir=None,
@@ -751,8 +780,8 @@ class ShipTest(unittest.TestCase):
         def answer(host, script):
             if script.startswith("docker image inspect"):
                 if host in held or (host == "sp5" and loads):
-                    return 0, wanted
-                return (0, old) if host == "sp5" else (1, "")
+                    return 0, wanted + " {}"
+                return (0, old + " {}") if host == "sp5" else (1, "")
             if "tar -xOf - manifest.json" in script:
                 return 0, json.dumps(manifest)
             if "@@section hold" in script:
@@ -761,7 +790,7 @@ class ShipTest(unittest.TestCase):
                 held.update({"sp6", "sp7"})
                 return 0, "sp6: loaded"
             found = relay(host, script)
-            return found if found is not None else (0, "5" * 40)
+            return found if found is not None else (0, "a" * 40)
         ssh, run = fake_ssh(answer)
         ssh.popen = lambda *a, **k: self.fail("streamed through the laptop")
         args = argparse.Namespace(image=image, source="dgx1", to=["tp3-switched"], profile_dir=None, queue=None,

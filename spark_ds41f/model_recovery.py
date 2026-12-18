@@ -86,7 +86,8 @@ def start_once(hold, command):
 def recover(apply=False):
     with lab.hold_lock():
         available()
-        config, nodes, _ = lab.production_configuration()
+        config, nodes, upstreams = lab.production_configuration()
+        cluster.require_current_deployment(upstreams)
         cluster.require_current_deployment(config, cluster.DEFAULT_CLUSTER_CONFIG)
         container_id = confirm_exit(config, nodes)
         if lab.published_problems() or cluster.repository_dirty():

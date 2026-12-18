@@ -293,12 +293,14 @@ def check_restore_target(relative: str) -> str:
     spark.require_current_deployment({}, relative)
     if relative == spark.DEFAULT_CLUSTER_CONFIG:
         settings = spark.read_json(relative)
-        spark.require_current_deployment(spark.read_json("upstreams.lock.json"))
     elif (spark.ROOT / relative).is_file():
         settings = spark.read_cluster(relative)
     else:
         return relative  # The ordinary configuration check handles missing inputs.
     spark.require_current_deployment(settings, relative)
+    lock = settings.get("upstreams_config") or "upstreams.lock.json"
+    spark.repository_config_path(lock)
+    spark.require_current_deployment(spark.read_json(lock), lock)
     return relative
 
 

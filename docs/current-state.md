@@ -10,7 +10,8 @@ The [Attention profiles](../experiments/2026-12-18-1214-attention/README.md)
 apply the fork's patches to this same upstream release. They select 16 TP4
 request slots and a separate 1214 checkpoint inventory and profile. Their
 qualification overlay binds the HTTP listener to loopback. A profile must be
-selected explicitly. [Site operation](site-service.md)
+selected explicitly. See the [tested variants and results](../experiments/2026-12-18-1214-attention/RESULTS.md)
+and [site operation](site-service.md).
 
 The fork restricts recovery to verified 1214 instances. Previous release
 narratives below describe the recovery choices made at the time.

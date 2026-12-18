@@ -1,7 +1,7 @@
 {
-  "notes": "Production (spark-ds41f-1214, the recipe's tp4-ring shape) for the AgentX replay, changed only in what reaches the client: it serves on port 8001, so the production agent's requests to :8000 never join an hour-long closed-loop measurement, and --enable-prompt-tokens-details reports each request's prefix-cache hit as usage.prompt_tokens_details.cached_tokens (#469, in the next release), which the per-request miss cost needs. Neither changes what the engine computes. serve_args is the recipe's list with those two edits; tests/test_agentx.py fails if the recipe moves on without this arm.",
+  "notes": "Production (the current tp4-ring recipe) for the AgentX replay, changed only in what reaches the client: it serves on port 8001, so the production agent's requests to :8000 never join an hour-long closed-loop measurement, and --enable-prompt-tokens-details reports each request's prefix-cache hit as usage.prompt_tokens_details.cached_tokens (#469, in the next release), which the per-request miss cost needs. Neither changes what the engine computes. serve_args is the recipe's list with those two edits; tests/test_agentx.py fails if the recipe moves on without this arm.",
   "extends": {
-    "config": "releases/spark-ds41f-1214/cluster.json",
+    "config": "config/cluster.json",
     "shape": "tp4-ring"
   },
   "set": {

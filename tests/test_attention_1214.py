@@ -1,9 +1,11 @@
-"""Host checks for the unpromoted 1214 Attention stack and both input trees."""
+"""Host checks for the 1214 Attention stack and its input trees."""
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import runpy
 from pathlib import Path
 import sys
 import tempfile
@@ -86,8 +88,8 @@ class Attention1214Test(unittest.TestCase):
         base = spark.active_series_patches(ROOT / origin["patch_series"])
         self.assertEqual(len(base), 24)
         prefix = [(ROOT / origin["patch_series"]).parent / name for name in base]
-        for variant in ("", "-tuned"):
-            cluster = spark.read_cluster(f"{ARM}/cluster{variant}.json")
+        for recipe, count in (("cluster", 8), ("cluster-tuned", 12), ("qualification/prefill", 10)):
+            cluster = spark.read_cluster(f"{ARM}/{recipe}.json")
             upstreams = spark.read_json(cluster["upstreams_config"])
             manifest = spark.read_json(upstreams["source_manifest"])
             self.assertEqual(spark.source_identifier_problems(upstreams, manifest), [])
@@ -101,7 +103,7 @@ class Attention1214Test(unittest.TestCase):
             self.assertEqual(paths[:24], [p.resolve() for p in prefix])
             self.assertEqual(len(paths), 34)
             package = inputs["spark_ds41"]
-            self.assertEqual(package["patch_count"], 12 if variant else 8)
+            self.assertEqual(package["patch_count"], count)
             self.assertEqual(package["base_tree"], upstream["sources"]["spark_ds41"]["expected_tree"])
             with tempfile.TemporaryDirectory() as work:
                 output = Path(work) / "export"
@@ -117,7 +119,12 @@ class Attention1214Test(unittest.TestCase):
                 self.assertIn("packages/spark_ds41/tests/models/test_deepseek_v4_1_steering_gpu.py",
                               discovered)
                 tuned = "packages/spark_ds41/tests/v1/core/test_tp4_bounded_prefill.py"
-                self.assertEqual(tuned in discovered, bool(variant))
+                self.assertEqual(tuned in discovered, recipe != "cluster")
+                if recipe == "qualification/prefill":
+                    for relative in ("tilelang/wo.py", "tilelang/collectives.py", "model/attention.py",
+                                     "model/sp_prefill.py", "tilelang/sparse_mla.py"):
+                        self.assertEqual((output / "spark_ds41" / relative).read_bytes(),
+                                         (ROOT / "packages/spark_ds41/spark_ds41" / relative).read_bytes())
 
     def test_current_defaults_and_fork_profiles_use_the_same_1214_foundation(self):
         default = spark.read_json("config/cluster.json")
@@ -125,11 +132,16 @@ class Attention1214Test(unittest.TestCase):
         self.assertEqual(default["promoted_baseline"], "2026-12-14-spark-ds41f-1214")
         self.assertEqual(default["deployment"]["branch"], "homelab/main")
         self.assertEqual(default["model"], "v41-flash-1214")
-        self.assertEqual(default["shapes"], frozen["shapes"])
         self.assertEqual(len(frozen["shapes"]), 16)
+        self.assertEqual(frozen.pop("upstreams_config"), f"{UPSTREAM}/upstreams.lock.json")
+        frozen["deployment"].update(
+            repository="https://github.com/imDaniel/spark-ds41f.git", branch="homelab/main"
+        )
+        self.assertEqual(default, frozen)
         self.assertEqual(spark.read_json("upstreams.lock.json"),
                          spark.read_json(f"{UPSTREAM}/upstreams.lock.json"))
-        for overlay in ("qualification/reference", "qualification/cluster"):
+        for overlay in ("qualification/reference", "qualification/parameters",
+                        "qualification/cluster", "qualification/bf16", "qualification/prefill"):
             arm = spark.read_cluster(f"{ARM}/{overlay}.json")
             self.assertEqual(arm["promoted_baseline"], default["promoted_baseline"])
             self.assertIn("1214", arm["model"])
@@ -142,6 +154,140 @@ class Attention1214Test(unittest.TestCase):
             self.assertNotIn("tile_kernels", source["sources"])
             self.assertEqual(arm["serve_args"][arm["serve_args"].index("--host") + 1],
                              "127.0.0.1")
+
+    def test_parameter_only_recipe_keeps_the_reference_package(self):
+        ref = spark.read_cluster(f"{ARM}/qualification/reference.json")
+        params = spark.read_cluster(f"{ARM}/qualification/parameters.json")
+        tuned = spark.read_cluster(f"{ARM}/qualification/cluster.json")
+        self.assertEqual(params["serve_args"], tuned["serve_args"])
+        for name in ("environment", "model", "upstreams_config", "ds41_steering", "host", "deployment"):
+            self.assertEqual(params[name], ref[name], name)
+        expected = copy.deepcopy(ref["container"])
+        cache, = (row for row in expected["mounts"] if row[1] == "/cache")
+        self.assertTrue(cache[0].endswith("-reference"))
+        cache[0] = cache[0].removesuffix("-reference") + "-parameters"
+        self.assertEqual(params["container"], expected)
+        self.assertNotEqual(params["serve_args"], ref["serve_args"])
+
+    def test_prefill_adds_only_two_patches_to_the_parameter_recipe(self):
+        params = spark.read_cluster(f"{ARM}/qualification/parameters.json")
+        lean = spark.read_cluster(f"{ARM}/qualification/prefill.json")
+        for key in ("serve_args", "ds41_steering", "model", "deployment", "host"):
+            self.assertEqual(params[key], lean[key], key)
+        self.assertEqual(lean["environment"], dict(params["environment"],
+                         SPARK_DS41F_BOUNDED_TP4="1", SPARK_DS41F_PREFILL_FP8_K64="1"))
+        packages = ROOT / ARM / "spark_ds41"
+        base, prefill = packages / "series", packages / "prefill/series"
+        paths = [(prefill.parent / s).resolve() for s in spark.active_series_patches(prefill)]
+        self.assertEqual(paths, [(packages / s).resolve() for s in spark.active_series_patches(base)]
+                         + [packages / "0504-k64-prefill.patch", packages / "0505-bounded-interleave.patch"])
+        old = spark.read_json(params["upstreams_config"])["sources"]
+        new = spark.read_json(lean["upstreams_config"])["sources"]
+        self.assertEqual(set(old), set(new))
+        self.assertEqual({k for k in new if new[k] != old[k]}, {"spark_ds41"})
+        self.assertEqual(new["spark_ds41"]["patch_series"], str(prefill.relative_to(ROOT)))
+        comparison = runpy.run_path(str(ROOT / ARM / "qualification/compare_1214.py"))
+        self.assertIn("6ecff459410fa9a67dedda8fa0ebf1c60a4ec9ba9b69b8073029cfe41cc71286",
+                      comparison["recipe_hashes"]("prefill", ROOT / ARM / "qualification/prefill.json"))
+
+    def test_bf16_isolates_woa_on_the_same_tuned_image(self):
+        tuned = spark.read_cluster(f"{ARM}/qualification/cluster.json")
+        bf16 = spark.read_cluster(f"{ARM}/qualification/bf16.json")
+        self.assertEqual(bf16["environment"], dict(tuned["environment"], SPARK_DS41F_WOA_MXFP8="0"))
+        expected = copy.deepcopy(tuned["container"])
+        cache, = (row for row in expected["mounts"] if row[1] == "/cache")
+        cache[0] += "-bf16"
+        self.assertEqual(bf16["container"], expected)
+        for name in ("serve_args", "model", "upstreams_config", "ds41_steering", "host", "deployment"):
+            self.assertEqual(bf16[name], tuned[name], name)
+
+    def test_fixed_service_binds_the_measured_recipe_and_image(self):
+        config = "config/attention-1214.json"
+        selected = spark.read_cluster(config)
+        evidence = spark.read_json(f"{ARM}/qualification/accepted.json")
+        control = runpy.run_path(str(ROOT / "host/site/render_controls.py"))
+        args = selected["serve_args"]
+        additional = json.loads(args[args.index("--additional-config") + 1])["ds41_steering"]
+        control["qualified"](selected, evidence, additional)
+        self.assertEqual(additional, selected["ds41_steering"])
+        inputs = evidence["evidence_sha256"]
+        self.assertEqual(set(inputs), {"native.json", "comparison.json", "hardware.json"})
+        for name, digest in inputs.items():
+            self.assertEqual(hashlib.sha256((ROOT / ARM / "qualification" / name).read_bytes()).hexdigest(), digest)
+        choice = evidence["variant"]
+        self.assertIn(choice, ("reference", "tuned"))
+        hardware = spark.read_json(f"{ARM}/qualification/hardware.json")
+        self.assertEqual(choice, hardware["selected"])
+        primary = hardware["reference_recipe"]
+        self.assertIn(primary, ("reference", "parameters"))
+        candidate = hardware["tuned_recipe"]
+        self.assertIn(candidate, ("cluster", "bf16", "prefill"))
+        qualification = candidate if choice == "tuned" else primary
+        self.assertEqual(qualification, evidence["recipe"])
+        if qualification == "prefill":
+            self.assertNotIn("SPARK_DS41F_WOA_MXFP8", selected["environment"])
+            self.assertEqual(selected["upstreams_config"], f"{ARM}/upstreams-prefill.lock.json")
+        elif choice == "tuned":
+            self.assertEqual(qualification, "bf16")
+            self.assertEqual(selected["environment"]["SPARK_DS41F_WOA_MXFP8"], "0")
+        else:
+            self.assertEqual(selected["upstreams_config"], f"{ARM}/upstreams.lock.json")
+        tested = spark.read_cluster(f"{ARM}/qualification/{qualification}.json")
+        for key in ("model", "ds41_steering", "upstreams_config", "host", "container", "serve_args", "environment"):
+            self.assertEqual(selected[key], tested[key], key)
+        nodes = spark.read_json("config/examples/nodes-ring4.json")["nodes"]
+        for peer in nodes:
+            self.assertEqual(spark.expected_command(selected, peer), spark.expected_command(tested, peer))
+            self.assertEqual(spark.expected_environment(selected, peer), spark.expected_environment(tested, peer))
+        native = spark.read_json(f"{ARM}/qualification/native.json")
+        perf = spark.read_json(f"{ARM}/qualification/comparison.json")
+        self.assertEqual(perf["deployment_commit"], hardware["controller"])
+        self.assertEqual(perf["profile_sha256"], additional["profile_sha256"])
+        self.assertEqual(perf["vllm_tree"], evidence["expected_labels"]["local.spark-ds41f.vllm.tree"])
+        self.assertEqual(len({h for group in perf["raw_sha256"] for h in group}), 24)
+        self.assertEqual({(r["scale"], r["concurrency"]) for r in perf["comparisons"]},
+                         {(1, 1), (1, 4), (4, 1), (4, 4)})
+        self.assertEqual(len(perf["engine_starts"]), 2)
+        self.assertEqual(len({item["image_id"] for item in perf["engine_starts"]}), 2)
+        self.assertEqual(len({boot for item in perf["engine_starts"] for boot in item["boots"]}), 4)
+        self.assertEqual([item["recipe"] for item in perf["engine_starts"]], [primary, candidate])
+        for item in perf["engine_starts"]:
+            arm = "tuned" if item["recipe"] == candidate else "reference"
+            for key in ("image_id", "package_tree"):
+                self.assertEqual(item[key], native[arm][key])
+            for key in ("failed", "errors", "formerly_passing_now_skipped"):
+                self.assertEqual(native[arm][key], 0)
+            self.assertEqual(len(item["boots"]), 2)
+            self.assertEqual(item["boots"], [start["id"] for start in hardware["starts"][arm]])
+            measured = spark.read_cluster(f"{ARM}/qualification/{item['recipe']}.json")
+            self.assertEqual(item["package_tree"],
+                             measured["container"]["expected_labels"]["local.spark-ds41f.spark_ds41.tree"])
+        # PR 60 grouped the consumer and graph checks in the old monolithic
+        # runner. The split package and the separate device tests cover them now.
+        coverage = native["critical_coverage_per_image"]
+        floors = {"test_deepseek_v4_1_steering_consume.py": 32, "test_deepseek_v4_1_steering_gpu.py": 29,
+                  "test_deepseek_v4_1_steering_identity.py": 1,
+                  "test_gpu_model_runner_v2_cudagraph_profiling.py": 37}
+        self.assertEqual(set(coverage["files"]), set(floors))
+        for filename, minimum in floors.items():
+            group = coverage["files"][filename]
+            self.assertEqual(group["pr60_minimum"], minimum)
+            self.assertGreaterEqual(group["direct"] + group["other_files"], minimum)
+        self.assertEqual(coverage["profiled_bytes"], [0, 268435456])
+        self.assertGreaterEqual(coverage["real_tokenizer"], 37)
+        self.assertEqual(coverage["cache_identity"], 22)
+        for name, minimum in {"variant": 2, "warmup": 7, "encoder": 87, "parser": 104}.items():
+            self.assertGreaterEqual(coverage["additional"][name], minimum)
+        self.assertEqual(native[choice]["image_id"], evidence["image_id"])
+        self.assertEqual(native[choice]["package_tree"],
+                         evidence["expected_labels"]["local.spark-ds41f.spark_ds41.tree"])
+        self.assertEqual(hardware["selected"], choice)
+        self.assertEqual(hardware["capacity"]["image_id"], evidence["image_id"])
+        self.assertGreater(hardware["capacity"]["stability_batches"], 0)
+        self.assertEqual([(r["concurrency"], r["input_tokens"], r["output_tokens"])
+                          for r in hardware["capacity"]["cases"]],
+                         [(1, n, 32) for n in (32768, 131072, 262144, 524288, 1000000)] +
+                         [(16, 8192, 1024), (4, 262144, 4096), (4, 1000000, 16384)])
 
     def test_qualification_uses_the_tuned_image_and_loopback_only(self):
         cluster = spark.read_cluster(f"{ARM}/qualification/cluster.json")

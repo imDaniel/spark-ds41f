@@ -216,6 +216,8 @@ class ReleaseTest(unittest.TestCase):
                           if manifest.get("site_release") is True}
         self.assertTrue(site_baselines)
         self.assertTrue(site_baselines.isdisjoint(row["stem"] for row in data["timeline"]))
+        self.assertFalse(any("-homelab-" in row["stem"] for row in data["timeline"]))
+        self.assertFalse(any("-homelab-" in row["path"] for row in data["benchmarks"]))
         for name in site_baselines:
             reference = load(self.releases[name]["benchmark_reference"])
             self.assertEqual(reference["baseline"], name)

@@ -2,7 +2,9 @@
 
 **Fork baseline.** The default [recipe](config/cluster.json) and [source lock](upstreams.lock.json) use [spark-ds41f-1214](releases/spark-ds41f-1214/). Deployment uses this fork's `homelab/main`. The upstream performance tables below cover the unmodified release.
 
-The [TP4 Attention port](experiments/2026-12-18-1214-attention/README.md) adds request-scoped steering with the ressl 1214 directions and a separate 16-slot tuning profile. [Site operation](docs/site-service.md) · [Current state](docs/current-state.md)
+The [TP4 Attention port](experiments/2026-12-18-1214-attention/README.md) uses the ressl 1214 directions.
+Select [the 16-slot profile](config/attention-1214.json) explicitly.
+[Hardware results](experiments/2026-12-18-1214-attention/RESULTS.md) · [Site operation](docs/site-service.md) · [Current state](docs/current-state.md)
 
 **DeepSeek V4.1 Flash on DGX Sparks. No switch required.\***
 
@@ -93,7 +95,7 @@ a release benchmark has qualified the recipe's image on it (`benchmark_reference
 | 2 | [64 KiB kernel and memory saver](docs/setup.md#2-kernel-64-kib-profiles) (64 KiB profiles only) | `getconf PAGESIZE` prints 65536 |
 | 3 | [Fabric](docs/setup.md#3-fabric-cabling-and-addressing): cable, then address with `sparknet topology discover` | 9000-byte pings on every cable path |
 | 4 | [Site configuration](docs/setup.md#4-site-configuration): node map, head address, interfaces, `bin/spark site shape NAME --apply` | `bin/spark doctor` |
-| 5 | [Model](docs/setup.md#5-model): the pinned checkpoint on every node; the [GLP steering file](docs/setup.md#glp-steering-file) is optional | `bin/spark doctor --live` warns where it is missing |
+| 5 | [Model](docs/setup.md#5-model) · Put the pinned 1214 checkpoint on every node. For TP4 Attention, also verify the [converted profile](experiments/2026-12-18-1214-attention/profile.json). | `bin/spark doctor --live` |
 | 6 | [Image](docs/setup.md#6-image): `bin/spark build prepare`, `bin/spark --cluster-config config/cluster.json build image --apply`, copy to every node | one image ID everywhere |
 | 7 | [First start](docs/setup.md#7-first-start): `bin/spark --cluster-config config/cluster.json cluster start --apply` | `bin/spark doctor --live` |
 | 8 | [Verify](docs/setup.md#8-verify): `bin/spark bench` | quality 5/5, no regressions |
@@ -300,16 +302,15 @@ source map, OCI build pipeline, and contribution flow:
   in-repo [packages/spark_ds41](packages/spark_ds41/) wheel, built on the digest-pinned official
   ARM64 `docker.io/vllm/vllm-openai` (`cu135-nightly`, CUDA `13.5.37`, Python `3.14.10`, PyTorch
   `2.16`). Historical locks through `spark-ds41f-1126` remain frozen under `releases/`.
-- **Kernels & compiler:** `tile-ai/tilelang` (`v0.1.16` with SM120/SM121 patches) and
-  `deepseek-ai/TileKernels` (`2.0.0`).
+- **Kernels and compiler** use `tile-ai/tilelang` (`v0.1.16` with SM120/SM121 patches).
+  TileKernels belongs to earlier builds.
 - **Networking:** [dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking)
   (`sparknet v0.6.0` with event-driven futex proxy parking: one-shot RoCE collectives and PP P2P)
   and `NVIDIA/nccl` (`v2.32.3-1` rebuilt for SM121 with switchless-ring patches).
-- **Weights & host tools:** unchanged `deepseek-ai/DeepSeek-V4.1-Flash` (`1017`), optional pinned
-  `msuiche` GLP-27 steering vector ([config/cluster.json](config/cluster.json)),
-  [dgx-spark-memory-saver](https://github.com/christopherowen/dgx-spark-memory-saver) (signed 64
-  KiB DKMS module), and [Sonar](https://github.com/christopherowen/Sonar)
-  ([config/sonar.json](config/sonar.json)).
+- **Weights and host tools** use the unchanged `deepseek-ai/DeepSeek-V4.1-Flash-1214`
+  checkpoint, [dgx-spark-memory-saver](https://github.com/christopherowen/dgx-spark-memory-saver)
+  (signed 64 KiB DKMS module) and [Sonar](config/sonar.json). The default recipe omits GLP.
+  The [separate TP4 Attention profile](config/attention-1214.json) uses ressl's 1214 directions.
 
 External repositories reviewed for ideas rather than used as build inputs are tracked separately
 in [docs/inspiration.md](docs/inspiration.md).

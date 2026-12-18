@@ -614,13 +614,14 @@ def collect_manifest_data() -> dict[str, Any]:
     kv_rows = kv_capacity.report(cluster, model_cfg.get("text_config", model_cfg), [])
 
     baselines_by_stem: dict[str, dict[str, Any]] = {}
-    site_baselines: set[str] = set()
+    site_benchmarks: set[str] = set()
     for path in sorted((ROOT / "manifests/baselines").glob("*.json")):
         baseline = json.loads(path.read_text())
-        if baseline.get("site_release") is True:
-            # Site Attention's matched workload has its own report, rather than
-            # empty or incomparable rows in the imported upstream bench page.
-            site_baselines.add(path.stem)
+        # Early site reports predate the site_release flag. Their matched
+        # traffic has no upstream benchmark suite or timeline entry.
+        if baseline.get("site_release") is True or "-homelab-" in path.stem:
+            if baseline.get("benchmark_reference"):
+                site_benchmarks.add(baseline["benchmark_reference"])
             continue
         baselines_by_stem[path.stem] = baseline
 
@@ -640,7 +641,7 @@ def collect_manifest_data() -> dict[str, Any]:
     benchmarks: list[dict[str, Any]] = []
     benchmarks_by_path: dict[str, dict[str, Any]] = {}
     for bench_path in sorted((ROOT / "manifests/benchmarks").glob("*.json")):
-        if json.loads(bench_path.read_text()).get("baseline") in site_baselines:
+        if bench_path.relative_to(ROOT).as_posix() in site_benchmarks:
             continue
         parsed_bench = load_benchmark_file(bench_path)
         benchmarks.append(parsed_bench)
