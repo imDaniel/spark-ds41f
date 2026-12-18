@@ -110,6 +110,10 @@ def collect(policy):
             field: probe("modinfo", "-k", target, "-F", field, "nvidia_uvm")
             for field in ("filename", "srcversion", "signer")
         }
+        if "module_sha256" in saver:
+            module = data["memory_saver_disk"]
+            digest = probe("sha256sum", "--", module["filename"]).split()
+            module["sha256"] = digest[0] if digest else ""
     data["secure_boot"] = read("Secure Boot", "mokutil", "--sb-state")
     data["fan_signer"] = probe("modinfo", "-k", target, "-F", "signer", "dgx_ec_fan_control")
     if data["secure_boot"] == "SecureBoot enabled":
@@ -268,14 +272,23 @@ def memory_saver_problems(name, data, policy):
     if not saver:
         return []
     issues = []
-    expected = f"{saver['package']}/{saver['version']}, {policy['candidate']}, aarch64: installed"
-    if not any(line == expected or line.startswith(expected + " (")
-               for line in data.get("memory_saver_dkms", "").splitlines()):
-        issues.append(f"{name}: memory-saver DKMS {saver['version']} is missing or not installed for {policy['candidate']}")
     disk = data.get("memory_saver_disk", {})
-    if (disk.get("srcversion") != saver["srcversion"] or
-            "/updates/dkms/" not in disk.get("filename", "")):
-        issues.append(f"{name}: candidate UVM does not select the expected memory-saver DKMS module")
+    if "module_sha256" in saver:
+        # A directly installed build has no DKMS record. Verify the binary
+        # selected by modinfo, then apply the same loaded-module checks.
+        wanted = saver["module_sha256"]
+        if (not isinstance(wanted, str) or not re.fullmatch(r"[a-f0-9]{64}", wanted)
+                or disk.get("sha256") != wanted or disk.get("srcversion") != saver["srcversion"]
+                or not disk.get("filename", "").startswith(f"/lib/modules/{policy['candidate']}/updates/")):
+            issues.append(f"{name}: memory-saver UVM does not match the pinned module")
+    else:
+        expected = f"{saver['package']}/{saver['version']}, {policy['candidate']}, aarch64: installed"
+        if not any(line == expected or line.startswith(expected + " (")
+                   for line in data.get("memory_saver_dkms", "").splitlines()):
+            issues.append(f"{name}: memory-saver DKMS {saver['version']} is missing or not installed for {policy['candidate']}")
+        if (disk.get("srcversion") != saver["srcversion"] or
+                "/updates/dkms/" not in disk.get("filename", "")):
+            issues.append(f"{name}: candidate UVM does not select the expected memory-saver DKMS module")
     if data.get("secure_boot") == "SecureBoot enabled" and not disk.get("signer"):
         issues.append(f"{name}: memory-saver module has no readable Secure Boot signer")
     if data.get("page_size") == 65536:

@@ -443,7 +443,11 @@ def cpuset_problems(
 def rendered_docker_command(cluster: dict, node: dict) -> list[str]:
     container = cluster["container"]
     command = ["docker", "run", "-d", "--name", container["name"]]
-    command.extend(container["docker_run_args"])
+    for argument in container["docker_run_args"]:
+        prefix = "--security-opt=seccomp="
+        if argument.startswith(prefix + "{checkout}/"):
+            argument = prefix + host_path(cluster, argument[len(prefix):])
+        command.append(argument)
     for key, value in sorted(expected_environment(cluster, node).items()):
         command.extend(["--env", f"{key}={value}"])
     for bind in expected_binds(cluster):

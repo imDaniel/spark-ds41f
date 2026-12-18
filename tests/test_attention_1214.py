@@ -114,6 +114,24 @@ class Attention1214Test(unittest.TestCase):
                 tuned = "packages/spark_ds41/tests/v1/core/test_tp4_bounded_prefill.py"
                 self.assertEqual(tuned in discovered, bool(variant))
 
+    def test_qualification_uses_the_tuned_image_and_loopback_only(self):
+        cluster = spark.read_cluster(f"{ARM}/qualification/cluster.json")
+        tuned = spark.read_cluster(f"{ARM}/cluster-tuned.json")
+        self.assertEqual(cluster["upstreams_config"], tuned["upstreams_config"])
+        self.assertEqual(cluster["container"]["image"], tuned["container"]["image"])
+        self.assertEqual(cluster["ds41_steering"], tuned["ds41_steering"])
+        args = cluster["serve_args"]
+        self.assertEqual(args[args.index("--host") + 1], "127.0.0.1")
+        self.assertTrue(cluster["deployment"]["launch_enabled"])
+        nodes = spark.read_json("config/examples/nodes-ring4.json")["nodes"]
+        for node in nodes:
+            cmd = spark.rendered_docker_command(cluster, node)
+            self.assertIn("--security-opt=seccomp=" + spark.repository_path(cluster)
+                          + "/config/uring.local.json", cmd)
+            self.assertIn("--security-opt=no-new-privileges", cmd)
+            self.assertIn("--pids-limit=2048", cmd)
+            self.assertNotIn("--security-opt=seccomp=unconfined", cmd)
+
     def test_invalid_pin_and_dual_steering_are_rejected(self):
         cluster = spark.read_cluster(f"{ARM}/cluster.json")
         for field, invalid in (("schema_version", True), ("profile_path", "relative"),

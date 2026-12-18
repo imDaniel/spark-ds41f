@@ -226,6 +226,24 @@ class ReadinessTest(unittest.TestCase):
         data["memory_saver_disk"]["signer"] = ""
         self.assertEqual(len(kernel.memory_saver_problems("dgx1", data, POLICY)), 2)
 
+    def test_direct_uvm_build_checks_disk_and_loaded_identity(self):
+        saver = dict(POLICY["memory_saver"], module_sha256="a" * 64)
+        policy = dict(POLICY, memory_saver=saver)
+        data = ready()
+        data.update(page_size=65536, uvm_leaf_packing="Y", memory_saver_dkms="",
+                    loaded_nvidia_sources={"nvidia_uvm": saver["srcversion"]},
+                    secure_boot="SecureBoot disabled")
+        disk = dict(srcversion=saver["srcversion"], sha256=saver["module_sha256"],
+                    filename=f"/lib/modules/{NEW}/updates/native/nvidia-uvm.ko")
+        data["memory_saver_disk"] = disk
+        self.assertEqual(kernel.memory_saver_problems("node", data, policy), [])
+        for field in ("filename", "sha256", "srcversion"):
+            changed = dict(data, memory_saver_disk=dict(disk, **{field: "wrong"}))
+            self.assertTrue(kernel.memory_saver_problems("node", changed, policy))
+        for change in ({"loaded_nvidia_sources": {}}, {"uvm_leaf_packing": "N"},
+                       {"secure_boot": "SecureBoot enabled"}):
+            self.assertTrue(kernel.memory_saver_problems("node", dict(data, **change), policy))
+
     def test_promoted_default_is_distinct_from_retained_fallback(self):
         data = ready()
         new_id = next(k for k,v in data["grub"]["entries"].items() if v == NEW)
