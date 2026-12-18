@@ -99,7 +99,7 @@ class Attention1214Test(unittest.TestCase):
             series = ROOT / inputs["vllm"]["patch_series"]
             paths = [(series.parent / name).resolve() for name in spark.read_series(series)]
             self.assertEqual(paths[:24], [p.resolve() for p in prefix])
-            self.assertEqual(len(paths), 33)
+            self.assertEqual(len(paths), 34)
             package = inputs["spark_ds41"]
             self.assertEqual(package["patch_count"], 12 if variant else 8)
             self.assertEqual(package["base_tree"], upstream["sources"]["spark_ds41"]["expected_tree"])

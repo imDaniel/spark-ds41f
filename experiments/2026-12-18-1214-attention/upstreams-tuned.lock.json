@@ -10,13 +10,13 @@
       "tracking_ref": "refs/heads/main",
       "revision": "f07ca06331e194be6b7ef56504f38a0f258535ee",
       "revision_url": "https://github.com/vllm-project/vllm/commit/f07ca06331e194be6b7ef56504f38a0f258535ee",
-      "role": "Canonical vLLM, 24 candidate-83 integration patches and nine downstream compatibility patches.",
+      "role": "Canonical vLLM, 24 candidate-83 integration patches and ten downstream compatibility patches.",
       "patch_series": "experiments/2026-12-18-1214-attention/vllm/series",
       "prebuilt_native": true,
-      "patch_count": 33,
-      "patch_head": "1a1db55a7196d8f546fb32f2c8a0bb796a8e1136",
-      "expected_tree": "9ad853bb319af3cba058d041585039694bfc79e5",
-      "patchset_sha256": "704ea8de8ce976052b2b2e6598b8d4f579525c2c12dbdb123f48f450762749fc"
+      "patch_count": 34,
+      "patch_head": "bf97644a622d0bd13bf1937f6bea4609e73ee44a",
+      "expected_tree": "ea6fc59f0cadbf6709c91eb85a98cc72d3f542f9",
+      "patchset_sha256": "61ce2d551fa3f8da1a6dd9246af1a5286c936668cbf02dfb5647ba9f664a9f30"
     },
     "vllm_base_image": {
       "kind": "oci",

@@ -10,9 +10,9 @@ loopback operation. The measurements below describe offline checks on 2026-12-18
 ## What changed
 
 * [vllm/series](vllm/series) replays 24 upstream patches on `f07ca06331e1` to
-  `596a7f5a16e8` and applies nine downstream patches. The result is
-  `1a1db55a7196d8f546fb32f2c8a0bb796a8e1136` with Git tree
-  `9ad853bb319af3cba058d041585039694bfc79e5`.
+  `596a7f5a16e8` and applies ten downstream patches. The result is
+  `bf97644a622d0bd13bf1937f6bea4609e73ee44a` with Git tree
+  `ea6fc59f0cadbf6709c91eb85a98cc72d3f542f9`.
   This keeps the upstream model hook for CUDA graph selection. The port handles
   request validation, prefix isolation, dummy rows, graph memory accounting,
   tool argument types and identities, nested controls, byte fallback and
@@ -154,7 +154,12 @@ rejects their silent return. No new tokenizer deselections were added.
 * With the 1214 integration sources restored, the real offline configurations
   exposed six scheduler failures. The fix restores completed-prefix publication,
   empty-draft statistics, encoder eviction ownership and lookahead progress.
-  All 22 focused cases passed with the unchanged assertions.
+  The first fix released encoder data too early for Spark's lookahead test.
+  The final policy keeps the margin unless an input is blocked by cache
+  pressure. Only the finalized prefix is eligible for early release.
+  The 17 Spark scheduler tests and 18 targeted cases passed. The canonical
+  scheduler selection passed 348 cases with 14 skips and five existing
+  deselections before adding the two new pending-output tests.
 * The isolated worker heap-freeze test loads the pinned OPT-125M checkpoint.
   The Spark warmup registration now uses the same backend decision as worker
   construction. All 58 GPU worker cases passed in the focused run.

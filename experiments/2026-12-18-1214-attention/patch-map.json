@@ -191,6 +191,12 @@
         "experiments/2026-12-18-1214-attention/spark_ds41/0511-tilelang-control-tests.patch"
       ],
       "change": "Exercise GPU row remapping and compensated cancellation, and identify the canonical prompt logprob provider in the warmup fixture."
+    },
+    {
+      "current": [
+        "experiments/2026-12-18-1214-attention/vllm/0509-preserve-encoder-lookahead.patch"
+      ],
+      "change": "Retain the normal encoder lookahead and reclaim only finalized inputs under actual cache pressure. Exercise both canonical progress and the Spark EAGLE margin."
     }
   ]
 }

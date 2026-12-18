@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:54:03 +0800
+Subject: [PATCH] Retain the encoder lookahead margin until it blocks a new
+ input
+
+Upstream base: f07ca06331e194be6b7ef56504f38a0f258535ee + candidate-83
+Rationale: Canonical scheduling needs forward progress across adjacent image spans. The Spark EAGLE provider also keeps a lookahead margin for ordinary input release.
+Quality impact: Keep the margin normally. Only release finalized inputs when capacity would stall an otherwise eligible encoder input. Never reclaim a pending placeholder.
+Tests: Canonical test_scheduler.py, Spark test_scheduler_ds41_seams.py, lookahead depths one and three, and unconfirmed output retention.
+Upstream status: Reconcile both scheduler contracts on the pinned integration.
+
+diff --git a/tests/v1/core/test_scheduler.py b/tests/v1/core/test_scheduler.py
+index a7215f2..ebe79db 100644
+--- a/tests/v1/core/test_scheduler.py
++++ b/tests/v1/core/test_scheduler.py
+@@ -8337,6 +8337,30 @@ def test_encoder_cache_rejects_mismatched_embed_count_within_request():
+     assert output.finish_reason == FinishReason.ERROR
+ 
+ 
++@pytest.mark.parametrize("lookahead", [1, 3])
++def test_encoder_cache_pressure_preserves_pending_output(lookahead):
++    scheduler = create_scheduler(max_num_batched_tokens=900, max_model_len=2048)
++    scheduler.num_prefill_lookahead = lookahead
++    cache = scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=900)
++    [request] = create_requests(
++        num_requests=1,
++        num_tokens=1220,
++        mm_positions=[[PlaceholderRange(offset=10, length=600),
++                       PlaceholderRange(offset=610, length=600)]],
++    )
++    cache.allocate(request, 0)
++    request.num_computed_tokens = 610
++    request.num_output_placeholders = 1
++    scheduler._free_encoder_inputs(request, keep_lookahead=False)
++    assert cache.get_cached_input_ids(request) == {0}
++
++    request.num_output_placeholders = 0
++    scheduler._free_encoder_inputs(request)
++    assert cache.get_cached_input_ids(request) == {0}
++    scheduler._free_encoder_inputs(request, keep_lookahead=False)
++    assert not cache.get_cached_input_ids(request)
++
++
+ @pytest.mark.parametrize("prefill_lookahead", [1, 3])
+ def test_drafter_lookahead_encoder_cache_cap_makes_progress(prefill_lookahead):
+     """Regression test for #40707: with a drafter look-ahead, two adjacent
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 7b880e4..3d7d94d 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -2752,6 +2752,20 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
+                 and self.ec_connector is not None
+                 and self.ec_connector.has_cache_item(item_identifier)
+             )
++            # Keep the normal lookahead margin until it would block an
++            # adjacent input. Only the target's finalized prefix can be
++            # reclaimed. An unconfirmed speculative token may still roll back.
++            if (
++                shift_computed_tokens
++                and not self.is_encoder_decoder
++                and not needs_readmission
++                and start_pos <= num_computed_tokens
++                and (load_from_connector or num_encoder_embeds <= encoder_compute_budget)
++                and num_encoder_embeds + num_embeds_to_schedule
++                > self.encoder_cache_manager.num_freeable_slots
++            ):
++                self._free_encoder_inputs(request, keep_lookahead=False)
++
+             # External loads need cache space but consume no encoder compute.
+             if needs_readmission or not self.encoder_cache_manager.can_allocate(
+                 request,
+@@ -3688,7 +3702,9 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
+                     pending.remove(input_id)
+         return updates
+ 
+-    def _free_encoder_inputs(self, request: Request) -> None:
++    def _free_encoder_inputs(
++        self, request: Request, *, keep_lookahead: bool = True
++    ) -> None:
+         cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
+             request
+         )
+@@ -3708,7 +3724,7 @@ class Scheduler(SparkSchedulerMixin, SchedulerInterface):
+                 # KVs have been calculated and cached already.
+                 self._free_encoder_input(request, input_id)
+             elif (
+-                start_pos + num_tokens
++                start_pos + num_tokens + (self.num_prefill_lookahead if keep_lookahead else 0)
+                 <= request.num_computed_tokens - request.num_output_placeholders
+             ):
+                 # Processed, stored in the decoder KV cache, and past the
