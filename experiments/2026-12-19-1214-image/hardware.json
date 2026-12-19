@@ -1,0 +1,216 @@
+{
+  "image_id": "sha256:1760fda9a34d5d695159e41e5a518d4fe06f27e9fc0de37de2bfee4749c4421c",
+  "build_commit": "7afa9273400d5bc37950edae9b48dd461d37c895",
+  "topology": "TP4 ring",
+  "request_slots": 16,
+  "context": 1048576,
+  "kv_gib_per_rank": 16.5,
+  "model_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+  "profile_sha256": "83ff3364c8f9fdbeb0064339fc6048bc0c91d781e4fb3af80f2e48a82bf0880f",
+  "deployment": {
+    "unique_image_ids": 1,
+    "ranks": 4,
+    "archive_sha256": "e9bd2dba48e67676aa8e7b58146d96f3914e196797d71a3e7d38e7ab7509dc38",
+    "archive_bytes": 11866953675
+  },
+  "import_sha256": {
+    "distributed/parallel_state.py (source)": "860b1501100d1a5c053650c4e504087acd4bc726f86fa7d5cd62078c7cdf7b95",
+    "parser/muse.py (source)": "3222c268dfce589360db73154c7ce04d0e01f5f1a2f10d54cad8361fe07f665d",
+    "distributed/parallel_state.py (wheel)": "5c4000450d0e5f0d69a56b814b66e31d635028040e6558c1cea7afb3690f37eb",
+    "parser/muse.py (wheel)": "3222c268dfce589360db73154c7ce04d0e01f5f1a2f10d54cad8361fe07f665d"
+  },
+  "starts": [
+    {
+      "id": "fa5622a728452df8d884cb7c3c9ca5461a55ecc645c4f7684a56fffc1caa30e1",
+      "ranks": 4,
+      "started_utc": "2026-12-19T02:55:09+00:00",
+      "environment_keys": 80,
+      "module_mounts": 0,
+      "verified_module_paths": 4,
+      "unexpected_restarts": 0,
+      "oom_killed": 0,
+      "invalid_groups": 0,
+      "dose_matches": 32,
+      "dose_sha256": "4351b17d459a0a308ad0637628c42cc0f558853cdface2892e3dd667a726ad9e",
+      "wire": {
+        "forms": 14,
+        "mixed": 16,
+        "peak": 16,
+        "rejections": {
+          "http": 24,
+          "sse": 8
+        }
+      },
+      "targeted": {
+        "cache_identities": 9,
+        "cached_repeat": 32512,
+        "rows": 34
+      },
+      "raw_sha256": {
+        "dose": "c5361661f4cdd78ff757c5b1ced79c5c2b8b82904faa8f2a537982433de693f7",
+        "targeted": "66eebf3a25773964a0dcb623df65d4fdf885692f164010a1c775ea61b854c15d",
+        "wire": "28956e12dc8a8a5bc3724c400be327b365e1ffb3cf793ed6a4b6dfb0a0984569"
+      }
+    },
+    {
+      "id": "a05b1fe25882b08aea3b8a81aac4d0c57f60dc16302132ebd522d201075b7aa0",
+      "ranks": 4,
+      "started_utc": "2026-12-19T04:03:26+00:00",
+      "environment_keys": 80,
+      "module_mounts": 0,
+      "verified_module_paths": 4,
+      "unexpected_restarts": 0,
+      "oom_killed": 0,
+      "invalid_groups": 0,
+      "dose_matches": 32,
+      "dose_sha256": "4351b17d459a0a308ad0637628c42cc0f558853cdface2892e3dd667a726ad9e",
+      "wire": {
+        "forms": 14,
+        "mixed": 16,
+        "peak": 16,
+        "rejections": {
+          "http": 24,
+          "sse": 8
+        }
+      },
+      "targeted": {
+        "cache_identities": 9,
+        "cached_repeat": 32512,
+        "rows": 34
+      },
+      "raw_sha256": {
+        "dose": "6e55f60ebed3ffe149508fbc0bcccb30fd1f759e2afa2c54c5aff7de5923f5fd",
+        "targeted": "569d6f83c3b04230675d80d7da94806e8598d355375901f0238407731c60fc54",
+        "wire": "28956e12dc8a8a5bc3724c400be327b365e1ffb3cf793ed6a4b6dfb0a0984569"
+      }
+    }
+  ],
+  "capacity": {
+    "cases": [
+      {
+        "batch_s": 3.392,
+        "concurrency": 1,
+        "input_tokens": 32768,
+        "metric_errors": 0,
+        "output_tokens": 32,
+        "peak_kv": 0.03294837830191111
+      },
+      {
+        "batch_s": 12.519,
+        "concurrency": 1,
+        "input_tokens": 131072,
+        "metric_errors": 0,
+        "output_tokens": 32,
+        "peak_kv": 0.0436482419815325
+      },
+      {
+        "batch_s": 25.143,
+        "concurrency": 1,
+        "input_tokens": 262144,
+        "metric_errors": 0,
+        "output_tokens": 32,
+        "peak_kv": 0.050438540085907535
+      },
+      {
+        "batch_s": 50.378,
+        "concurrency": 1,
+        "input_tokens": 524288,
+        "metric_errors": 0,
+        "output_tokens": 32,
+        "peak_kv": 0.06340183646698727
+      },
+      {
+        "batch_s": 100.228,
+        "concurrency": 1,
+        "input_tokens": 1000000,
+        "metric_errors": 0,
+        "output_tokens": 32,
+        "peak_kv": 0.0874765297461354
+      },
+      {
+        "batch_s": 31.254,
+        "concurrency": 16,
+        "input_tokens": 8192,
+        "metric_errors": 0,
+        "output_tokens": 1024,
+        "peak_kv": 0.026286684328300614
+      },
+      {
+        "batch_s": 138.353,
+        "concurrency": 4,
+        "input_tokens": 262144,
+        "metric_errors": 0,
+        "output_tokens": 4096,
+        "peak_kv": 0.06385195092466367
+      },
+      {
+        "batch_s": 624.137,
+        "concurrency": 4,
+        "input_tokens": 1000000,
+        "metric_errors": 0,
+        "output_tokens": 16384,
+        "peak_kv": 0.20716839424882327
+      }
+    ],
+    "sha256": {
+      "requests": "d54c6060cff23b477045cebfb64c2849ce82f4075a5f061878ee416c1e28f826"
+    },
+    "stability_batches": 436
+  },
+  "shutdown": {
+    "exit_codes": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "invalid_groups": 0,
+    "errors": 0,
+    "tracebacks": 0,
+    "expected_sse_400": 8,
+    "shutdown_log_bytes": [
+      3596,
+      0,
+      0,
+      0
+    ],
+    "lifecycle_sha256": [
+      "37ad775640605ea1748fc24ed7603612658e40c283a9b05d756bf440e8c3da7b",
+      "9ef0fb681ea12af8fef060e91d7db612b1d44391c42680a693f67f66957cf557",
+      "9b1a4e3e09a3cb85497c9a4ebe67d6b9f06dc37b91d387432c75de5bc9b2e48e",
+      "b7c0d48c2d73a683670278b5b680963f088a506c82386ce6ab4596c81594f0a5"
+    ]
+  },
+  "rollback": {
+    "commit": "f9cff1145f2e9ff66431a29c23f401a71ad3774c",
+    "image_id": "sha256:0b246baf8a3bdc888e0d8e3a0860139657fce8c79790d9905a8e061e9b490481",
+    "sealed_ranks": 4,
+    "probe": true,
+    "same_container_ids": true,
+    "byte_identical_overrides": 3,
+    "shutdown": {
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "invalid_groups": 0,
+      "errors": 0,
+      "tracebacks": 0,
+      "expected_sse_400": 0,
+      "shutdown_log_bytes": [
+        4017,
+        0,
+        0,
+        0
+      ],
+      "lifecycle_sha256": [
+        "5408d072d90e4a45d58051a3884f3a84fafc50bcbf5741c9f5e21d2a7dd59e01",
+        "4c60dc288780c7f43cc0fd61ba38864d12a55fec97ff4c815ce144b0d395efac",
+        "774048a1a5dcd95faabdd9cfc34c198a57587eb2a2a7a1e298d76bca3e3ff999",
+        "cb40baf7cea0fade0f1b77250d33bb8b073ad24ded7088b53233ac094b7ef7e8"
+      ]
+    }
+  }
+}

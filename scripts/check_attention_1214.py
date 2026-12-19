@@ -67,7 +67,8 @@ def run_tests(source, directory, name, selection, expected):
 
 def integrated_source(parent):
     """Check the service tree and the exact 34-patch intermediate without a second fetch."""
-    lock = spark.read_json("experiments/2026-12-19-1214-image/upstreams.lock.json")
+    service = spark.read_cluster("config/attention-1214.json")
+    lock = spark.read_json(service["upstreams_config"])
     inputs = spark.build_inputs(lock)
     if inputs["spark_ds41"] != parent["spark_ds41"]:
         raise SystemExit("Service package differs from the measured prefill version")

@@ -19,6 +19,7 @@ import spark_ds41f as spark
 from scripts import release_tests
 
 ARM = "experiments/2026-12-18-1214-attention"
+IMAGE = "experiments/2026-12-19-1214-image"
 UPSTREAM = "releases/spark-ds41f-1214"
 
 
@@ -202,14 +203,64 @@ class Attention1214Test(unittest.TestCase):
             self.assertEqual(bf16[name], tuned[name], name)
 
     def test_fixed_service_binds_the_measured_recipe_and_image(self):
-        config = "config/attention-1214.json"
-        selected = spark.read_cluster(config)
-        evidence = spark.read_json(f"{ARM}/qualification/accepted.json")
+        selected = spark.read_cluster("config/attention-1214.json")
         control = runpy.run_path(str(ROOT / "host/site/render_controls.py"))
+        self.assertEqual(control["RECEIPT"], f"{IMAGE}/accepted.json")
+        evidence = spark.read_json(control["RECEIPT"])
         args = selected["serve_args"]
         additional = json.loads(args[args.index("--additional-config") + 1])["ds41_steering"]
         control["qualified"](selected, evidence, additional)
         self.assertEqual(additional, selected["ds41_steering"])
+        parent = spark.read_json(f"{ARM}/qualification/accepted.json")
+        with self.assertRaisesRegex(RuntimeError, "qualification receipt"):
+            control["qualified"](selected, parent, additional)
+        self.assertNotEqual(evidence["image_id"], parent["image_id"])
+        self.assertEqual(evidence["recipe"], parent["recipe"])
+        self.assertEqual(selected["upstreams_config"], f"{IMAGE}/upstreams.lock.json")
+        self.assertEqual(selected["container"], spark.read_cluster(f"{IMAGE}/cluster.json")["container"])
+        inputs = evidence["evidence_sha256"]
+        self.assertEqual(set(inputs), {"native.json", "comparison.json", "hardware.json"})
+        for name, digest in inputs.items():
+            path = ROOT / IMAGE / name
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+            report = json.loads(path.read_bytes())
+            self.assertEqual(report["image_id"], evidence["image_id"])
+            self.assertEqual(report["build_commit"], evidence["build_commit"])
+        native = spark.read_json(f"{IMAGE}/native.json")
+        self.assertTrue(native["release"]["unchanged_results"])
+        self.assertEqual(native["release"]["totals"], {"passed": 14217, "skipped": 231})
+        self.assertEqual(native["parser"]["passed"], 7410)
+        self.assertEqual(native["parser"]["skipped"], 0)
+        self.assertEqual(native["cpu"]["passed"], 365)
+        hw = spark.read_json(f"{IMAGE}/hardware.json")
+        self.assertEqual(len({run["id"] for run in hw["starts"]}), 2)
+        for run in hw["starts"]:
+            self.assertEqual(run["ranks"], 4)
+            self.assertEqual(run["module_mounts"], 0)
+            self.assertEqual(run["dose_matches"], 32)
+        self.assertEqual(hw["shutdown"]["exit_codes"], [0] * 4)
+        self.assertEqual(hw["shutdown"]["invalid_groups"], 0)
+        self.assertGreater(hw["capacity"]["stability_batches"], 0)
+        self.assertEqual([(r["concurrency"], r["input_tokens"], r["output_tokens"])
+                          for r in hw["capacity"]["cases"]],
+                         [(1, n, 32) for n in (32768, 131072, 262144, 524288, 1000000)] +
+                         [(16, 8192, 1024), (4, 262144, 4096), (4, 1000000, 16384)])
+        comparison = spark.read_json(f"{IMAGE}/comparison.json")
+        self.assertEqual(comparison["before_image_id"], parent["image_id"])
+        self.assertEqual(len(comparison["trials"]), 2)
+        for trial in comparison["trials"]:
+            self.assertEqual(trial["requests"], 187)
+            self.assertEqual(trial["greedy_matches"], 43)
+
+    def test_prefill_qualification_and_runtime_are_preserved(self):
+        evidence = spark.read_json(f"{ARM}/qualification/accepted.json")
+        selected = spark.read_cluster("config/attention-1214.json")
+        additional = selected["ds41_steering"]
+        self.assertEqual(evidence["profile_sha256"], additional["profile_sha256"])
+        tested = spark.read_cluster(f"{ARM}/qualification/prefill.json")
+        self.assertEqual(tested["container"]["image"], evidence["image"])
+        self.assertEqual(tested["container"]["expected_labels"], evidence["expected_labels"])
+        self.assertEqual(evidence["baseline"], selected["promoted_baseline"])
         inputs = evidence["evidence_sha256"]
         self.assertEqual(set(inputs), {"native.json", "comparison.json", "hardware.json"})
         for name, digest in inputs.items():
@@ -224,17 +275,17 @@ class Attention1214Test(unittest.TestCase):
         self.assertIn(candidate, ("cluster", "bf16", "prefill"))
         qualification = candidate if choice == "tuned" else primary
         self.assertEqual(qualification, evidence["recipe"])
-        if qualification == "prefill":
-            self.assertNotIn("SPARK_DS41F_WOA_MXFP8", selected["environment"])
-            self.assertEqual(selected["upstreams_config"], f"{ARM}/upstreams-prefill.lock.json")
-        elif choice == "tuned":
-            self.assertEqual(qualification, "bf16")
-            self.assertEqual(selected["environment"]["SPARK_DS41F_WOA_MXFP8"], "0")
-        else:
-            self.assertEqual(selected["upstreams_config"], f"{ARM}/upstreams.lock.json")
-        tested = spark.read_cluster(f"{ARM}/qualification/{qualification}.json")
-        for key in ("model", "ds41_steering", "upstreams_config", "host", "container", "serve_args", "environment"):
-            self.assertEqual(selected[key], tested[key], key)
+        self.assertEqual(qualification, "prefill")
+        self.assertNotIn("SPARK_DS41F_WOA_MXFP8", selected["environment"])
+        self.assertEqual(tested["upstreams_config"], f"{ARM}/upstreams-prefill.lock.json")
+        expected = copy.deepcopy(tested)
+        expected["notes"] = selected["notes"]
+        expected["deployment"]["branch"] = "homelab/main"
+        expected["upstreams_config"] = f"{IMAGE}/upstreams.lock.json"
+        expected["container"]["image"] = selected["container"]["image"]
+        tree = "local.spark-ds41f.vllm.tree"
+        expected["container"]["expected_labels"][tree] = selected["container"]["expected_labels"][tree]
+        self.assertEqual(selected, expected)
         nodes = spark.read_json("config/examples/nodes-ring4.json")["nodes"]
         for peer in nodes:
             self.assertEqual(spark.expected_command(selected, peer), spark.expected_command(tested, peer))

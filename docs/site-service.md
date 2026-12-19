@@ -6,8 +6,10 @@ four-rank overlay of that release. It uses the official 1214 tensors, a read-onl
 ressl 1214 profile, separate caches and a loopback API. The service ID is
 `deepseek-1214-attention` and the container is `ds41f-1214-attention`.
 The [qualification results](../experiments/2026-12-18-1214-attention/RESULTS.md)
-identify the selected variant. The [source and profile notes](../experiments/2026-12-18-1214-attention/README.md)
-describe how to build it. The fixed profile remains separate from the default.
+identify the selected variant. Follow the [current image build](../experiments/2026-12-19-1214-image/README.md)
+and [model and profile notes](../experiments/2026-12-18-1214-attention/README.md).
+Remove legacy Muse and group teardown file mounts before recreating the group.
+Keep the previous image, overrides and exact container IDs together for rollback.
 
 ## Before any change
 
@@ -17,7 +19,7 @@ describe how to build it. The fixed profile remains separate from the default.
    management path and fabric routes. Use a single maintenance window.
 2. Inspect `bin/spark --cluster-config config/attention-1214.json doctor` and
    the plan from `bin/spark --cluster-config config/attention-1214.json cluster start`.
-   Verify the [accepted image and recipe](../experiments/2026-12-18-1214-attention/qualification/accepted.json)
+   Verify the [accepted image and recipe](../experiments/2026-12-19-1214-image/accepted.json)
    against the intended target before applying the plan.
 3. A historical checkout or a different model needs a separate migration.
    Stage the verified 1214 checkout and assets while the older service is

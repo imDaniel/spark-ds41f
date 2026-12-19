@@ -10,6 +10,9 @@ shared object on the CPU path and clears both references. Distinct groups
 retain device-first teardown. It preserves the singleton memory saving,
 leaves inference untouched and propagates real cleanup errors.
 
+The [current Attention image](../2026-12-19-1214-image/README.md) includes
+this fix. The single-file override below is only for the earlier frozen image.
+
 ## Verification and deployment
 
 Use the prepared 1214 Attention vLLM source and the CPU test environment.

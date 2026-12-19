@@ -4,6 +4,8 @@ This experiment ports the [15 downstream changes from 1126 RC3](patch-map.json) 
 [upstream main at 759419e9](https://github.com/christopherowen/spark-ds41f/commit/759419e964f76b9df154a9828ebe1dd3760687a4).
 The [1214 release](../../releases/spark-ds41f-1214/) supplies the default fork recipe.
 Use the [fixed TP4 profile](../../config/attention-1214.json) to enable Attention.
+The [current image](../2026-12-19-1214-image/README.md) adds two service
+fixes to the prefill build documented here.
 The reference and tuned build recipes disable launch. Five loopback profiles
 support isolated tests on three packages. The reference package also serves
 the parameter-only test. The prefill package uses the original WO-A and

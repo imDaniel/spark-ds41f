@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Optional registry transport for a host with a current embedded BuildKit frontend.
+set -euo pipefail
+real=${SPARK_DOCKER:-/usr/bin/docker}
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+[[ "$real" == /* && -x "$real" && ! "$real" -ef "$0" ]] || fail "Expected an absolute Docker path"
+if [[ ${1:-} != buildx || ${2:-} != build ]]; then
+    exec "$real" "$@"
+fi
+
+root=$(git rev-parse --show-toplevel)
+file="$root/docker/Dockerfile"
+base=$(python3 - "$root/experiments/2026-12-19-1214-image/upstreams.lock.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+pin = json.loads(Path(sys.argv[1]).read_text())["sources"]["vllm_base_image"]
+print(pin["upstream"] + "@" + pin["recorded_base_digest"])
+PY
+)
+[[ "$base" =~ ^docker[.]io/vllm/vllm-openai@sha256:[0-9a-f]{64}$ ]] || fail "Unexpected base image"
+registry=${SPARK_IMAGE_MIRROR:?Set the registry hostname}
+[[ "$registry" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?$ ]] || fail "Invalid mirror hostname"
+[[ $(head -n1 "$file") == '# syntax=docker/dockerfile:1.7' ]] || fail "Review the embedded frontend"
+scratch=$(mktemp -d)
+trap 'rm -f "$scratch/Dockerfile"; rmdir "$scratch"' EXIT
+tail -n +2 "$file" > "$scratch/Dockerfile"
+args=()
+seen=0
+for arg in "$@"; do
+    case "$arg" in
+        "$file")
+            (( (seen & 1) == 0 )) || fail "Duplicate Dockerfile"
+            arg="$scratch/Dockerfile"
+            seen=$((seen|1))
+            ;;
+        BASE_IMAGE=*)
+            [[ "$arg" == "BASE_IMAGE=$base" ]] || fail "Digest differs from the pinned base"
+            (( (seen & 2) == 0 )) || fail "Duplicate base image"
+            arg="BASE_IMAGE=$registry/${base#docker.io/}"
+            seen=$((seen|2))
+            ;;
+    esac
+    args+=("$arg")
+done
+[[ "$seen" == 3 ]] || fail "Expected the pinned build inputs"
+"$real" "${args[@]}"

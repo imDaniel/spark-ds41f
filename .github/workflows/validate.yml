@@ -137,7 +137,7 @@ jobs:
         run: bin/spark build prepare --only "${{ matrix.source }}"
       - name: Replay the 1214 Attention image including both service fixes
         if: matrix.source == 'vllm'
-        run: bin/spark --cluster-config experiments/2026-12-19-1214-image/cluster.json build prepare --only vllm
+        run: bin/spark --cluster-config config/attention-1214.json build prepare --only vllm
       - name: Check the 1214 packages and run the pinned CPU contracts
         if: matrix.source == 'vllm'
         run: |
