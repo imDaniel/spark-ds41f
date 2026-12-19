@@ -1058,6 +1058,12 @@ def build_inputs(upstreams: dict, parts: list[str] | None = None) -> dict:
         inputs["vllm"]["canonical_upstream"] = sources["vllm"]["canonical_base"]["upstream"]
     if prebuilt_native:
         inputs["vllm"]["prebuilt_native"] = True
+    if "wheel_muse_sha256" in sources["vllm"]:
+        # Only the canonical prebuilt image has a second copy of this parser.
+        original = sources["vllm"]["wheel_muse_sha256"]
+        if not prebuilt_native or not isinstance(original, str) or not re.fullmatch(r"[a-f0-9]{64}", original):
+            raise SystemExit("Expected a pinned Muse wheel input on the prebuilt vLLM base")
+        inputs["vllm"]["wheel_muse_sha256"] = original
     # Only a lock that lists a CUDA toolkit records one, so every other lock keeps its
     # inputs and its build directory.
     toolkit_problems = cuda_toolkit_problems(sources)
@@ -1734,6 +1740,9 @@ def command_build_image(args: argparse.Namespace) -> int:
             "docker", "buildx", "build", "--platform", "linux/arm64", "--network", "host", "--load",
             "--file", str(ROOT / "docker/Dockerfile"), "--tag", tag,
         ]
+        # The Dockerfile's inherited source label points to the upstream repository.
+        if cluster.get("deployment", {}).get("repository") == "https://github.com/imDaniel/spark-ds41f.git":
+            rendered += ["--label", "org.opencontainers.image.source=https://github.com/imDaniel/spark-ds41f"]
         for name in build_contexts(inputs):
             rendered += ["--build-context", f"{name}={context / name}"]
         build_args = {
@@ -1744,6 +1753,8 @@ def command_build_image(args: argparse.Namespace) -> int:
             "VLLM_COMPILE_JOBS": str(jobs),
             "VLLM_NVCC_THREADS": str(BUILD_NVCC_THREADS),
         }
+        if "wheel_muse_sha256" in inputs["vllm"]:
+            build_args["WHEEL_MUSE_SHA256"] = inputs["vllm"]["wheel_muse_sha256"]
         if max_jobs is not None:
             nccl_jobs = min(BUILD_NCCL_JOBS, max_jobs)
             if isinstance(jobs, int):

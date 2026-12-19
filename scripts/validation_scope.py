@@ -39,7 +39,7 @@ LIVE = re.compile(
     r"\.github/workflows/validate\.yml$|bin/spark$|upstreams\.lock\.json$"
     r"|spark_ds41f/|packages/spark_ds41/|scripts/|requirements/|patches/|config/"
     r"|releases/spark-ds41f-1214/|experiments/2026-12-18-1214-attention/"
-    r"|experiments/2026-12-19-muse-callbacks/"
+    r"|experiments/2026-12-19-(?:muse-callbacks|1214-image)/"
     r"|experiments/2026-10-03-balanced-policy/"
     r"|experiments/[^/]+/(?:vllm|nccl[^/]*|tilelang|sparknet)/"
     r"|tests/test_(?:attention_1214(?:_ci)?|validation_scope)\.py$"
@@ -71,7 +71,8 @@ def dependencies():
     # also import patches outside those directories, some shared with 1126.
     arm = ROOT / "experiments/2026-12-18-1214-attention"
     active = stack_inputs((ROOT / "upstreams.lock.json", arm / "upstreams.lock.json",
-                           arm / "upstreams-prefill.lock.json", arm / "upstreams-tuned.lock.json"))
+                           arm / "upstreams-prefill.lock.json", arm / "upstreams-tuned.lock.json",
+                           ROOT / "experiments/2026-12-19-1214-image/upstreams.lock.json"))
     # The retained adaptive-plan job prepares only NCCL from a separate lock.
     # Several of its patches are also consumed by the archived recipes.
     adaptive = ROOT / "experiments/2026-10-03-balanced-policy/upstreams-adaptive.lock.json"

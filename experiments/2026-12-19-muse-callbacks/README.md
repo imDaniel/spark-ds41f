@@ -1,5 +1,9 @@
 # Muse streaming callbacks for 1214
 
+The [current Attention image](../2026-12-19-1214-image/README.md) includes
+this fix. The mount instructions below describe the earlier frozen images.
+Omit the render step and both Muse file mounts to test the current image.
+
 The pinned vLLM engine sends token origin spans to both streaming callbacks.
 Muse implemented the older signatures. A fourth argument to the terminal callback or a third to the text callback
 raised a type error before message processing. This [single patch](vllm/0500-muse-token-spans.patch)
@@ -11,7 +15,7 @@ The [1214 qualification](../2026-12-18-1214-attention/RESULTS.md) used
 frozen images. This correction is a read-only override for those images.
 The exported vLLM tree stays at `ea6fc59f0cadbf6709c91eb85a98cc72d3f542f9`.
 Its recorded patch series, source locks, image IDs, test receipts and DeepSeek
-implementations are unchanged. An unmounted image still has the old callbacks.
+implementations are unchanged. Those frozen images still have the old callbacks when unmounted.
 
 ## Reproduction
 

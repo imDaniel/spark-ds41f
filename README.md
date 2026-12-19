@@ -3,7 +3,7 @@
 **Fork baseline.** The default [recipe](config/cluster.json) and [source lock](upstreams.lock.json) use [spark-ds41f-1214](releases/spark-ds41f-1214/). Deployment uses this fork's `homelab/main`. The upstream performance tables below cover the unmodified release.
 
 The [TP4 Attention port](experiments/2026-12-18-1214-attention/README.md) uses the ressl 1214 directions.
-Select [the 16-slot profile](config/attention-1214.json) explicitly.
+Select [the 16-slot profile](config/attention-1214.json) for the [build and deployment](experiments/2026-12-19-1214-image/README.md). Its image includes Muse token spans and safe singleton group teardown.
 [Hardware results](experiments/2026-12-18-1214-attention/RESULTS.md) · [Site operation](docs/site-service.md) · [Current state](docs/current-state.md)
 
 **DeepSeek V4.1 Flash on DGX Sparks. No switch required.\***

@@ -30,8 +30,10 @@ It reads the build locks and follows the same nested series includes as the
 builder. A patch can belong to both groups even when its file lives in an
 older experiment directory.
 
-The vLLM job reuses its verified 1214 checkout. It checks that the offline OPT
-worker overlay changes just the shared GPU memory budget. Real weight loading
+The vLLM job prepares the [named service](../config/attention-1214.json).
+It checks the 34-patch parent commit and tree, then compares both final
+modules byte for byte with independent replays of the two fixes. It also
+checks that the offline OPT worker overlay changes just the GPU memory budget. Real weight loading
 and heap freezing run on hardware. The job exports the reference, prefill
 and tuned Spark packages separately, checks all trees and release classifications,
 and compares every CPU result with the [pinned collection](../experiments/2026-12-18-1214-attention/cpu-cases.json).

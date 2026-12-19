@@ -227,6 +227,87 @@ def rendered_plan(profile: str, lock: dict | None = None) -> list[str]:
     return [word.replace(str(spark.ROOT), "<repo>") for word in shlex.split(output.getvalue().splitlines()[0])]
 
 
+class AttentionImageTest(unittest.TestCase):
+    profile = "experiments/2026-12-19-1214-image/cluster.json"
+    parent = "experiments/2026-12-18-1214-attention/qualification/prefill.json"
+
+    def test_service_series_extends_the_exact_measured_parent(self):
+        def series(profile):
+            lock = spark.read_json(spark.read_cluster(profile)["upstreams_config"])
+            path = spark.ROOT / lock["sources"]["vllm"]["patch_series"]
+            return [(path.parent / name).resolve().relative_to(spark.ROOT).as_posix()
+                    for name in spark.active_series_patches(path)]
+
+        self.assertEqual(series(self.profile), series(self.parent) + [
+            "experiments/2026-12-19-muse-callbacks/vllm/0500-muse-token-spans.patch",
+            "experiments/2026-12-19-group-teardown/vllm/0500-release-shared-process-group-once.patch",
+        ])
+        settings = spark.read_cluster(self.profile)
+        old = spark.read_cluster(self.parent)
+        lock = spark.read_json(settings["upstreams_config"])
+        inputs = spark.build_inputs(lock)
+        previous = spark.build_inputs(spark.read_json(old["upstreams_config"]))
+        self.assertEqual({k for k in inputs.keys() | previous.keys() if inputs.get(k) != previous.get(k)},
+                         {"vllm"})
+        self.assertEqual(inputs["vllm"]["revision"], previous["vllm"]["revision"])
+        self.assertFalse(spark.arm_source_problems(settings, lock, spark.read_json(lock["source_manifest"])))
+        labels = settings["container"]["expected_labels"]
+        self.assertEqual(labels["local.spark-ds41f.vllm.tree"], inputs["vllm"]["expected_tree"])
+        self.assertEqual(settings["container"]["mounts"], old["container"]["mounts"])
+
+    def test_service_lock_refresh_preserves_the_published_inputs(self):
+        service = spark.read_cluster("config/attention-1214.json")
+        with mock.patch.object(Path, "write_text", side_effect=AssertionError("unexpected lock rewrite")):
+            self.assertEqual(spark.sync_lock_and_arms(service["upstreams_config"]), [])
+
+    def test_named_service_builds_the_verified_image(self):
+        self.assertEqual(rendered_plan("config/attention-1214.json"), rendered_plan(self.profile))
+
+    def test_optional_mirror_preserves_inputs_and_rejects_another_base(self):
+        import os
+        import subprocess
+
+        wrapper = spark.ROOT / Path(self.profile).parent / "transport/docker"
+        command = [word.replace("<repo>", str(spark.ROOT)) for word in rendered_plan(self.profile)[1:]]
+        base = next(i for i, word in enumerate(command) if word.startswith("BASE_IMAGE="))
+        dockerfile = command.index("--file") + 1
+        with tempfile.TemporaryDirectory() as temp:
+            stub = Path(temp) / "docker"
+            stub.write_text("""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+print(json.dumps([args, Path(args[args.index("--file")+1]).read_text()]))
+""")
+            stub.chmod(0o700)
+            env = dict(os.environ, SPARK_DOCKER=str(stub), SPARK_IMAGE_MIRROR="mirror.invalid:5000")
+            run = subprocess.run([wrapper, *command], env=env, cwd=spark.ROOT, check=True,
+                                 text=True, capture_output=True)
+            args, body = json.loads(run.stdout)
+            self.assertEqual(body, Path(command[dockerfile]).read_text().split("\n", 1)[1])
+            self.assertFalse(Path(args[dockerfile]).exists())
+            args[dockerfile] = command[dockerfile]
+            expected = command.copy()
+            expected[base] = expected[base].replace("docker.io/", "mirror.invalid:5000/")
+            self.assertEqual(args, expected)
+            for bad in (command + [command[base]], command[:base] + command[base+1:],
+                        command[:base] + ["BASE_IMAGE=docker.io/vllm/vllm-openai:latest"] + command[base+1:]):
+                self.assertNotEqual(subprocess.run([wrapper, *bad], env=env, cwd=spark.ROOT,
+                                                   capture_output=True).returncode, 0)
+
+    def test_wheel_copy_is_opt_in_and_fails_on_invalid_pins(self):
+        lock = spark.read_json(spark.read_cluster(self.profile)["upstreams_config"])
+        pin = lock["sources"]["vllm"]["wheel_muse_sha256"]
+        plan = rendered_plan(self.profile)
+        self.assertIn(f"WHEEL_MUSE_SHA256={pin}", plan)
+        self.assertIn("org.opencontainers.image.source=https://github.com/imDaniel/spark-ds41f", plan)
+        self.assertFalse(any("WHEEL_MUSE_SHA256" in word for word in rendered_plan(self.parent)))
+        for invalid in ("", "0" * 63, "x" * 64, None):
+            lock["sources"]["vllm"]["wheel_muse_sha256"] = invalid
+            with self.assertRaisesRegex(SystemExit, "Muse wheel"):
+                spark.build_inputs(lock)
+
+
 class CudaToolkitTest(unittest.TestCase):
     """A lock that lists sources.cuda_toolkit builds on its toolkit's Dockerfile stage from
     hash-verified packages; every other lock builds exactly as before, on the base image's

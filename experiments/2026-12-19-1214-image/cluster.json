@@ -1,0 +1,19 @@
+{
+  "extends": {
+    "config": "experiments/2026-12-18-1214-attention/qualification/prefill.json"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-19-1214-image/upstreams.lock.json",
+    "deployment": {
+      "branch": "homelab/main",
+      "launch_enabled": false
+    },
+    "container": {
+      "image": "ds41f-1214-attention:c8f95e48b1-067d850788",
+      "expected_labels": {
+        "local.spark-ds41f.vllm.tree": "c8f95e48b15004078a2195405fe468c9a3647837"
+      }
+    }
+  },
+  "notes": "Image qualification on the 1214 bounded prefill recipe. Use the named service profile for deployment."
+}

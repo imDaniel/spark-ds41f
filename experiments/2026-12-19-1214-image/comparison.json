@@ -1,0 +1,311 @@
+{
+  "image_id": "sha256:1760fda9a34d5d695159e41e5a518d4fe06f27e9fc0de37de2bfee4749c4421c",
+  "build_commit": "7afa9273400d5bc37950edae9b48dd461d37c895",
+  "before_image_id": "sha256:0b246baf8a3bdc888e0d8e3a0860139657fce8c79790d9905a8e061e9b490481",
+  "before_commit": "f9cff1145f2e9ff66431a29c23f401a71ad3774c",
+  "workload": {
+    "batches": 88,
+    "requests": 187,
+    "output_tokens": 256,
+    "paired_seeds": [
+      19,
+      20
+    ],
+    "clients": {
+      "paired.py": "dca4b83642df1c0b8fbac21e98b247d84ff1d97235effda679dd0abea3bb943d",
+      "interactive.py": "f66d534feeba678ed5eea739f8553407e6acae5416ee2695b30102017bb3d043"
+    },
+    "sample_temperature": 0.6,
+    "top_p": 0.95,
+    "latency_weights": {
+      "1": 0.6,
+      "2": 0.2,
+      "4": 0.2
+    },
+    "bootstrap_resamples": 5000
+  },
+  "before": {
+    "raw_sha256": "2588b631c87cf690b5f7f8f18b6be3eacb16a20ccfef40300ac48725202c52ca",
+    "started_utc": "2026-12-19T02:40:59+00:00",
+    "finished_utc": "2026-12-19T02:47:18+00:00",
+    "metrics": {
+      "1": {
+        "n": 36,
+        "latency": 2.97849,
+        "decode": 102.385,
+        "ttft_ms": 353.71,
+        "p95_ms": 1290.89,
+        "throughput": 89.71
+      },
+      "2": {
+        "n": 36,
+        "latency": 4.32784,
+        "decode": 71.114,
+        "ttft_ms": 758.52,
+        "p95_ms": 1453.2,
+        "throughput": 112.8
+      },
+      "4": {
+        "n": 72,
+        "latency": 6.49029,
+        "decode": 49.759,
+        "ttft_ms": 1324.0,
+        "p95_ms": 1843.53,
+        "throughput": 147.78
+      },
+      "short1": {
+        "n": 9,
+        "latency": 2.5791,
+        "decode": 101.335,
+        "ttft_ms": 142.1,
+        "p95_ms": 168.74,
+        "throughput": 96.29
+      },
+      "short2": {
+        "n": 6,
+        "latency": 3.4205,
+        "decode": 71.918,
+        "ttft_ms": 188.72,
+        "p95_ms": 199.05,
+        "throughput": 130.84
+      },
+      "short4": {
+        "n": 12,
+        "latency": 5.02355,
+        "decode": 51.239,
+        "ttft_ms": 279.55,
+        "p95_ms": 283.57,
+        "throughput": 185.35
+      },
+      "capacity16": {
+        "n": 16,
+        "latency": 10.51909,
+        "decode": 24.21,
+        "ttft_ms": 471.93,
+        "p95_ms": 473.46,
+        "throughput": 342.16
+      },
+      "weighted": 3.950717
+    }
+  },
+  "trials": [
+    {
+      "requests": 187,
+      "greedy_matches": 43,
+      "sampled_matches": 28,
+      "start_id": "fa5622a728452df8d884cb7c3c9ca5461a55ecc645c4f7684a56fffc1caa30e1",
+      "raw_sha256": "f5697d46316e50a86ed42a9db888d3caa5aefba8b59e6f412734339e68a6ed72",
+      "started_utc": "2026-12-19T02:56:49+00:00",
+      "finished_utc": "2026-12-19T03:03:09+00:00",
+      "metrics": {
+        "1": {
+          "n": 36,
+          "latency": 2.97024,
+          "decode": 103.56,
+          "ttft_ms": 358.79,
+          "p95_ms": 1305.66,
+          "throughput": 89.64
+        },
+        "2": {
+          "n": 36,
+          "latency": 4.28379,
+          "decode": 72.376,
+          "ttft_ms": 828.27,
+          "p95_ms": 1448.25,
+          "throughput": 113.79
+        },
+        "4": {
+          "n": 72,
+          "latency": 6.4916,
+          "decode": 49.654,
+          "ttft_ms": 1316.73,
+          "p95_ms": 1707.35,
+          "throughput": 145.17
+        },
+        "short1": {
+          "n": 9,
+          "latency": 2.58359,
+          "decode": 101.139,
+          "ttft_ms": 136.71,
+          "p95_ms": 149.12,
+          "throughput": 95.86
+        },
+        "short2": {
+          "n": 6,
+          "latency": 3.42717,
+          "decode": 71.734,
+          "ttft_ms": 190.41,
+          "p95_ms": 197.57,
+          "throughput": 130.58
+        },
+        "short4": {
+          "n": 12,
+          "latency": 5.02724,
+          "decode": 51.498,
+          "ttft_ms": 279.81,
+          "p95_ms": 326.59,
+          "throughput": 182.41
+        },
+        "capacity16": {
+          "n": 16,
+          "latency": 10.49069,
+          "decode": 24.27,
+          "ttft_ms": 467.68,
+          "p95_ms": 468.53,
+          "throughput": 341.33
+        },
+        "weighted": 3.937223
+      },
+      "paired_latency": {
+        "latency_percent": -0.342,
+        "latency_ms": -13.49,
+        "interval_ms": [
+          -45.03,
+          15.89
+        ],
+        "by_concurrency": {
+          "1": {
+            "latency_percent": -0.277,
+            "interval_ms": [
+              -40.58,
+              16.85
+            ]
+          },
+          "2": {
+            "latency_percent": -1.018,
+            "interval_ms": [
+              -132.94,
+              42.9
+            ]
+          },
+          "4": {
+            "latency_percent": 0.02,
+            "interval_ms": [
+              -78.53,
+              77.47
+            ]
+          }
+        }
+      }
+    },
+    {
+      "requests": 187,
+      "greedy_matches": 43,
+      "sampled_matches": 34,
+      "start_id": "a05b1fe25882b08aea3b8a81aac4d0c57f60dc16302132ebd522d201075b7aa0",
+      "raw_sha256": "a24c6f432411ee1854583857703a8484941feb42ee06d3ca07be5f698030ba81",
+      "started_utc": "2026-12-19T04:04:49+00:00",
+      "finished_utc": "2026-12-19T04:11:09+00:00",
+      "metrics": {
+        "1": {
+          "n": 36,
+          "latency": 2.95749,
+          "decode": 102.276,
+          "ttft_ms": 360.18,
+          "p95_ms": 1291.9,
+          "throughput": 88.5
+        },
+        "2": {
+          "n": 36,
+          "latency": 4.2805,
+          "decode": 72.452,
+          "ttft_ms": 821.27,
+          "p95_ms": 1536.92,
+          "throughput": 112.93
+        },
+        "4": {
+          "n": 72,
+          "latency": 6.55001,
+          "decode": 49.575,
+          "ttft_ms": 1371.07,
+          "p95_ms": 1701.98,
+          "throughput": 144.88
+        },
+        "short1": {
+          "n": 9,
+          "latency": 2.58058,
+          "decode": 101.885,
+          "ttft_ms": 142.22,
+          "p95_ms": 148.31,
+          "throughput": 96.78
+        },
+        "short2": {
+          "n": 6,
+          "latency": 3.45213,
+          "decode": 71.541,
+          "ttft_ms": 191.5,
+          "p95_ms": 198.84,
+          "throughput": 131.12
+        },
+        "short4": {
+          "n": 12,
+          "latency": 5.02858,
+          "decode": 51.422,
+          "ttft_ms": 286.97,
+          "p95_ms": 301.1,
+          "throughput": 183.36
+        },
+        "capacity16": {
+          "n": 16,
+          "latency": 10.49801,
+          "decode": 24.146,
+          "ttft_ms": 496.41,
+          "p95_ms": 497.28,
+          "throughput": 342.91
+        },
+        "weighted": 3.940593
+      },
+      "paired_latency": {
+        "latency_percent": -0.256,
+        "latency_ms": -10.12,
+        "interval_ms": [
+          -38.85,
+          15.71
+        ],
+        "by_concurrency": {
+          "1": {
+            "latency_percent": -0.705,
+            "interval_ms": [
+              -56.28,
+              7.82
+            ]
+          },
+          "2": {
+            "latency_percent": -1.094,
+            "interval_ms": [
+              -123.15,
+              26.57
+            ]
+          },
+          "4": {
+            "latency_percent": 0.92,
+            "interval_ms": [
+              -0.83,
+              116.23
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "cross_start": {
+    "requests": 187,
+    "greedy_matches": 43,
+    "sampled_matches": 79
+  },
+  "controls": {
+    "requests_per_group": 42,
+    "output_tokens": 128,
+    "matches": {
+      "greedy": 42,
+      "seeded-a": 15,
+      "seeded-b": 19,
+      "within_before": 31,
+      "within_after": 18
+    },
+    "raw_sha256": [
+      "7a02a2b7afb1011b28319f3009e52a78f93f033cea1aac4b971483e8baf5cd4d",
+      "e3606ffc0b7ea083ac7e5c3d13772ceef4639bba031dcbfc1acbf793ff269d25"
+    ]
+  }
+}

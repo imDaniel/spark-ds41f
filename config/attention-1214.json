@@ -1,6 +1,6 @@
 {
   "extends": {
-    "config": "experiments/2026-12-18-1214-attention/qualification/prefill.json"
+    "config": "experiments/2026-12-19-1214-image/cluster.json"
   },
   "set": {
     "deployment": {
@@ -8,5 +8,5 @@
       "branch": "homelab/main"
     }
   },
-  "notes": "Validated TP4 Attention profile with upstream BF16 WO-A arithmetic. Use the published deployment branch and accepted image."
+  "notes": "TP4 Attention with the validated BF16 prefill recipe, Muse callbacks and shared process group teardown built into the image."
 }

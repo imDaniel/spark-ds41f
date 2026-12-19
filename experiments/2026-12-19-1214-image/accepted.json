@@ -1,0 +1,36 @@
+{
+  "status": "passed",
+  "variant": "tuned",
+  "recipe": "prefill",
+  "baseline": "2026-12-14-spark-ds41f-1214",
+  "profile_sha256": "83ff3364c8f9fdbeb0064339fc6048bc0c91d781e4fb3af80f2e48a82bf0880f",
+  "image": "ds41f-1214-attention:c8f95e48b1-067d850788",
+  "expected_labels": {
+    "local.spark-ds41f.vllm.tree": "c8f95e48b15004078a2195405fe468c9a3647837",
+    "local.spark-ds41f.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217",
+    "local.spark-ds41f.tilelang.tree": "272ad5cae8234df9ceaacb93f93c8fb575510c34",
+    "local.spark-ds41f.sparknet.tree": "515b443891a95eed8dad98b58ec87005c45ecd34",
+    "local.spark-ds41f.spark_ds41.tree": "067d850788908212ce800c32a8c007d4abdda9ce0d70a6f1918d7e276f5eddae"
+  },
+  "image_id": "sha256:1760fda9a34d5d695159e41e5a518d4fe06f27e9fc0de37de2bfee4749c4421c",
+  "build_commit": "7afa9273400d5bc37950edae9b48dd461d37c895",
+  "vllm_head": "7b31e26c9cac2f12278b2666013a70034f98eee8",
+  "recipe_sha256": "bc87be4386ae383e10f1b25b9db57f2cde9d32e525eac87585d3f1795c791a77",
+  "recipe_digests": {
+    "config/attention-1214.json": "bc87be4386ae383e10f1b25b9db57f2cde9d32e525eac87585d3f1795c791a77",
+    "config/cluster.json": "e3f3bccec0756ea550300efd9ed9e64a44aca4e6f2f436cbf799fc3e85227b6d",
+    "experiments/2026-12-18-1214-attention/cluster.json": "b18dfc1bc3c6600fdfb844f8dcd38bcbf9462e97e3f55c281196c082d774c056",
+    "experiments/2026-12-18-1214-attention/qualification/kernel.json": "f0f31809435d98b4fb422169f48197afb330feaad291103b252dd43fd08471cd",
+    "experiments/2026-12-18-1214-attention/qualification/prefill.json": "272ffe5ab98ed1eb8ab0a3006ecf13c9ccc957d75255fda4ac9d8ebe2a16c3d9",
+    "experiments/2026-12-18-1214-attention/qualification/reference.json": "3d96a080b2a867d5705648b75aac155de163fc35aebf9def3fb448f6267444c9",
+    "experiments/2026-12-19-1214-image/cluster.json": "944334e4f9ad44948a2441592896c37c187997ac50d80a8d5669fec334ca2649",
+    "experiments/2026-12-19-1214-image/upstreams.lock.json": "2d01dd62913c12c41a32e5d5b18d5ed18f4998a4ee9e42a0ad6098d80edcd7ea",
+    "releases/spark-ds41f-1214/cluster.json": "8a8496c5e73cb17e834ce89304b58a53077f4869f29d9479ae5156bdb24ad81f",
+    "upstreams.lock.json": "0eb508087da25c2749cd4a824b2558497646a5bcd24a699027418c65f23ca4a3"
+  },
+  "evidence_sha256": {
+    "hardware.json": "7aa1bad6377211b1548bcf7fad8d8097d0fb92847708af69f4e09a5ce8b0c868",
+    "native.json": "8e11736009319683bc30cd7d04e9ec6d4de00f306dc1aa7038f85df72adf49ad",
+    "comparison.json": "cb2eec67318222b50c012e1aadcdcf215d87b99832490315588e82ca591e49c0"
+  }
+}
