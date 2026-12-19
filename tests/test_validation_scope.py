@@ -29,6 +29,8 @@ class ScopeTest(unittest.TestCase):
             "experiments/2026-12-18-1214-attention/spark_ds41/tuned-series",
             "experiments/2026-12-18-1214-attention/spark_ds41/prefill/series",
             "experiments/2026-12-18-1214-attention/upstreams-prefill.lock.json",
+            "experiments/2026-12-19-muse-callbacks/render.py",
+            "experiments/2026-12-19-muse-callbacks/vllm/0500-muse-token-spans.patch",
             "experiments/2026-10-03-balanced-policy/adaptive.json",
             "patches/vllm/series", "tests/test_attention_1214_ci.py",
             "scripts/check_attention_1214.py", ".github/workflows/validate.yml",
