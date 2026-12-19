@@ -1,7 +1,10 @@
 """Only explicit curve paths from frozen profiles survive in the release renderer."""
+from pathlib import Path
+import sys
 import unittest
 
-import spark_ds41f as spark
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import spark_ds41f as spark  # noqa: E402
 
 
 class CostCurveDirectoryTest(unittest.TestCase):
@@ -24,3 +27,7 @@ class CostCurveDirectoryTest(unittest.TestCase):
             for node in spark.read_json(f"config/{example}.json")["nodes"]:
                 self.assertEqual(spark.expected_environment(cluster, node)["SPARK3_DSPARK_COST_DIR"],
                                  f"/cache/kkref/dspark-costs/{directory}")
+
+
+if __name__ == "__main__":
+    unittest.main()

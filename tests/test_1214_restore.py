@@ -10,6 +10,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 import spark_ds41f as spark
 from spark_ds41f import lab, model_recovery
 

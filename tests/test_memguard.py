@@ -326,6 +326,8 @@ fi
         )
 
     def test_start_wrapper_confirms_protected_prelaunch_unit(self) -> None:
+        # nproc can differ from os.cpu_count() under CPU quotas or OpenMP.
+        self._write_command("nproc", "#!/bin/sh\necho 5\n")
         # An arm overlay: the guard's settings come from the resolved configuration
         # (r6m's first boot failed to arm when the script read the arm's file).
         cluster = spark.read_cluster("experiments/2026-10-14-r6m/r6m-release.json")
@@ -338,13 +340,18 @@ fi
         self.assertIn("--property=OOMScoreAdjust=-1000", actions)
         self.assertIn("--property=MemoryMin=64M", actions)
         self.assertIn("--property=CPUWeight=1000", actions)
-        if (os.cpu_count() or 0) >= 5:
-            self.assertIn("--property=AllowedCPUs=0-4", actions)
+        self.assertIn("--property=AllowedCPUs=0-4", actions)
         self.assertIn("--setenv=INTERVAL=0.25", actions)
         self.assertIn("--setenv=WAIT_FOR_CONTAINER_SECONDS=120", actions)
         self.assertIn("--setenv=CONTAINER_NAME=dsv41-karmic-kraken", actions)
         self.assertIn("--setenv=MEMGUARD_WARN_GIB=0", actions)
         self.assertIn("no warn line", result.stdout)
+
+    def test_small_cpu_allocation_omits_the_default_affinity(self):
+        self._write_command("nproc", "#!/bin/sh\necho 4\n")
+        result = self._start("candidate", "startup", "5", "0.25", "120", "prelaunch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--property=AllowedCPUs", self.actions.read_text())
 
     def test_prelaunch_does_not_signal_readiness_when_docker_is_unavailable(self):
         with mock.patch.dict(os.environ, FAKE_DENY_DOCKER="1"):

@@ -9,7 +9,7 @@ import unittest
 from collections import defaultdict
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(path) for path in Path(__file__).resolve().parents[:2]]
 from test_releases import ROOT, load, load_spark, recipe, releases, render_docs  # noqa: E402
 
 
