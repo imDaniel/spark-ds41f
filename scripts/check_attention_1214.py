@@ -87,6 +87,8 @@ def main():
     # Verify the optional parser correction without editing the locked checkout.
     muse = ROOT / "experiments/2026-12-19-muse-callbacks/render.py"
     subprocess.run([sys.executable, "-B", str(muse), str(source)], check=True)
+    teardown = ROOT / "experiments/2026-12-19-group-teardown/vllm/verify.py"
+    subprocess.run([sys.executable, "-B", str(teardown), str(source)], check=True)
     # The heap-freeze regression builds a real OPT engine on a shared-memory GPU.
     # Verify that the test overlay changes only its memory budget, without executing GPU code.
     original = (source / "tests/v1/worker/test_gpu_worker.py").read_bytes()
