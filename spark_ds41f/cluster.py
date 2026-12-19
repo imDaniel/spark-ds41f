@@ -36,6 +36,7 @@ import kernel_backend
 import kernel_readiness
 import topology
 import recipe as cluster_recipe
+import attention_inputs
 
 from .config import *  # noqa: F401,F403
 from .doctor import *  # noqa: F401,F403
@@ -75,12 +76,6 @@ def require_local_deployment_state(cluster: dict, nodes: dict, upstreams: dict) 
             print(f"ERROR: {problem}", file=sys.stderr)
         raise SystemExit(1)
     return repository_revision()
-
-
-def profile_committed(revision: str, cluster_config: str) -> bool:
-    result = subprocess.run(["git", "cat-file", "-e", f"{revision}:{cluster_config}"], cwd=ROOT,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-    return result.returncode == 0
 
 
 def missing_profile(node: dict, cluster_config: str) -> str:
@@ -292,15 +287,24 @@ def remote_runtime_problems(
     cluster_config: str,
 ) -> list[str]:
     """Pre-launch checks of every node, the nodes concurrently; findings keep node order."""
+    digests = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes["nodes"])) as pool:
         findings = pool.map(
             lambda node: node_runtime_problems(
                 cluster, nodes, node, revision,
                 allow_existing=allow_existing, cluster_config=cluster_config,
+                image_digests=digests,
             ),
             nodes["nodes"],
         )
-        return [problem for node_problems in findings for problem in node_problems]
+        problems = [problem for node_problems in findings for problem in node_problems]
+    head = head_node(nodes)["name"]
+    if head in digests:
+        for node in nodes["nodes"]:
+            name = node["name"]
+            if name in digests and digests[name] != digests[head]:
+                problems.append(Drift(f"{name}: image layers or runtime Config differ from {head}"))
+    return problems
 
 
 def existing_container_message(name: str, inspection: str) -> str:
@@ -346,6 +350,13 @@ def mount_test_script(cluster: dict) -> str:
         lines.append(
             f"test {test} {shlex.quote(source)} || printf '%s %s\\n' {mode} {shlex.quote(source)}"
         )
+    for template, digest in attention_inputs.pinned_files(cluster):
+        path = shlex.quote(host_path(cluster, template))
+        lines.append(
+            f'test -f {path} && test ! -L {path} && sum=$(sha256sum < {path}) '
+            f'&& test "${{sum%% *}}" = {shlex.quote(digest)} '
+            f"|| printf 'sha256 %s\\n' {path}"
+        )
     return "\n".join(lines) + "\ntrue\n"
 
 
@@ -357,6 +368,7 @@ def node_runtime_problems(
     *,
     allow_existing: bool,
     cluster_config: str,
+    image_digests: dict[str, str] | None = None,
 ) -> list[str]:
     problems: list[str] = []
     repo = repository_path(cluster)
@@ -410,8 +422,13 @@ def node_runtime_problems(
             detail = doctor.stdout.strip() or doctor.stderr.strip()
             problems.append(f"{node['name']}: repository doctor failed: {detail}")
     mounts = run_ssh(nodes, node, "sh", "-c", mount_test_script(cluster))
+    if mounts.returncode:
+        problems.append(f"{node['name']}: mount check failed (exit {mounts.returncode})")
     for line in mounts.stdout.splitlines():
         mode, _, source = line.partition(" ")
+        if mode == "sha256":
+            problems.append(f"{node['name']}: missing or mismatched pinned input: {source}")
+            continue
         hint = (
             f" (`cluster sync --apply` creates it, or run `mkdir -p {source}` on the node)"
             if source in checkout_mount_sources(cluster, repository_path(cluster)) else ""
@@ -445,7 +462,15 @@ def node_runtime_problems(
                 f"{node['name']}: image is unavailable: {cluster['container']['image']}"
             ))
     else:
-        labels = json.loads(image.stdout)[0]["Config"].get("Labels") or {}
+        try:
+            record, = json.loads(image.stdout)
+            if image_digests is not None:
+                # Compare the actual copy, including ordered layers and config,
+                # while reusing the inspection already needed for source labels.
+                image_digests[node["name"]] = image_content_identity(record)["image_content_sha256"]
+            labels = record["Config"].get("Labels") or {}
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return [*problems, f"{node['name']}: invalid Docker image inspection"]
         if retired_image_labels(labels):
             problems.append(f"{node['name']}: refusing retired runtime image {cluster['container']['image']}")
         for key, wanted in cluster["container"]["expected_labels"].items():
@@ -1056,6 +1081,23 @@ def preserve_failed_start_logs(
     return destination
 
 
+def rollback_command(cluster: dict, node: dict, count: int, cmd: list[str]) -> tuple[str, ...]:
+    """Return the shared launch arguments after checking this rank's identity."""
+    suffix = expected_command(cluster, node)[len(cluster["serve_args"]):]
+    common = cmd[:-len(suffix)]
+    flags = [arg.split("=", 1)[0].replace("_", "-") for arg in common]
+    if (not common or common[0] != cluster["serve_args"][0] or cmd[-len(suffix):] != suffix
+            or {"--node-rank", "--master-addr", "--master-port", "--headless"}.intersection(flags)
+            or flags.count("--nnodes") != 1 or engine_shape(common)["nodes"] != str(count)
+            or flags.count("--additional-config") > 1):
+        raise ValueError("wrong model, rank or rendezvous")
+    if "ds41_steering" in cluster:
+        options = json.loads(common[common.index("--additional-config") + 1])
+        if options["ds41_steering"] != cluster["ds41_steering"]:
+            raise ValueError("changed steering profile")
+    return tuple(common)
+
+
 def replacement_inventory(cluster: dict, nodes: dict) -> dict[str, tuple[str, bool]] | None:
     """A 1214 retry may restore only validated, previously running containers.
 
@@ -1067,8 +1109,7 @@ def replacement_inventory(cluster: dict, nodes: dict) -> dict[str, tuple[str, bo
     target = cluster["container"]
     name = target["name"]
     required = target["expected_labels"]
-    model_binds = {dst: host_path(cluster, src) for src, dst, _ in target["mounts"]
-                   if dst in ("/hub", "/models", "/profiles")}
+    binds = {dst: (host_path(cluster, src), mode == "rw") for src, dst, mode in target["mounts"]}
 
     def inspect(node: dict):
         result = run_ssh(nodes, node, "docker", "container", "inspect", name)
@@ -1079,9 +1120,10 @@ def replacement_inventory(cluster: dict, nodes: dict) -> dict[str, tuple[str, bo
         try:
             container, = json.loads(result.stdout)
             ident, state, config = container["Id"], container["State"], container["Config"]
-            mounts = {item["Destination"]: item for item in container["Mounts"]}
+            mounts = {m["Destination"]: (m["Source"], m["RW"]) for m in container["Mounts"]}
             labels = config.get("Labels") or {}
             cmd = config["Cmd"]
+            common = rollback_command(cluster, node, len(nodes["nodes"]), cmd)
             valid = (re.fullmatch("[0-9a-f]{64}", ident) and container["Name"] == "/" + name
                      and re.fullmatch(r"sha256:[0-9a-f]{64}", container["Image"])
                      and config["Image"] == target["image"]
@@ -1091,24 +1133,23 @@ def replacement_inventory(cluster: dict, nodes: dict) -> dict[str, tuple[str, bo
                          "container": {"expected_labels": labels, "mounts": container["Mounts"]},
                      })
                      and type(state["Running"]) is bool and not state.get("Restarting") and not state.get("Paused")
-                     and cmd[0] == expected_command(cluster, node)[0]
                      and required and all(labels.get(key) == val for key, val in required.items())
-                     and model_binds and all(mounts[dst]["Source"] == src and not mounts[dst]["RW"]
-                                              for dst, src in model_binds.items()))
-            if valid and "ds41_steering" in cluster:
-                options = json.loads(cmd[cmd.index("--additional-config") + 1])
-                valid = options["ds41_steering"] == cluster["ds41_steering"]
+                     and binds.keys() & {"/models", "/hub"} and mounts == binds
+                     and len(mounts) == len(container["Mounts"])
+                     and all(m["Type"] == "bind" and type(m["RW"]) is bool for m in container["Mounts"]))
         except (KeyError, IndexError, ValueError, TypeError, AttributeError):
             valid = False
         if not valid:
             raise RuntimeError(f"{node['name']}: {name} is not a verified rollback for this 1214 profile. "
                                "Keep the current group intact and inspect its original profile.")
-        return ident, state["Running"], container["Image"]
+        return ident, state["Running"], (container["Image"], common)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes["nodes"])) as pool:
         group = list(pool.map(inspect, nodes["nodes"]))
     if any(entry and entry[1] for entry in group):
-        if not all(entry and entry[1] for entry in group) or len({entry[2] for entry in group}) != 1:
+        if (not all(entry and entry[1] for entry in group)
+                or len({entry[2] for entry in group}) != 1
+                or len({entry[0] for entry in group}) != len(group)):
             raise RuntimeError("The previous serving group has mixed ranks or images. No changes applied.")
     return {node["name"]: entry[:2] for node, entry in zip(nodes["nodes"], group) if entry}
 
@@ -1119,12 +1160,33 @@ def restore_containers(
     backups: dict[str, str],
     started: list[dict],
     previous: dict[str, tuple[str, bool]] | None = None,
-) -> None:
+) -> bool:
+    """Restore names and guards on the whole group before starting any old rank."""
     name = cluster["container"]["name"]
+    complete = True
+    launched = {node["name"]: node["launched_id"] for node in started}
     for node in nodes["nodes"]:
+        key = node["name"]
+        if key in launched:
+            # Never remove an unrelated process that reused this name.
+            ident = launched[key]
+            if (not re.fullmatch("[0-9a-f]{64}", ident)
+                    or run_ssh(nodes, node, "docker", "rm", "--force", ident).returncode):
+                print(f"WARN: {key}: cannot confirm failed launch removed, leaving guard armed", file=sys.stderr)
+                complete = False
+                continue
+        elif previous and key in previous and key not in backups and previous[key][1]:
+            # Disarm or stop failed before this running rank was preserved.
+            # Never stop its guard or try docker start against an uncertain state.
+            try:
+                if not memguard_is_active(cluster, nodes, node):
+                    start_memguard(cluster, nodes, node, "steady")
+            except RuntimeError as error:
+                print(f"WARN: {error}", file=sys.stderr)
+                complete = False
+            continue
         stop_memguard(cluster, nodes, node)
-    for node in started:
-        run_ssh(nodes, node, "docker", "rm", "--force", name)
+    restart = []
     for node in deployment_order(nodes):
         backup = backups.get(node["name"])
         if not backup:
@@ -1134,22 +1196,32 @@ def restore_containers(
             renamed = run_ssh(nodes, node, "docker", "rename", original, name)
             if renamed.returncode:
                 print(f"WARN: {node['name']}: could not restore container name", file=sys.stderr)
+                complete = False
                 continue
-        if not running:
-            continue
-        try:
+        if running:
+            restart.append((node, original if previous is not None else name))
+    if not complete:
+        return False
+
+    resumed = []
+    try:
+        for node, _ in restart:
             start_memguard(cluster, nodes, node, "startup", prelaunch=True)
-        except RuntimeError as error:
-            print(
-                f"WARN: {error}; did not start restored container unguarded",
-                file=sys.stderr,
-            )
-            continue
-        start_result = run_ssh(nodes, node, "docker", "start", original if previous is not None else name)
-        if start_result.returncode:
+        for node, ident in restart:
+            if not memguard_is_active(cluster, nodes, node):
+                raise RuntimeError(f"{node['name']}: restored guard is no longer active")
+            if run_ssh(nodes, node, "docker", "start", ident).returncode:
+                raise RuntimeError(f"{node['name']}: could not restart previous container")
+            resumed.append((node, ident))
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        print(f"WARN: rollback incomplete: {error}", file=sys.stderr)
+        for node, ident in restart:
+            if (node, ident) in resumed and run_ssh(nodes, node, "docker", "stop", "--time", "60", ident).returncode:
+                print(f"WARN: {node['name']}: could not stop partial rollback, leaving guard armed", file=sys.stderr)
+                continue
             stop_memguard(cluster, nodes, node)
-            print(f"WARN: {node['name']}: could not restart previous container", file=sys.stderr)
-            continue
+        return False
+    return True
 
 
 # The label naming the profile a container was started from, so a later plan can show
@@ -1391,41 +1463,30 @@ def command_cluster_start(args: argparse.Namespace) -> int:
         stage = "launch"
         if defragment_before_start(cluster):
             defragment_buddy_memory(nodes, order)
-        def launch_node(node: dict) -> tuple[dict | None, str | None, str | None]:
+
+        def launch_node(node: dict) -> str | None:
             start_memguard(cluster, nodes, node, "startup", prelaunch=True)
             if not memguard_is_active(cluster, nodes, node):
-                return (
-                    None,
-                    None,
-                    f"{node['name']}: pre-armed startup memguard is not active; "
-                    "refusing launch",
-                )
+                return f"{node['name']}: pre-armed startup memguard is not active; refusing launch"
             result = run_ssh(nodes, node, *launch_command(cluster, node, config_relative))
             if result.returncode:
                 detail = result.stderr.strip() or result.stdout.strip()
-                return None, None, (
-                    f"{node['name']} rank={node['rank']}: launch failed "
-                    f"(exit={result.returncode} {elapsed()}): {detail}"
-                )
-            return (
-                node,
-                f"{node['name']}: launched {result.stdout.strip()} ({elapsed()})",
-                None,
-            )
+                return (f"{node['name']} rank={node['rank']}: launch failed "
+                        f"(exit={result.returncode} {elapsed()}): {detail}")
+            # The executor joins all workers before rollback. Record each success
+            # here so an exception in a sibling cannot discard it.
+            ident = result.stdout.strip()
+            started.append(dict(node, launched_id=ident))
+            if not re.fullmatch("[0-9a-f]{64}", ident):
+                return f"{node['name']}: docker run did not return a full container ID"
+            print(f"{node['name']}: launched {ident} ({elapsed()})", flush=True)
+            return None
 
         for batch in (order[:-1], order[-1:]):
             if not batch:
                 continue
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
-                launch_outcomes = list(pool.map(launch_node, batch))
-            launch_errors = []
-            for launched_node, message, error in launch_outcomes:
-                if launched_node is not None:
-                    started.append(launched_node)
-                if message is not None:
-                    print(message, flush=True)
-                if error is not None:
-                    launch_errors.append(error)
+                launch_errors = [error for error in pool.map(launch_node, batch) if error]
             if launch_errors:
                 raise RuntimeError("; ".join(launch_errors))
         stage = "readiness"
@@ -1433,7 +1494,7 @@ def command_cluster_start(args: argparse.Namespace) -> int:
         print(f"API ready at {elapsed()}", flush=True)
         stage = "steady guard"
         start_memguards(cluster, nodes, "steady")
-    except (RuntimeError, KeyboardInterrupt) as error:
+    except (RuntimeError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         detail = str(error) if str(error) else "cluster start interrupted"
         record_operation_failure(args, stage, detail)
         print(f"ERROR: {detail}", file=sys.stderr)
@@ -1451,8 +1512,8 @@ def command_cluster_start(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
         print("rolling back containers started by this command", file=sys.stderr)
-        restore_containers(cluster, nodes, backups, started, previous)
-        if backups and (previous is None or any(running for _, running in previous.values())):
+        restored = restore_containers(cluster, nodes, backups, started, previous)
+        if restored and backups and (previous is None or any(running for _, running in previous.values())):
             try:
                 wait_for_api(cluster, nodes)
                 start_memguards(cluster, nodes, "steady")

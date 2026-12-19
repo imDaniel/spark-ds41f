@@ -40,7 +40,8 @@ class MemguardTest(unittest.TestCase):
 set -eu
 case "$1" in
   ps)
-    [[ "${FAKE_DENY_DOCKER:-}" != "1" ]]
+    [[ "${FAKE_DENY_DOCKER:-}" != "1" ]] || exit 1
+    if [[ -n "${FAKE_LISTED_ID:-}" ]]; then printf '%s\\n' "$FAKE_LISTED_ID"; fi
     ;;
   inspect)
     if [[ -n "${FAKE_INSPECT_COUNT:-}" ]]; then
@@ -350,6 +351,13 @@ fi
             result = self._run(state="absent", available_gib=48, wait_seconds=120)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cannot access Docker", result.stderr)
+        self.assertFalse(self.ready.exists())
+
+    def test_prelaunch_requires_a_listed_container_to_be_inspectable(self):
+        with mock.patch.dict(os.environ, FAKE_LISTED_ID="ab12"):
+            result = self._run(state="absent", available_gib=48, wait_seconds=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot inspect", result.stderr)
         self.assertFalse(self.ready.exists())
 
     def test_pinned_docker_client_survives_systemd_path_change(self):

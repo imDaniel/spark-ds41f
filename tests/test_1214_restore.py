@@ -1,10 +1,12 @@
 """Historical recipes can be inspected without becoming executable rollback targets."""
 import argparse
 import copy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -29,7 +31,7 @@ class Restores(unittest.TestCase):
                     Config=dict(Labels=self.target["expected_labels"].copy(),
                                 Image=self.target["image"],
                                 Cmd=spark.expected_command(self.config, NODES["nodes"][rank])),
-                    Mounts=[dict(Destination=dst, Source=spark.host_path(self.config, src), RW=mode != "ro")
+                    Mounts=[dict(Type="bind", Destination=dst, Source=spark.host_path(self.config, src), RW=mode != "ro")
                             for src, dst, mode in self.target["mounts"]])
 
     def inventory(self, entries):
@@ -59,6 +61,16 @@ class Restores(unittest.TestCase):
             ("old tag", lambda c: c["Config"].update(Image=old["container"]["image"])),
             ("old labels", lambda c: c["Config"].update(Labels=old["container"]["expected_labels"])),
             ("model", lambda c: c["Config"]["Cmd"].__setitem__(0, "/old-model")),
+            ("wrong role", lambda c: c["Config"]["Cmd"].append("--headless")),
+            ("wrong rank", lambda c: c["Config"].update(
+                Cmd=spark.expected_command(self.config, NODES["nodes"][1]))),
+            ("changed rendezvous", lambda c: c["Config"]["Cmd"].__setitem__(-1, "9090")),
+            ("duplicate rank", lambda c: c["Config"]["Cmd"].extend(["--node-rank", "0"])),
+            ("mixed request limits", lambda c: c["Config"]["Cmd"].extend(["--max-num-seqs", "2"])),
+            ("unexpected parser override", lambda c: c["Mounts"].append(
+                dict(Source="/old/muse.py", Destination="/opt/vllm/parser/muse.py", RW=False))),
+            ("shadow profile", lambda c: c["Mounts"].append(
+                dict(Source="/old/vec", Destination="/profiles/ressl-1214-attn-v1.safetensors", RW=False))),
             ("old command", lambda c: c["Config"].update(Cmd=old["serve_args"])),
             ("old tokenizer", lambda c: c["Config"]["Cmd"].extend(["--tokenizer", "/models/1126"])),
             ("old entrypoint", lambda c: c["Config"].update(Entrypoint=["/srv/1126/launch"])),
@@ -71,6 +83,9 @@ class Restores(unittest.TestCase):
             ("mixed image", lambda c: c.update(Image="sha256:" + "2" * 64)),
             ("missing image", lambda c: c.pop("Image")),
             ("stopped rank", lambda c: c["State"].update(Running=False)),
+            ("duplicate ID", lambda c: c.update(Id="2" * 64)),
+            ("missing mount type", lambda c: c["Mounts"][0].pop("Type")),
+            ("wrong mount type", lambda c: c["Mounts"][0].update(Type="volume")),
             ("name", lambda c: c.update(Name="/wrong")),
             ("restarting", lambda c: c["State"].update(Restarting=True)),
         ):
@@ -78,6 +93,24 @@ class Restores(unittest.TestCase):
             change(altered[0])
             with self.subTest(name=name), self.assertRaises(RuntimeError):
                 self.inventory(altered)
+
+    def test_duplicate_arguments_do_not_become_valid_when_all_ranks_share_them(self):
+        for override in ("--node-rank=2", "--nnodes=3", "--additional-config={}"):
+            entries = [self.record(i) for i in range(4)]
+            for item in entries:
+                item["Config"]["Cmd"].insert(1, override)
+            with self.subTest(override=override), self.assertRaises(RuntimeError):
+                self.inventory(entries)
+
+    def test_accepts_a_consistent_previous_shape_without_conflating_rank_roles(self):
+        entries = [self.record(i) for i in range(4)]
+        for row in entries:
+            cmd = row["Config"]["Cmd"]
+            cmd[cmd.index("--max-model-len") + 1] = "262144"
+        self.assertEqual(len(self.inventory(entries)), 4)
+        entries[1]["Config"]["Cmd"][entries[1]["Config"]["Cmd"].index("--max-model-len") + 1] = "524288"
+        with self.assertRaisesRegex(RuntimeError, "mixed ranks"):
+            self.inventory(entries)
 
     def test_rollback_by_id_never_starts_a_stopped_container(self):
         for running in (True, False):
@@ -97,14 +130,93 @@ class Restores(unittest.TestCase):
                 events.append(("guard", node["name"]))
 
             with mock.patch.object(spark, "run_ssh", side_effect=command), \
+                    mock.patch.object(spark, "memguard_is_active", return_value=True), \
                     mock.patch.object(spark, "stop_memguard"), \
                     mock.patch.object(spark, "start_memguard", side_effect=guard):
                 spark.restore_containers(self.config, NODES, backups, [], previous)
             self.assertEqual([n for a, n in events if a == "rename"], ["node1", "node3", "node0"])
             starts = [(i, n) for i, (a, n) in enumerate(events) if a == "start"]
             self.assertEqual([n for i, n in starts], ["node1", "node2", "node3", "node0"] if running else [])
-            for i, n in starts:
-                self.assertEqual(events[i - 1], ("guard", n))
+            if starts:
+                self.assertEqual([n for a, n in events[:starts[0][0]] if a == "guard"],
+                                 [n for i, n in starts])
+
+    def test_failed_restore_never_leaves_a_partially_restarted_group(self):
+        previous = self.inventory([self.record(i) for i in range(4)])
+        backups = {name: f"backup-{name}" for name in previous}
+        for failure in ("rename", "guard", "start"):
+            events = []
+
+            def command(nodes, node, docker, action, *args):
+                self.assertIn(previous[node["name"]][0], args)
+                events.append((action, node["rank"]))
+                return subprocess.CompletedProcess([], int(action == failure and node["rank"] == 2))
+
+            def guard(config, nodes, node, mode, prelaunch):
+                if failure == "guard" and node["rank"] == 2:
+                    raise RuntimeError("cannot arm")
+
+            with self.subTest(failure=failure), mock.patch.object(spark, "run_ssh", side_effect=command), \
+                    mock.patch.object(spark, "memguard_is_active", return_value=True), \
+                    mock.patch.object(spark, "stop_memguard"), \
+                    mock.patch.object(spark, "start_memguard", side_effect=guard), \
+                    mock.patch("sys.stderr"):
+                self.assertFalse(spark.restore_containers(self.config, NODES, backups, [], previous))
+                self.assertEqual([e for e in events if e[0] in ("start", "stop")],
+                                 [("start", 1), ("start", 2), ("stop", 1)] if failure == "start" else [])
+
+    def test_cleanup_requires_the_new_id_and_preserves_uncertain_guards(self):
+        node = NODES["nodes"][1]
+        for ident, rc in (("c" * 64, 0), ("d" * 64, 1), ("", 0)):
+            result = subprocess.CompletedProcess([], rc)
+            with self.subTest(ident=ident), mock.patch.object(spark, "run_ssh", return_value=result) as run, \
+                    mock.patch.object(spark, "stop_memguard") as disarm, mock.patch("sys.stderr"):
+                ok = spark.restore_containers(self.config, NODES, {}, [dict(node, launched_id=ident)], {})
+                self.assertEqual(ok, bool(ident) and not rc)
+                if ident:
+                    run.assert_called_once_with(NODES, node, "docker", "rm", "--force", ident)
+                else:
+                    run.assert_not_called()
+                self.assertEqual(any(call.args[2] == node for call in disarm.call_args_list), ok)
+
+    def test_check_the_actual_vector_and_seccomp_before_disarming(self):
+        def findings():
+            return subprocess.check_output(["sh", "-c", spark.mount_test_script(self.config)], text=True)
+
+        with tempfile.TemporaryDirectory(prefix="host's files ") as tmp:
+            for mount in self.target["mounts"]:
+                mount[0] = tmp
+            self.config["deployment"]["path"] = tmp
+            policy = Path(tmp) / "config/uring.local.json"
+            policy.parent.mkdir()
+            pin = self.config["ds41_steering"]
+            vector = Path(tmp) / Path(pin["profile_path"]).name
+            pin["profile_sha256"] = hashlib.sha256(b"ok").hexdigest()
+            for data in (None, b"wrong", b"ok"):
+                if data:
+                    vector.write_bytes(data)
+                    policy.write_bytes(data)
+                output = findings()
+                self.assertIn(str(policy), output)
+                self.assertEqual(str(vector) in output, data != b"ok")
+            pin["profile_path"] = "/profiles/../wrong"
+            with self.assertRaises(SystemExit):
+                spark.mount_test_script(self.config)
+
+    def test_local_overlay_must_check_the_versioned_lock_in_the_target_commit(self):
+        path = "experiments/2026-12-19-1214-image/upstreams.lock.json"
+        local = "config/override.local.json"
+        load = spark.read_json
+        def target(file):
+            if file == path:
+                return json.dumps({"sources": {"vllm": {"expected_tree": next(iter(spark.RETIRED_VLLM_TREES))}}})
+            return json.dumps(load(file))
+
+        def working(file):
+            return {"upstreams_config": path} if file == local else load(file)
+
+        with mock.patch.object(spark, "read_json", side_effect=working), self.assertRaisesRegex(SystemExit, "Retired"):
+            spark.verify_deployment_revision("HEAD", local, tracked=False, reader=target)
 
     def test_old_qualified_profiles_cannot_be_started_even_if_launch_was_enabled(self):
         for path in (HISTORICAL, "releases/spark-ds41f-1126/cluster.json",

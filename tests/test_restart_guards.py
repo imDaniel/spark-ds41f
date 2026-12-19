@@ -180,17 +180,23 @@ class NodePreflightTest(unittest.TestCase):
     CLUSTER = {"deployment": {"repository": "https://example.com/r", "path": "{home}/r"}, "host": {"home": "/h"},
                "container": {"name": "c", "image": "img", "expected_labels": {"vllm.tree": "t"}, "mounts": []}}
 
-    def problems(self, node: str, *, at: str = "a", image: bool = True, tree: str = "t",
-                 profile: bool = True, committed: bool = True) -> list[str]:
+    def problems(self, node: str | None, *, at: str = "a", image: bool = True, tree: str = "t", alter=None,
+                 profile: bool = True, committed: bool = True, mount_exit: int = 0) -> list[str]:
         doctors = []
 
         def run_ssh(_nodes, _node, *argv):
+            if argv[:2] == ("sh", "-c"):
+                return subprocess.CompletedProcess(argv, mount_exit, "", "")
             if argv[:2] == ("test", "-f"):
                 return subprocess.CompletedProcess(argv, 0 if profile else 1)
             if argv[:3] == ("docker", "image", "inspect"):
                 if not image:
                     return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Error: No such image: img")
-                labels = spark.json.dumps([{"Config": {"Labels": {"vllm.tree": tree}}}])
+                actual = {"Id": f"sha256:{_node['rank']:064x}", "RootFS": {"Layers": ["sha256:" + "a" * 64]},
+                          "Config": {"Labels": {"vllm.tree": tree}}}
+                if alter and _node["rank"] == 2:
+                    alter(actual)
+                labels = spark.json.dumps([actual])
                 return subprocess.CompletedProcess(argv, 0, stdout=labels, stderr="")
             if argv[1:3] == ("--cluster-config", "experiments/x/cluster.json"):
                 doctors.append(argv)
@@ -203,6 +209,9 @@ class NodePreflightTest(unittest.TestCase):
                 mock.patch.object(spark, "node_glp_problems", return_value=[]), \
                 mock.patch.object(spark, "profile_committed", return_value=committed), \
                 mock.patch.object(spark, "run_ssh", side_effect=run_ssh):
+            if node is None:
+                return spark.remote_runtime_problems(self.CLUSTER, NODES3, "a", allow_existing=True,
+                                                     cluster_config="experiments/x/cluster.json")
             found = spark.node_runtime_problems(self.CLUSTER, NODES3, spark.node_by_name(NODES3, node), "a",
                                                 allow_existing=True, cluster_config="experiments/x/cluster.json")
         self.assertEqual(len(doctors), 1 if profile else 0)
@@ -227,6 +236,19 @@ class NodePreflightTest(unittest.TestCase):
         self.assertEqual(self.drift(missing), [False])
         self.assertIn("bin/spark --cluster-config experiments/x/cluster.json build image --apply", missing[0])
         self.assertEqual(self.drift(self.problems("dgx1", tree="old")), [False])
+
+    def test_start_requires_the_same_content_even_when_all_labels_match(self):
+        self.assertEqual(self.problems(None), [])  # different Docker store IDs
+        for alter in (lambda img: img["Config"].update(Env=["MODE=other"]),
+                      lambda img: img["RootFS"].update(Layers=["sha256:" + "b" * 64])):
+            problems = self.problems(None, alter=alter)
+            self.assertEqual(self.drift(problems), [True])
+            self.assertIn("dgx3", problems[0])
+        self.assertTrue(self.problems(None, alter=lambda img: img.pop("RootFS")))
+
+    def test_an_interrupted_mount_check_never_passes(self) -> None:
+        problems = self.problems("dgx1", mount_exit=255)
+        self.assertTrue(any("mount check" in item for item in problems))
 
     def test_a_missing_profile_is_drift_only_when_the_commit_carries_it(self) -> None:
         behind = self.problems("dgx2", profile=False)
@@ -527,7 +549,7 @@ class BuddyDefragmentationBeforeLaunchTest(unittest.TestCase):
         def fake_ssh(_nodes, node, *argv):
             if argv[:2] == ("docker", "run"):
                 events.append(("launch", node["name"]))
-            return subprocess.CompletedProcess(argv, 0, stdout="cid\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="c" * 64 + "\n", stderr="")
 
         args = argparse.Namespace(
             apply=True,
