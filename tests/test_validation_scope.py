@@ -23,7 +23,7 @@ class ScopeTest(unittest.TestCase):
 
     def test_live(self):
         for name in (
-            "upstreams.lock.json", "bin/spark", "spark_ds41f/build.py",
+            "upstreams.lock.json", "bin/spark", "spark_ds41f/build.py", "docker/Dockerfile",
             "config/attention-1214.json", "config/release-tests.json",
             "packages/spark_ds41/spark_ds41/model/model.py",
             "experiments/2026-12-18-1214-attention/spark_ds41/tuned-series",
@@ -102,6 +102,15 @@ class ScopeTest(unittest.TestCase):
             self.assertEqual(validation.scope("workflow_dispatch", True), (True, True))
             with self.assertRaises(ValueError):
                 validation.scope("push")
+
+    def test_archived_fault_fixtures_are_independent_of_patch_replay(self):
+        for name in ("scripts/check-recovery-fixtures.py", "experiments/2026-10-23-1022-window/site_adapter.py",
+                     "experiments/2026-10-24-1022-matched-performance/test_compare.py",
+                     "experiments/2026-11-28-1126-tp4-qualification/test_window.py",
+                     ".github/workflows/validate.yml", "servebench/load.py"):
+            self.assertTrue(validation.fixture_inputs([name]), name)
+        self.assertFalse(validation.fixture_inputs(["README.md", "config/attention-1214.json"]))
+        self.assertEqual(self.pr("scripts/check-recovery-fixtures.py"), (False, False))
 
     def test_diff_error_fails_the_job(self):
         with patch.object(subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "git")):

@@ -36,8 +36,8 @@ SHARED = {
 }
 LIVE = re.compile(
     r"^(?:"
-    r"\.github/workflows/validate\.yml$|bin/spark$|upstreams\.lock\.json$"
-    r"|spark_ds41f/|packages/spark_ds41/|scripts/|requirements/|patches/|config/"
+    r"\.github/workflows/validate\.yml$|bin/spark$|docker/Dockerfile$|upstreams\.lock\.json$"
+    r"|spark_ds41f/|packages/spark_ds41/|scripts/(?!check-recovery-fixtures\.py$)|requirements/|patches/|config/"
     r"|releases/spark-ds41f-1214/|experiments/2026-12-18-1214-attention/"
     r"|experiments/2026-12-19-(?:muse-callbacks|1214-image)/"
     r"|experiments/2026-10-03-balanced-policy/"
@@ -94,14 +94,25 @@ def paths():
     return [os.fsdecode(name) for name in output.split(b"\0") if name]
 
 
-def scope(event, history=False):
+def fixture_inputs(changed):
+    """The archived fault simulators do not need to prepare an engine."""
+    return any(name.startswith((
+        "experiments/2026-10-23-1022-", "experiments/2026-10-24-1022-",
+        "experiments/2026-11-28-1126-", "servebench/", "host/site/",
+        "scripts/check-recovery-fixtures.py", "scripts/validation_scope.py",
+        "tests/test_validation_scope.py", ".github/workflows/validate.yml",
+    )) for name in changed)
+
+
+def scope(event, history=False, *, changed=None):
     if event == "workflow_dispatch":
         return True, history
     if event == "schedule":
         return True, False
     if event != "pull_request":
         raise ValueError(f"Unsupported event {event!r}")
-    changed = paths()
+    if changed is None:
+        changed = paths()
     live_inputs, old_inputs = dependencies()
     archived = any(name in SHARED or name in old_inputs or HISTORY.match(name) for name in changed)
     current = any(
@@ -116,9 +127,11 @@ def main():
     parser.add_argument("event")
     parser.add_argument("--history", choices=["true", "false"], default="false")
     args = parser.parse_args()
-    current, history = scope(args.event, args.history == "true")
+    changed = paths() if args.event == "pull_request" else []
+    current, history = scope(args.event, args.history == "true", changed=changed)
     print(f"patches={str(current).lower()}")
     print(f"history={str(history).lower()}")
+    print(f"fixtures={str(history or fixture_inputs(changed)).lower()}")
 
 
 if __name__ == "__main__":

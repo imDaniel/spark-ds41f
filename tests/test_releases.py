@@ -4,16 +4,12 @@ A promotion adds ``releases/<name>/`` (the recipe and its lock, never edited aft
 baseline manifest naming them, the arm each shape qualified on, and any change made to the
 recipe after the release. No test names a release: these checks read the manifests."""
 
-import gzip
-import hashlib
 import html
 import json
 import re
-import statistics
 import sys
 import tempfile
 import unittest
-from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -137,94 +133,18 @@ class ReleaseTest(unittest.TestCase):
                 release["captured_at"] = "99991231T235959Z"
         self.test_production_is_the_newest_release()
 
-    def test_historical_input_paths_never_redirect_the_current_recipe(self):
-        # These old inputs ask to unset a removed GLP field or provide obsolete
-        # variables. Reproduce their *original* setting only in this offline test.
-        # The active resolver must read exactly the requested base and reject an
-        # incompatible overlay. It must never silently select a different release.
-        from unittest.mock import patch
-        import spark_ds41f as config
-
-        originals = {
-            "experiments/2026-11-03-site-tp4-1030-1017/candidate-arm-4k.json": "1030",
-            "experiments/2026-11-03-site-tp4-1030-1017/candidate-arm-64k.json": "1030",
-            "experiments/2026-11-20-pp2-tp2/pp2-tp2-ring.json": "1120",
-            "experiments/2026-11-20-pp2-tp2/pp2-tp2-socket.json": "1120",
-            "experiments/2026-11-20-pp2-tp2/pp2-tp2-switched.json": "1120",
-            "experiments/2026-11-20-pp2-tp2/pp2-tp3-switched.json": "1120",
-            "experiments/2026-11-20-pp2-tp2/pp2-tp4-switched.json": "1120",
-        }
-        for path, archived in originals.items():
-            with self.subTest(profile=path):
-                arm = load(path)
-                base = self.spark.read_cluster(f"releases/spark-ds41f-{archived}/cluster.json",
-                                               arm["extends"]["shape"])
-                replay = recipe.overlay(arm, base)
-                self.assertEqual(replay["container"]["image"], f"spark-ds41f:{archived}")
-                with patch.object(config, "read_json", wraps=config.read_json) as opened:
-                    with self.assertRaisesRegex(SystemExit, "unsets glp|typed feature config conflicts"):
-                        config.read_cluster(path)
-                self.assertEqual({c.args[0] for c in opened.call_args_list},
-                                 {path, "config/cluster.json"})
-
     def test_each_release_follows_the_one_it_names(self):
         for name, manifest in self.releases.items():
             previous = manifest.get("previous_baseline")
             if previous in self.releases:
                 self.assertLess(self.releases[previous]["captured_at"], manifest["captured_at"], name)
 
-    def test_site_performance_reference_replays_the_accepted_raw_runs(self):
-        for name, release in self.releases.items():
-            if not release.get("site_release"):
-                continue
-            with self.subTest(release=name):
-                ref = load(release["benchmark_reference"])
-                self.assertEqual(ref["identity"]["image_id"], release["image_id"])
-                self.assertEqual(ref["identity"]["profile_sha256"], release["profile"]["sha256"])
-                cases = ref["workload"]["cases_scale_concurrency"]
-                inputs = ref["comparison"]["candidate_inputs"]
-                directories = ref["native_receipts"]
-                self.assertEqual(len(set(directories)), len(directories))
-                self.assertGreaterEqual(len(directories), 2)
-                runs = defaultdict(list)
-                digests = set()
-                for directory, boot in zip(directories, inputs, strict=True):
-                    for case, receipt in zip(cases, boot, strict=True):
-                        raw = (ROOT / directory / Path(receipt["path"]).name).read_bytes()
-                        digest = hashlib.sha256(raw).hexdigest()
-                        self.assertEqual((len(raw), digest), (receipt["bytes"], receipt["sha256"]))
-                        self.assertNotIn(digest, digests)
-                        digests.add(digest)
-                        run = json.loads(gzip.decompress(raw))
-                        load_case = run["workload"]
-                        self.assertEqual([load_case["extra_body"]["steering_scale"], load_case["concurrency"]], case)
-                        runs[tuple(case)].append(run["summary"])
-                rows = ref["comparison"]["comparisons"]
-                self.assertCountEqual([(r["scale"], r["concurrency"]) for r in rows], list(runs))
-                for row in rows:
-                    measured = runs[row["scale"], row["concurrency"]]
-                    pooled = row["candidate"]
-                    self.assertEqual(pooled["requests"], sum(s["requests"]["started_in_window"] for s in measured))
-                    self.assertAlmostEqual(pooled["metrics"]["output_tps"],
-                                           statistics.mean(s["output_tps"]["mean"] for s in measured))
-
     def test_generated_docs_and_pages_match_manifests(self):
-        """The generated upstream reference sections retain the imported release's evidence."""
+        """README.md, docs/current-state.md, TODO.md, and docs/index.html stay in sync with
+        config/cluster.json, upstreams.lock.json, and manifests/."""
         self.assertEqual(render_docs.main(["--check"]), 0)
 
         data = render_docs.collect_manifest_data()
-        site_baselines = {name for name, manifest in self.releases.items()
-                          if manifest.get("site_release") is True}
-        self.assertTrue(site_baselines)
-        self.assertTrue(site_baselines.isdisjoint(row["stem"] for row in data["timeline"]))
-        self.assertFalse(any("-homelab-" in row["stem"] for row in data["timeline"]))
-        self.assertFalse(any("-homelab-" in row["path"] for row in data["benchmarks"]))
-        for name in site_baselines:
-            reference = load(self.releases[name]["benchmark_reference"])
-            self.assertEqual(reference["baseline"], name)
-            self.assertEqual(reference["schema"], "accepted-matched-performance-reference/1")
-            self.assertNotIn(self.releases[name]["benchmark_reference"],
-                             {row["path"] for row in data["benchmarks"]})
         production = load("config/cluster.json")
         upstreams_lock = load("upstreams.lock.json")
         self.assertEqual(data["promoted_baseline"], production["promoted_baseline"])

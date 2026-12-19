@@ -21,9 +21,10 @@ warm cluster has.
 
 ## Downstream validation on GitHub
 
-The [fork workflow](../.github/workflows/validate.yml) runs the repository suite,
-recovery and window fault tests, and doctors for all shapes and 1214 Attention
-profiles on every pull request. The [path selector](../scripts/validation_scope.py)
+The [fork workflow](../.github/workflows/validate.yml) runs the repository tests,
+including 1214 startup, rollback and retired-release guards, and doctors for all
+shapes and 1214 Attention profiles on every pull request.
+The [path selector](../scripts/validation_scope.py)
 runs the current vLLM, NCCL, TileLang and Sparknet series and adaptive NCCL checks
 for changes to their inputs, on the weekly schedule and on manual runs.
 It reads the build locks and follows the same nested series includes as the
@@ -45,8 +46,10 @@ The `attention-1214-cpu` artifact contains the six JUnit reports. The serving
 image remains responsible for the wire models, full tokenizer, live cache, real
 worker and GPU tests.
 
-Select **Run workflow** and enable **history** to add all 15 earlier jobs to
-the current checks. Pull requests that edit archived inputs automatically
+Select **Run workflow** and enable **history** to add all 15 earlier jobs and
+the archived 1022/1126 recovery simulations. Edits to those experiments, site
+controls, servebench or the validation workflow also run the simulations.
+Pull requests that edit archived patch inputs automatically
 run the historical checks. Changes to shared patches, CPU gate code or its
 dependency pins run both sets. Historical jobs replay source and CPU tests
 offline from service operations. Deployment and rollback stay on 1214.
