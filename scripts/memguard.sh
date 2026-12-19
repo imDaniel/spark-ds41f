@@ -122,10 +122,15 @@ while true; do
   # container from an inaccessible Docker daemon. A healthy memory sample
   # alone cannot establish that the guard can observe its target.
   if [[ "$inspectable" == false && "$observed_running" == false && "$ready" == false ]] &&
-     ((WAIT_FOR_CONTAINER_SECONDS > 0)) &&
-     ! "$docker_bin" ps --all --quiet --filter "name=^/${CONTAINER_NAME}$" >/dev/null 2>&1; then
-    echo "memguard cannot access Docker before launch" >&2
-    exit 1
+     ((WAIT_FOR_CONTAINER_SECONDS > 0)); then
+    if ! listed=$("$docker_bin" ps --all --quiet --filter "name=^/${CONTAINER_NAME//./\\.}$" 2>/dev/null); then
+      echo "memguard cannot access Docker before launch" >&2
+      exit 1
+    fi
+    if [[ -n "$listed" ]]; then
+      echo "memguard cannot inspect listed container $CONTAINER_NAME before launch" >&2
+      exit 1
+    fi
   fi
   if [[ "$inspectable" == "false" && "$observed_running" == "true" ]]; then
     logger -t spark-memguard \

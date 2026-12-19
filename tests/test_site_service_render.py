@@ -51,8 +51,14 @@ class SiteServiceRenderTests(unittest.TestCase):
         put(source, "config/cluster.json", cluster)
         put(source, "config/nodes.local.json", {"nodes": [{"rank": n} for n in range(4)]})
         put(source, RENDERER["RECIPE"], {"extends": {"config": "config/cluster.json"}})
+        evidence = {}
+        for name in ("hardware.json", "native.json", "comparison.json"):
+            path = Path(RENDERER["RECEIPT"]).with_name(name)
+            put(source, str(path), {"check": name})
+            evidence[name] = hashlib.sha256((source / path).read_bytes()).hexdigest()
         put(source, RENDERER["RECEIPT"], {
             "status": "passed", "baseline": RENDERER["BASE"],
+            "evidence_sha256": evidence,
             "recipe_sha256": hashlib.sha256((source / RENDERER["RECIPE"]).read_bytes()).hexdigest(),
             "profile_sha256": RENDERER["PROFILE"], "image": "test:1214",
             "expected_labels": {"test": "tree"}, "image_id": "sha256:" + "1" * 64,
@@ -94,6 +100,12 @@ class SiteServiceRenderTests(unittest.TestCase):
             receipt["recipe_digests"] = RENDERER["recipe_digests"](cluster)
             put(source, RENDERER["RECEIPT"], receipt)
             manifest = render(existing, output)
+            report = receipt_path.with_name("hardware.json")
+            raw = report.read_bytes()
+            report.write_text("{}")
+            with self.assertRaisesRegex(RuntimeError, "qualification receipt"):
+                render(existing, temporary / "changed-report")
+            report.write_bytes(raw)
             put(source, "config/cluster.json", dict(cluster, model="v41-flash-1017"))
             with self.assertRaisesRegex(RuntimeError, "qualification receipt"):
                 render(existing, temporary / "stale")

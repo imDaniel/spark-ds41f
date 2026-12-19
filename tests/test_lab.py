@@ -1344,6 +1344,16 @@ class TransferRouteTest(unittest.TestCase):
         self.assertEqual(target(nodes, {"name": "dgx3", "transfer_host": "dgx3-cx7"}), "swank@dgx3-cx7")
         self.assertEqual(target(nodes, {"name": "dgx2"}), "swank@dgx2")
 
+    def test_management_overrides_never_become_implicit_bulk_routes(self):
+        nodes = {"ssh_user": "site"}
+        worker = {"name": "rank1", "management_ssh_host": "admin-link"}
+        self.assertEqual(lab.spark.ssh_target(nodes, worker), "site@admin-link")
+        for override in ({}, {"transfer_host": "admin-link"}):
+            with self.assertRaisesRegex(SystemExit, "transfer_host"):
+                lab.spark.transfer_target(nodes, {**worker, **override})
+        worker["transfer_host"] = "data-link"
+        self.assertEqual(lab.spark.transfer_target(nodes, worker), "site@data-link")
+
 
 class StepFailureTest(unittest.TestCase):
     def test_required_suite_stops_before_another_suite_or_boot(self) -> None:

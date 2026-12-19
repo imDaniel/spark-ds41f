@@ -1032,8 +1032,9 @@ class MountTestScriptTest(unittest.TestCase):
 class ClusterReplaceTest(unittest.TestCase):
     """start --replace stops every node's old container (concurrently) and rolls back on failure."""
 
-    def run_start(self, fail_rename_on=None, fail_launch_on=None, capture_error=None):
+    def run_start(self, fail_rename_on=None, fail_launch_on=None, capture_error=None, fail_guard_on=None):
         import argparse
+        import threading
         from unittest import mock
 
         nodes = {"ssh_user": "u", "nodes": [
@@ -1043,6 +1044,7 @@ class ClusterReplaceTest(unittest.TestCase):
         cluster = {"deployment": {"launch_enabled": True}, "container": {"name": "c", "image": "i"}}
         calls = []
         guards = set()
+        follower_launched = threading.Event()
 
         def run_ssh(_nodes, node, *command):
             calls.append((node["name"], command[:2]))
@@ -1051,7 +1053,15 @@ class ClusterReplaceTest(unittest.TestCase):
                 code = 1
             if command[:2] == ("docker", "run") and node["name"] == fail_launch_on:
                 code = 1
-            return subprocess.CompletedProcess(command, code, stdout="id\n", stderr="")
+            if command[:2] == ("docker", "run") and node["name"] == "dgx3":
+                follower_launched.set()
+            return subprocess.CompletedProcess(command, code, stdout=f"{node['rank']:064x}\n", stderr="")
+
+        def arm(_cluster, _nodes, node, phase, **kwargs):
+            if node["name"] == fail_guard_on:
+                self.assertTrue(follower_launched.wait(5))
+                raise RuntimeError("guard failed before launch")
+            guards.add(node["name"])
 
         import subprocess
         patches = [
@@ -1063,8 +1073,7 @@ class ClusterReplaceTest(unittest.TestCase):
             mock.patch.object(spark, "start_findings", return_value=[]),
             mock.patch.object(spark, "stop_memguard",
                               side_effect=lambda c, n, node: guards.discard(node["name"])),
-            mock.patch.object(spark, "start_memguard",
-                              side_effect=lambda c, n, node, *rest, **kw: guards.add(node["name"])),
+            mock.patch.object(spark, "start_memguard", side_effect=arm),
             mock.patch.object(spark, "start_memguards"),
             mock.patch.object(spark, "wait_for_api"),
             mock.patch.object(spark, "memguard_is_active",
@@ -1093,6 +1102,12 @@ class ClusterReplaceTest(unittest.TestCase):
         code, _, restore = self.run_start(fail_launch_on="dgx1", capture_error=OSError("disk full"))
         self.assertEqual(code, 1)
         restore.assert_called_once()
+
+    def test_guard_failure_does_not_lose_the_other_followers(self) -> None:
+        code, calls, restore = self.run_start(fail_guard_on="dgx2")
+        self.assertEqual(code, 1)
+        self.assertNotIn(("dgx1", ("docker", "run")), calls)
+        self.assertEqual([node["name"] for node in restore.call_args.args[3]], ["dgx3"])
 
     def test_every_old_container_is_stopped_and_its_backup_removed(self) -> None:
         code, calls, restore = self.run_start()

@@ -238,52 +238,8 @@ def node_by_name(nodes: dict, name: str) -> dict:
     raise SystemExit(f"unknown node {name!r}")
 
 
-DSPARK_COST_ROOT = "/cache/kkref/dspark-costs"
-
-
-def content_digest(path: Path) -> str:
-    """A file's SHA-256, or a directory's over its files' relative paths and digests."""
-    if not path.is_dir():
-        return sha256(path)
-    files = sorted(p for p in path.rglob("*") if p.is_file())
-    return hashlib.sha256(json.dumps([[str(f.relative_to(path)), sha256(f)] for f in files]).encode()).hexdigest()
-
-
-# Settings that change no step's timing, so a release's dev-mode arm and production share curves.
-NOT_TIMING = ("SPARK3_DSPARK_COST_DIR", "VLLM_SERVER_DEV_MODE")
-
-
-def build_fingerprint(cluster: dict) -> str:
-    """What a profile's step times depend on: its image's expected source trees, the code
-    mounted into /opt over it (the repository's files by content, anything else by path),
-    its environment and its serve arguments. A traced or delayed arm therefore never pins
-    curves for the production build."""
-    home = cluster["host"]["home"]
-    checkout = repository_path(cluster).rstrip("/") + "/" if "deployment" in cluster else None
-    overlays = []
-    for source, destination, _ in sorted(cluster["container"]["mounts"]):
-        if not destination.startswith("/opt/"):
-            continue
-        path = source.format(home=home)
-        inside = checkout is not None and path.startswith(checkout)
-        overlays.append([destination, content_digest(ROOT / path[len(checkout):]) if inside else path])
-    identity = {"labels": cluster["container"].get("expected_labels", {}), "overlays": overlays,
-                "environment": {k: str(v) for k, v in cluster["environment"].items() if k not in NOT_TIMING},
-                "serve_args": cluster["serve_args"]}
-    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
-
-
-def dspark_cost_dir(cluster: dict) -> str:
-    """The profile's pinned-curve directory: its own setting, else its build's."""
-    return cluster["environment"].get("SPARK3_DSPARK_COST_DIR") or f"{DSPARK_COST_ROOT}/build-{build_fingerprint(cluster)}"
-
-
 def expected_environment(cluster: dict, node: dict) -> dict[str, str]:
-    env = topology.node_environment(cluster, node)
-    labels = cluster.get("container", {}).get("expected_labels", {})
-    if "local.spark3.vllm.tree" in labels:
-        env["SPARK3_DSPARK_COST_DIR"] = dspark_cost_dir(cluster)
-    return env
+    return topology.node_environment(cluster, node)
 
 
 def expected_command(cluster: dict, node: dict) -> list[str]:
@@ -437,7 +393,11 @@ def transfer_target(nodes: dict, node: dict) -> str:
     """Where bulk copies to and from a node go: the node map's ``transfer_host`` (the
     node's name on a CX7 link to the head, such as ``dgxN-internal``, so large copies
     stay off the LAN switch) when it names one, else the node's ``name``."""
-    host = node.get("transfer_host") or node.get("management_ssh_host") or node["name"]
+    host = node.get("transfer_host")
+    management = node.get("management_ssh_host")
+    if management and (not host or host == management):
+        raise SystemExit(f"{node['name']}: set a separate transfer_host before copying bulk data")
+    host = host or node["name"]
     return f"{node.get('management_ssh_user', nodes['ssh_user'])}@{host}"
 
 
@@ -764,6 +724,12 @@ def node_model_problems(cluster: dict, nodes: dict, node: dict) -> list[str]:
     return problems
 
 
+def profile_committed(revision: str, cluster_config: str) -> bool:
+    result = subprocess.run(["git", "cat-file", "-e", f"{revision}:{cluster_config}"], cwd=ROOT,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    return result.returncode == 0
+
+
 def verify_deployment_revision(revision: str, relative: str, *, tracked: bool = True,
                                reader: Callable[[str], str | None] | None = None) -> None:
     """Read untrusted revision data without checking it out or executing any of its code."""
@@ -786,6 +752,10 @@ def verify_deployment_revision(revision: str, relative: str, *, tracked: bool = 
 
     def local(path: str) -> dict:
         repository_config_path(path)
+        # An ignored overlay may select a versioned lock. A checkout updates
+        # (or removes) that lock even though the overlay itself stays in place.
+        if path != relative and (profile_committed(revision, path) or profile_committed("HEAD", path)):
+            return read(path)
         return read_json(path)
 
     release_guard.verify_inputs(revision, DEFAULT_CLUSTER_CONFIG, relative, read, None if tracked else local)

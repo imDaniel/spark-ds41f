@@ -16,6 +16,7 @@ SERVICE = "deepseek-1214-attention"
 OLD_SERVICE = "deepseek-1214"
 RECIPE = "config/attention-1214.json"
 RECEIPT = "experiments/2026-12-19-1214-image/accepted.json"
+REPORTS = ("hardware.json", "native.json", "comparison.json")
 BASE = "2026-12-14-spark-ds41f-1214"
 PROFILE = "83ff3364c8f9fdbeb0064339fc6048bc0c91d781e4fb3af80f2e48a82bf0880f"
 BACKEND = "/usr/local/libexec/ai-cluster/services/deepseek-model-control.py"
@@ -44,6 +45,9 @@ def qualified(cluster, evidence, additional):
             or evidence.get("profile_sha256") != PROFILE
             or evidence.get("recipe_sha256") != digest((ROOT / RECIPE).read_bytes())
             or evidence.get("recipe_digests") != recipe_digests(cluster)
+            or evidence.get("evidence_sha256") != {
+                name: digest((ROOT / RECEIPT).with_name(name).read_bytes()) for name in REPORTS
+            }
             or evidence.get("image") != cluster["container"]["image"]
             or evidence.get("expected_labels") != cluster["container"]["expected_labels"]
             or not re.fullmatch(r"sha256:[0-9a-f]{64}", evidence.get("image_id", ""))):
@@ -87,6 +91,7 @@ def render(existing, output):
     files = {str(p.relative_to(ROOT)) for p in (ROOT / "scripts").glob("*.py")}
     files.update(str(p.relative_to(ROOT)) for p in (ROOT / "spark_ds41f").rglob("*.py"))
     files.update(recipe_files())
+    files.update(str(Path(RECEIPT).with_name(name)) for name in REPORTS)
     files.update(["bin/spark", RECEIPT, "config/cluster.json", "upstreams.lock.json",
                   cluster["upstreams_config"], cluster["nodes_config"], cluster["host"]["kernel_policy"]])
     mounts = {}

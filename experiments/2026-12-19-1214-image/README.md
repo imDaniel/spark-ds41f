@@ -34,6 +34,27 @@ bin/spark --cluster-config "$q" build image
 bin/spark --cluster-config "$q" build image --apply
 ```
 
+Before the first launch, reproduce the qualified per-container seccomp profile.
+On the build host, fetch Moby's seccomp v0.2.3 default once. The offline
+renderer checks both input and output hashes and adds only the three
+io_uring calls used on the qualified Docker CE 29.6.2 hosts.
+
+```sh
+umask 077
+mkdir -p .work
+curl --proto '=https' --proto-redir '=https' -fsSL \
+  https://raw.githubusercontent.com/moby/profiles/seccomp/v0.2.3/seccomp/default.json \
+  -o .work/moby-seccomp-v0.2.3.json
+python3 scripts/attention_inputs.py .work/moby-seccomp-v0.2.3.json config/uring.local.json
+```
+
+Place the identical generated policy in each node's checkout using the data
+network. The renderer refuses to overwrite an existing file. Keep the policy
+and the converted ressl profile outside Git. Neither is copied by cluster
+sync. Run the start plan before a replacement. It checks both files by SHA-256
+on every rank before stopping the existing group. A host with a different
+Docker policy requires its own review.
+
 Preparation applies the entire series. The build checks the installed wheel
 and copies the corrected parser before the GPU smoke test. Remove both
 parser bind mounts and the group module bind mount from any old site template
