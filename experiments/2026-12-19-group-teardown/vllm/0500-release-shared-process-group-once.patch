@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:52:00 +0800
+Subject: [PATCH] Release shared singleton process groups once
+
+Upstream base: vLLM f07ca06331e194be6b7ef56504f38a0f258535ee with
+the 1214 candidate-83 SparkNet integration.
+Rationale: A singleton NCCL subgroup reuses the CPU group. Destroying
+both references raises ValueError on headless worker shutdown.
+Quality impact: Teardown only. Keep communicator cleanup first and
+preserve the order for distinct groups. Propagate real destroy errors.
+Tests: Shared and distinct Gloo handles, partial and repeated teardown.
+Upstream status: Downstream only. Drop this change once the SparkNet
+integration removes the alias or handles it during shutdown.
+---
+diff --git a/vllm/distributed/parallel_state.py b/vllm/distributed/parallel_state.py
+index f113326954b505ea82e81505b3e13dc131e295ff..aebc0d337522c1b53c57cbe032ed81a0e02e31e9 100644
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -1469,7 +1469,9 @@
+         if self.device_communicator is not None:
+             self.device_communicator.destroy()
+         if hasattr(self, "device_group"):
+-            torch.distributed.destroy_process_group(self.device_group)
++            # Singleton NCCL groups reuse the Gloo handle. Release it below.
++            if self.device_group is not getattr(self, "cpu_group", None):
++                torch.distributed.destroy_process_group(self.device_group)
+             del self.device_group
+         if hasattr(self, "cpu_group"):
+             torch.distributed.destroy_process_group(self.cpu_group)
