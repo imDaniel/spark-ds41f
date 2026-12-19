@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import kv_capacity  # noqa: E402
 
-RECIPE = json.loads((ROOT / "releases/spark-ds41f-1126/cluster.json").read_text())
+RECIPE = json.loads((ROOT / "config/cluster.json").read_text())
 RECIPE_1107 = json.loads((ROOT / "releases/spark-ds41f-1107/cluster.json").read_text())
 MODEL = json.loads((ROOT / "state/config.json").read_text())["text_config"]
 

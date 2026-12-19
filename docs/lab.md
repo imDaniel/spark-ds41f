@@ -13,7 +13,7 @@ scripts/lab.py window close
 
 `open` refuses unless:
 
-- the deployment commit is on `origin/main` and every node's checkout matches;
+- the deployment commit is on `origin/homelab/main` and every node's checkout matches;
 - `doctor --live` passes for the production profile, so the profile the window will
   restore is the one serving;
 - the cluster has served no requests for 30 s;
@@ -256,8 +256,8 @@ before the first boot. `run --dry-run` prints the problems.
 
     ```sh
     scripts/agentx.py install
-    scripts/agentx.py prepare --tokenizer deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-      --tokenizer-revision 1bae0e1088993b9b82de08f59de5be5a34e42170 \
+    scripts/agentx.py prepare --tokenizer deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+      --tokenizer-revision 8108c1f477ea07125394e8be834696f6f9b13cfe \
       --hf-hub-cache ~/.cache/huggingface/hub --avoid-cpus 5-9,15-19
     ```
 - **Telemetry:** every bench and script step of a `measure` job samples, on each node:
@@ -340,7 +340,7 @@ trees goes to `results/private/lab/overlays-<run>.txt`.
 
 ## Kernel-lab bundles
 
-A bundle is a directory holding `candidate.json` and `overlay/{vllm,b12x}/<package path>`.
+A bundle is a directory holding `candidate.json` and `overlay/{vllm,spark_ds41}/<package path>`.
 Overlay files are mounted over `<root>/<package>/<package>/...`, where `<root>` is the
 image's source root: the parent of the vLLM tree on its `PYTHONPATH`
 (`/opt/spark-ds41f/candidate` from the release after spark-ds41f-1022,
@@ -352,7 +352,7 @@ image's source root: the parent of the vLLM tree on its `PYTHONPATH`
   from `~/spark-lab/inputs`, then from the node's checkout;
 - `sync`: inputs that are not in Git, copied to `~/spark-lab/inputs` on the other nodes;
 - `variant_configs`: configurations allowed more than one row group, such as production;
-- `workdir`: the container working directory, relative to the source root (default `b12x`);
+- `workdir`: the container working directory, relative to the source root (default `vllm`);
   a bundle recorded with an absolute directory keeps it;
 - `verdict`: `"exit"` for a test-suite bundle, such as pytest over the image's own
   `<root>/vllm/tests`. It passes on exit status 0 with tests passed and none
@@ -494,10 +494,10 @@ The commands:
 - **`candidate queue <testbed> <spec>... [--idle-minutes 10] [--log-name NAME] [--apply]`:**
   - It refuses a hold that is not the lab queue's.
   - While a job runs, or a pending one is about to start in an open window, it never moves the
-    checkout. Each job's `sync` moves the checkouts to origin/main when the job starts, and a
+    checkout. Each job's `sync` moves the checkouts to origin/homelab/main when the job starts, and a
     spec is queued from the node's checkout. So it queues only specs that are there and
-    identical to origin/main; otherwise it refuses and says to retry when the queue is idle.
-  - Otherwise it detaches the head at origin/main and runs `cluster sync --apply`. Then it
+    identical to origin/homelab/main; otherwise it refuses and says to retry when the queue is idle.
+  - Otherwise it detaches the head at origin/homelab/main and runs `cluster sync --apply`. Then it
     dry-runs and lints each spec, refusing on any problem, and queues it. Last, unless a window
     is open or a watcher runs, it starts `scripts/lab_idle_start.sh` detached (`setsid -f`),
     logging the runner to `results/private/lab/NAME-window.log`.

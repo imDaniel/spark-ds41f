@@ -11,15 +11,15 @@ from spark_ds41f import lab
 
 class LabEngineInventoryTest(unittest.TestCase):
     nodes = {"nodes": [{"name": "dgx1", "head": True}, {"name": "dgx2", "head": False}]}
-    cluster = {"container": {"name": "ds41f-1126-attention"}, "deployment": {"launch_enabled": True}}
+    cluster = {"container": {"name": "ds41f-1214-attention"}, "deployment": {"launch_enabled": True}}
     config = "config/cluster.json"
-    peer = "ds41f-1126-attention-fixes\tother.json\n"
+    peer = "spark-ds41f\tother.json\n"
 
     def setUp(self):
         self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(patch.object(lab, "PRODUCTION_CONFIG", self.config))
         self.configurations = {self.config: (self.cluster, self.nodes, {}),
-                               "other.json": ({"container": {"name": "ds41f-1126-attention-fixes"}}, self.nodes, {})}
+                               "other.json": ({"container": {"name": "spark-ds41f"}}, self.nodes, {})}
         self.resolve = self.enterContext(patch.object(lab.spark, "configuration",
                                                       side_effect=lambda args: self.configurations[args.cluster_config]))
         self.enterContext(patch.object(lab, "nodes_config", return_value=self.nodes))

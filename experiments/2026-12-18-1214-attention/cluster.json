@@ -1,0 +1,55 @@
+{
+  "extends": {
+    "config": "releases/spark-ds41f-1214/cluster.json",
+    "shape": "tp4-ring"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-18-1214-attention/upstreams.lock.json",
+    "model": "v41-flash-1214-attention",
+    "models": {
+      "v41-flash-1214-attention": {
+        "snapshot": "{home}/.local/share/spark-ds41f/1214/models/1589ebaad349c28fa53ee02584ff0b48c1728522",
+        "notes": "Verified materialized 1214 checkpoint with 48 shards."
+      }
+    },
+    "container": {
+      "name": "ds41f-1214-attention",
+      "image": "ds41f-1214-attention:ea6fc59f0c-08039dcac4",
+      "expected_labels": {
+        "local.spark-ds41f.vllm.tree": "ea6fc59f0cadbf6709c91eb85a98cc72d3f542f9",
+        "local.spark-ds41f.spark_ds41.tree": "08039dcac4953b425180962d82f3d992f7da5be5fb3d42f6e210c892f45a83fc"
+      },
+      "mounts": [
+        [
+          "{checkout}/cache/attention-1214",
+          "/cache",
+          "rw"
+        ],
+        [
+          "{home}/.local/share/spark-ds41f/1214/profiles",
+          "/profiles",
+          "ro"
+        ]
+      ]
+    },
+    "deployment": {
+      "launch_enabled": false,
+      "repository": "https://github.com/imDaniel/spark-ds41f.git",
+      "branch": "integrate/1214-attention",
+      "path": "{home}/projects/spark-ds41f-1214-attention"
+    },
+    "environment": {
+      "VLLM_USE_V2_MODEL_RUNNER": "1"
+    },
+    "ds41_steering": {
+      "schema_version": 1,
+      "operator_version": "attn-writer-project-bf16-rank-order-v1",
+      "profile_path": "/profiles/ressl-1214-attn-v1.safetensors",
+      "profile_sha256": "83ff3364c8f9fdbeb0064339fc6048bc0c91d781e4fb3af80f2e48a82bf0880f"
+    }
+  },
+  "serve_options": {
+    "--max-num-seqs": "16"
+  },
+  "notes": "Unpromoted TP4 Attention experiment. Both ordinary and active requests use the official 1214 snapshot."
+}

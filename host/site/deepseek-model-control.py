@@ -2,7 +2,7 @@
 """Fixed promoted four-rank backend. No command overrides or automatic recovery."""
 import concurrent.futures,hashlib,importlib.util,json,os,re,signal,subprocess,sys,time,uuid,urllib.request
 from pathlib import Path
-POLICY=Path('/etc/ai-cluster/services/deepseek-1017-attention-1022.json')
+POLICY=Path('/etc/ai-cluster/services/deepseek-1214-attention.json')
 HOLD=Path('/home/admin/spark-hold.json')
 
 def trusted(path):
@@ -13,20 +13,29 @@ def trusted(path):
 
 def sha(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
+def validate_policy(p):
+ if (p.get('schema_version')!=2 or p.get('api_port')!=8000
+     or p.get('container')!='ds41f-1214-attention'
+     or p.get('baseline')!='2026-12-14-spark-ds41f-1214'
+     or p.get('cluster_config')!='config/attention-1214.json'
+     or p.get('repository')!=str(HOLD.parent/'projects/spark-ds41f-1214-attention')
+     or p.get('container_profile_path')!='/profiles/ressl-1214-attn-v1.safetensors'
+     or p.get('profile_sha256')!='83ff3364c8f9fdbeb0064339fc6048bc0c91d781e4fb3af80f2e48a82bf0880f'
+     or not re.fullmatch(r'sha256:[0-9a-f]{64}',p.get('image_id',''))
+     or set(p.get('ranks',{}))!={'1','2','3','4'}):
+  raise RuntimeError('Invalid fixed 1214 policy')
+
 def load():
  trusted(__file__);trusted(POLICY);p=json.loads(POLICY.read_text())
- name=re.fullmatch(r'ds41f-([a-z0-9]+(?:-[a-z0-9]+)*)',p['container'])
- if (p['schema_version']!=1 or p['api_port']!=8000 or not name or p['cluster_config']!='config/cluster.json'
-     or Path(p['repository'])!=Path('/srv/ai-cluster/runtimes')/name[1]/'source/spark-ds41f'):
-  raise RuntimeError('Invalid fixed production policy')
- spec=importlib.util.spec_from_file_location('deepseek_legacy','/usr/local/libexec/ai-cluster/model-control.py');ds=importlib.util.module_from_spec(spec);spec.loader.exec_module(ds);ds.validate()
+ validate_policy(p)
+ spec=importlib.util.spec_from_file_location('site_transport','/usr/local/libexec/ai-cluster/model-control.py');ds=importlib.util.module_from_spec(spec);spec.loader.exec_module(ds);ds.validate()
  return p,ds,ds.Executor()
 
 def fleet(policy,executor):
  code='P='+repr(policy)+r'''
 import hashlib,json,subprocess,sys
 from pathlib import Path
-r=Path(P['repository']);q=subprocess.run(['/usr/bin/docker','inspect',P['container']],capture_output=True,text=True)
+r=Path(P['repository']);q=subprocess.run(['/usr/bin/docker','container','inspect',P['container']],capture_output=True,text=True)
 row={'present':q.returncode==0,'running':False,'valid':False,'gpu_pids':[],'errors':[]}
 profile=Path(P['profile_path'])
 checks=[hashlib.sha256((r/P['cluster_config']).read_bytes()).hexdigest()==P['config_sha256'],hashlib.sha256(profile.read_bytes()).hexdigest()==P['profile_sha256'],subprocess.check_output(['git','-C',str(r),'rev-parse','HEAD'],text=True).strip()==P['revision'],not subprocess.check_output(['git','-C',str(r),'status','--porcelain'])]
@@ -35,12 +44,17 @@ if not all(checks):row['errors'].append('Production inputs changed')
 row['memguard']=subprocess.run(['/usr/bin/systemctl','is-active',P['container']+'-memguard.service'],capture_output=True,text=True).stdout.strip()
 
 row['valid']=all(checks)
-if q.returncode==0:
+if q.returncode:
+ # Only an explicit absence is a stopped service. A denied client has no inventory.
+ absent='No such container: '+P['container']
+ if q.returncode!=1 or q.stderr.strip() not in (absent,'Error: '+absent,'Error response from daemon: '+absent):
+  row['valid']=False
+  row['errors'].append('Cannot inspect the service container')
+else:
  c=json.loads(q.stdout)[0];row['running']=c['State']['Running'];row['failed']=bool(c['State'].get('OOMKilled') or c['State'].get('ExitCode'))
- if not row['running']:
-  row['valid']=all(checks);print(json.dumps(row));sys.exit(0)
  mounts={m['Destination']:m for m in c['Mounts']};cmd=c['Config']['Cmd'];env=dict(x.split('=',1) for x in c['Config'].get('Env',[]) if '=' in x)
- def arg(k,v):return k in cmd and cmd.index(k)+1<len(cmd) and cmd[cmd.index(k)+1]==str(v)
+ label=(c['Config'].get('Labels') or {}).get('spark.cluster-config')
+ checks.append(label is None or label==P['cluster_config'])
  expected=P['ranks'][str(NODE)]
  checks += [c['Image']==P['image_id'],cmd==expected['command'],all(env.get(k)==v for k,v in expected['environment'].items())]
  checks += [set(mounts)==set(P['mounts'])]
@@ -49,7 +63,7 @@ if q.returncode==0:
   steering=json.loads(cmd[cmd.index('--additional-config')+1])['ds41_steering']
   checks += [steering['profile_path']==P['container_profile_path'],steering['profile_sha256']==P['profile_sha256'],steering['operator_version']==P['operator_version']]
  except (KeyError,ValueError,IndexError):checks.append(False)
- checks.append(row['memguard']=='active')
+ if row['running']:checks.append(row['memguard']=='active')
  row['valid']=all(checks)
  if not row['valid']:row['errors'].append('Production identity mismatch')
  if row['running']:
@@ -80,8 +94,10 @@ def transition(policy,ds,executor,action):
  fd=os.open(HOLD,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
  with os.fdopen(fd,'w') as f:json.dump(record,f)
  def beat():
-  now=json.loads(HOLD.read_text());assert now.get('window')==identity;now['heartbeat']=ds.power.utc();atomic(HOLD,now)
- args=[str(Path(policy['repository'])/'bin/spark'),'--shape','tp4-ring','--cluster-config',policy['cluster_config'],'cluster',action]
+  now=json.loads(HOLD.read_text())
+  if now.get('window')!=identity:raise RuntimeError('Service lease changed')
+  now['heartbeat']=ds.power.utc();atomic(HOLD,now)
+ args=[str(Path(policy['repository'])/'bin/spark'),'--cluster-config',policy['cluster_config'],'cluster',action]
  if action=='start':args+=['--replace']
  def run(command,timeout):
   process=subprocess.Popen(command,cwd=policy['repository'],env=ds.power.ENV,start_new_session=True);begin=time.monotonic()
@@ -108,6 +124,8 @@ def transition(policy,ds,executor,action):
   plan=subprocess.run(args,cwd=policy['repository'],env=ds.power.ENV,capture_output=True,text=True,check=True,timeout=60)
   print(plan.stdout,flush=True)
   if 'live:' not in plan.stdout or (action=='start' and not any(x in plan.stdout for x in ('shape:   unchanged','shape:   new engine'))):raise RuntimeError('Production plan needs a different runtime shape')
+  if '--apply would refuse' in plan.stdout or (action=='start' and 'preflight: clean' not in plan.stdout.splitlines()):
+   raise RuntimeError('The coordinated command refused its preflight')
   if action=='start':
    for n in range(1,5):
     if executor.run(n,['/usr/bin/nvidia-smi','--query-compute-apps=pid','--format=csv,noheader,nounits'],timeout=10).strip():raise RuntimeError('GPU is not drained')
@@ -119,7 +137,7 @@ def transition(policy,ds,executor,action):
   if not mutating:released=True
   elif action=='start':
    try:
-    run([str(Path(policy['repository'])/'bin/spark'),'--shape','tp4-ring','--cluster-config',policy['cluster_config'],'cluster','stop','--apply'],210);final=observe(policy,executor);released=not final['running'] and not final['errors'] and not any(r.get('memguard')=='active' for r in final['nodes'].values())
+    run([str(Path(policy['repository'])/'bin/spark'),'--cluster-config',policy['cluster_config'],'cluster','stop','--apply'],210);final=observe(policy,executor);released=not final['running'] and not final['errors'] and not any(r.get('memguard')=='active' for r in final['nodes'].values())
    except Exception:released=False
   raise
  finally:

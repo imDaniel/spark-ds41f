@@ -1,0 +1,33 @@
+{
+  "gate": {
+    "tests/parser/engine/test_1214_byte_fallback.py": "Cover adjacent byte pieces at stripped stops",
+    "tests/parser/engine/test_deepseek_v41_token_provenance.py": "Keep literal and generated control tokens separate",
+    "tests/tokenizers_/test_1214_tool_roundtrip.py": "Round trip JSON types, tool identities and literal controls",
+    "tests/v1/core/test_1214_steering_cache.py": "Validate prefix namespaces and mutable request admission",
+    "packages/spark_ds41/tests/models/test_deepseek_v4_1_steering_consume.py": "Writer, draft zero, late admission and capture-case contracts",
+    "packages/spark_ds41/tests/models/test_deepseek_v4_1_steering_gpu.py": "Require real-device projection parity and replay",
+    "packages/spark_ds41/tests/models/test_deepseek_v4_1_steering_identity.py": "Checkpoint inventories and identity drift",
+    "packages/spark_ds41/tests/models/test_deepseek_v4_1_steering_profile.py": "Strict artifact and template checks",
+    "packages/spark_ds41/tests/models/test_deepseek_v4_1_steering_request.py": "OpenAI controls and startup restrictions",
+    "packages/spark_ds41/tests/models/test_deepseek_v4_1_steering_rows.py": "Mixed decode, prefill and padding",
+    "packages/spark_ds41/tests/models/test_deepseek_v4_1_steering_state.py": "Request lifetime and scale ownership",
+    "packages/spark_ds41/tests/v1/spec_decode/test_verify_and_finish_shard_guard.py": "Exercise early greedy termination including TP4",
+    "packages/spark_ds41/tests/kernels/attention/test_deepseek_v41_candidate_blocks.py": "Check 1214 block selection on SM12x",
+    "packages/spark_ds41/tests/test_cluster_features.py": "Typed runtime settings must coexist with Attention",
+    "packages/spark_ds41/tests/v1/core/test_ced_prefix_restore.py": "Prefix hits and missing pages",
+    "packages/spark_ds41/tests/v1/core/test_ced_prefix_window.py": "Prefix window boundary after decoder compaction",
+    "packages/spark_ds41/tests/v1/worker/test_prompt_score_positions.py": "Mixed row and score offsets"
+  },
+  "periodic": {
+    "tests/v1/engine/test_llm_engine.py": "General multi-model runner suite uses external OPT and tokenizer fixtures. Direct prebuilt request paths are mandatory in test_1214_steering_cache.py."
+  },
+  "tuned": {
+    "gate": {
+      "packages/spark_ds41/tests/v1/core/test_tp4_bounded_prefill.py": "Capped interleave, cache-hit adjustments and lifetime"
+    }
+  },
+  "retired": {
+    "packages/spark_ds41/tests/models/test_deepseek_v4_1_loop.py": "candidate-83 removed the loop endpoint and recurrent-depth adapter in dc8e44f4c0. Review the gate if this file returns.",
+    "packages/spark_ds41/tests/test_loop_endpoint.py": "candidate-83 removed the loop endpoint and recurrent-depth adapter in dc8e44f4c0. Review the gate if this file returns."
+  }
+}

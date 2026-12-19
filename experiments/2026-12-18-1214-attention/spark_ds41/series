@@ -1,0 +1,8 @@
+0500-greedy-verification.patch
+0501-attention-runtime.patch
+0502-attention-contracts.patch
+0506-structural-closer-contract.patch
+0507-burst-wire-contract.patch
+0509-prompt-logprobs-warmups.patch
+0510-tilelang-attention.patch
+0511-tilelang-control-tests.patch

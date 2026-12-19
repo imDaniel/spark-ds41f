@@ -1,4 +1,4 @@
-"""Each release's frozen recipe is what it qualified; production follows the site's releases.
+"""Each release's frozen recipe is what it qualified; the fork tracks the latest release.
 
 A promotion adds ``releases/<name>/`` (the recipe and its lock, never edited afterwards) and a
 baseline manifest naming them, the arm each shape qualified on, and any change made to the
@@ -6,6 +6,7 @@ recipe after the release. No test names a release: these checks read the manifes
 
 import gzip
 import hashlib
+import html
 import json
 import re
 import statistics
@@ -84,15 +85,16 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn(manifest["benchmark_reference"], references, name)
 
     def test_production_is_the_newest_release(self):
-        """Site production follows its own qualified release, independent of imported upstream releases."""
+        """Use the latest upstream runtime and source lock, deployed from the fork."""
         production = load("config/cluster.json")
         manifest = self.releases[production["promoted_baseline"]]
-        site_releases = {name: release for name, release in self.releases.items()
-                         if release.get("site_release") is True}
-        self.assertIn(production["promoted_baseline"], site_releases)
-        self.assertEqual(max(site_releases, key=lambda n: site_releases[n]["captured_at"]),
+        upstream = {name: release for name, release in self.releases.items()
+                    if not release.get("site_release")}
+        self.assertEqual(max(upstream, key=lambda name: upstream[name]["captured_at"]),
                          production["promoted_baseline"])
         frozen = load(manifest["recipe"])
+        frozen["deployment"].update(repository="https://github.com/imDaniel/spark-ds41f.git",
+                                    branch="homelab/main")
         for path in sorted((ROOT / "manifests/runtime-defaults").glob("*.json")):
             change = json.loads(path.read_text())
             self.assertIn(change["baseline"], self.releases)
@@ -126,24 +128,44 @@ class ReleaseTest(unittest.TestCase):
                 frozen["serve_args"].insert(after_index + 1, flag)
         self.assertEqual({k: v for k, v in production.items() if k != "upstreams_config"},
                          {k: v for k, v in frozen.items() if k != "upstreams_config"})
-        self.assertEqual(production["upstreams_config"], frozen["upstreams_config"])
+        self.assertNotIn("upstreams_config", production)
         self.assertEqual(load("upstreams.lock.json"), load(frozen["upstreams_config"]))
 
-    def test_imported_release_date_does_not_choose_site_production(self):
+    def test_local_archives_cannot_select_the_default_runtime(self):
         for release in self.releases.values():
-            if release.get("site_release") is not True:
+            if release.get("site_release"):
                 release["captured_at"] = "99991231T235959Z"
         self.test_production_is_the_newest_release()
 
-    def test_imported_arms_keep_the_upstream_recipe(self):
-        from spark_ds41f.config import IMPORTED_RECIPE_PROFILES
+    def test_historical_input_paths_never_redirect_the_current_recipe(self):
+        # These old inputs ask to unset a removed GLP field or provide obsolete
+        # variables. Reproduce their *original* setting only in this offline test.
+        # The active resolver must read exactly the requested base and reject an
+        # incompatible overlay. It must never silently select a different release.
+        from unittest.mock import patch
+        import spark_ds41f as config
 
-        for path in sorted(IMPORTED_RECIPE_PROFILES):
+        originals = {
+            "experiments/2026-11-03-site-tp4-1030-1017/candidate-arm-4k.json": "1030",
+            "experiments/2026-11-03-site-tp4-1030-1017/candidate-arm-64k.json": "1030",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp2-ring.json": "1120",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp2-socket.json": "1120",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp2-switched.json": "1120",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp3-switched.json": "1120",
+            "experiments/2026-11-20-pp2-tp2/pp2-tp4-switched.json": "1120",
+        }
+        for path, archived in originals.items():
             with self.subTest(profile=path):
                 arm = load(path)
-                base = self.spark.read_cluster("releases/spark-ds41f-1126/cluster.json",
+                base = self.spark.read_cluster(f"releases/spark-ds41f-{archived}/cluster.json",
                                                arm["extends"]["shape"])
-                self.assertEqual(self.spark.read_cluster(path), recipe.overlay(arm, base))
+                replay = recipe.overlay(arm, base)
+                self.assertEqual(replay["container"]["image"], f"spark-ds41f:{archived}")
+                with patch.object(config, "read_json", wraps=config.read_json) as opened:
+                    with self.assertRaisesRegex(SystemExit, "unsets glp|typed feature config conflicts"):
+                        config.read_cluster(path)
+                self.assertEqual({c.args[0] for c in opened.call_args_list},
+                                 {path, "config/cluster.json"})
 
     def test_each_release_follows_the_one_it_names(self):
         for name, manifest in self.releases.items():
@@ -195,14 +217,16 @@ class ReleaseTest(unittest.TestCase):
                           if manifest.get("site_release") is True}
         self.assertTrue(site_baselines)
         self.assertTrue(site_baselines.isdisjoint(row["stem"] for row in data["timeline"]))
+        self.assertFalse(any("-homelab-" in row["stem"] for row in data["timeline"]))
+        self.assertFalse(any("-homelab-" in row["path"] for row in data["benchmarks"]))
         for name in site_baselines:
             reference = load(self.releases[name]["benchmark_reference"])
             self.assertEqual(reference["baseline"], name)
             self.assertEqual(reference["schema"], "accepted-matched-performance-reference/1")
             self.assertNotIn(self.releases[name]["benchmark_reference"],
                              {row["path"] for row in data["benchmarks"]})
-        production = load("releases/spark-ds41f-1126/cluster.json")
-        upstreams_lock = load("releases/spark-ds41f-1126/upstreams.lock.json")
+        production = load("config/cluster.json")
+        upstreams_lock = load("upstreams.lock.json")
         self.assertEqual(data["promoted_baseline"], production["promoted_baseline"])
         self.assertEqual(
             [u["patch_count"] for u in data["upstreams"] if u["name"] == "vllm"],
@@ -214,17 +238,27 @@ class ReleaseTest(unittest.TestCase):
         )
         for s in data["shapes"]:
             if s["benchmark_reference"]:
+                steady_guard = float(s.get("steady_memguard_gib", 3.0))
                 self.assertIsNotNone(s["memory"], s["name"])
-                self.assertGreater(s["memory"]["head_min_available_gib"], 5.0, s["name"])
-                self.assertGreater(s["memory"]["worker_min_available_gib"], 5.0, s["name"])
-                self.assertGreater(s["memory"]["headroom_above_startup_guard_gib"], 0.0, s["name"])
+                self.assertGreater(s["memory"]["head_min_available_gib"], steady_guard + 1.0, s["name"])
+                self.assertGreater(s["memory"]["worker_min_available_gib"], steady_guard + 1.0, s["name"])
+                self.assertGreater(s["memory"]["headroom_above_steady_guard_gib"], 1.0, s["name"])
                 self.assertEqual(s["memory"]["max_swap_growth_gib"], 0.0, s["name"])
             else:
                 self.assertIsNone(s["memory"], s["name"])
+        # A pipeline-parallel shape says so, and its reference run is filed under it, not under
+        # the tensor-parallel shape that has the same Sparks and fabric.
+        for s in data["shapes"]:
+            self.assertEqual(s["pipeline_parallel_size"], 2 if s["name"].startswith("pp2-") else 1, s["name"])
+        by_path = {b["path"]: b for b in data["benchmarks"]}
+        for s in data["shapes"]:
+            if s["pipeline_parallel_size"] > 1 and s["benchmark_reference"]:
+                self.assertEqual(by_path[s["benchmark_reference"]]["shape"], s["name"])
+                self.assertEqual(by_path[s["benchmark_reference"]]["release"], s["qualified_release"])
         suite_dirs = sorted(
             p.name
             for p in (ROOT / "manifests/suites").iterdir()
-            if p.is_dir() and not p.name.endswith(("-single-stream", "-sampled"))
+            if p.is_dir() and not p.name.endswith(("-single-stream", "-sampled", "-c32"))
         )
         self.assertEqual([s["id"] for s in data["suites"]], suite_dirs)
 
@@ -236,6 +270,72 @@ class ReleaseTest(unittest.TestCase):
             self.assertTrue((site_dir / "data.json").is_file())
             site_data = json.loads((site_dir / "data.json").read_text())
             self.assertEqual(site_data["promoted_baseline"], production["promoted_baseline"])
+            # Every shape the page can select has its own address: its own link-preview card, then
+            # on to the page with the shape selected. A later variant of a layout has none.
+            linked = [s["name"] for s in render_docs.site_link_shapes(data)]
+            self.assertIn(production["default_shape"], linked)
+            self.assertNotIn("tp3-triangle-4k", linked)
+            self.assertEqual(
+                sorted(p.parent.name for p in site_dir.glob("*/index.html")),
+                sorted(linked + ["love"]),
+            )
+            # The community page is one card per post in site/love.json, newest first, each a link to
+            # the post holding its author, text, date and pictures; the pictures are addresses on X's
+            # picture host, never files here. The home page's carousel is the newest posts, without
+            # pictures, turned by love.js.
+            love_page = (site_dir / "love" / "index.html").read_text()
+            home_page = (site_dir / "index.html").read_text()
+            posts = render_docs.love_posts()
+            self.assertGreaterEqual(len(posts), render_docs.SITE_LOVE_FEATURED)
+            ids = [int(post["url"].rsplit("/", 1)[1]) for post in posts]
+            self.assertEqual(ids, sorted(ids, reverse=True))
+            self.assertEqual(re.findall(r'<a class="love-card" [^>]*data-post="(\d+)"', love_page), [str(i) for i in ids])
+            self.assertNotIn("__", love_page)
+            self.assertNotIn("__LOVE", home_page)
+            self.assertEqual(love_page, (ROOT / "docs/love/index.html").read_text())
+            self.assertEqual((site_dir / "love.js").read_text(), (ROOT / "site/love.js").read_text())
+            self.assertFalse((site_dir / "love" / "posts.json").exists())
+            self.assertEqual(home_page.count('<a class="love-card" '), render_docs.SITE_LOVE_FEATURED)
+            for n, post in enumerate(posts):
+                link = f'<a class="love-card" href="{post["url"]}" rel="noopener"'
+                self.assertEqual(love_page.count(link), 1, post["url"])
+                self.assertEqual(link in home_page, n < render_docs.SITE_LOVE_FEATURED, post["url"])
+                for picture in post.get("media", []):
+                    self.assertIn(html.escape(picture, quote=True), love_page)
+                    self.assertNotIn(html.escape(picture, quote=True), home_page)
+            for page in (love_page, home_page):
+                self.assertEqual(set(re.findall(r'<img src="(https://[^/"]+/)', page)), {"https://pbs.twimg.com/"})
+                self.assertNotIn("platform.twitter.com", page)
+            self.assertEqual(render_docs.love_date({"url": "https://x.com/m7jazin/status/2132584915002621971"}).isoformat(), "2026-12-14")
+            # What an author typed between backticks is code, between double asterisks bold; the rest is escaped.
+            self.assertEqual(
+                render_docs._love_text("a `b <c>` **d** `**e**`\n<f> & `g"),
+                "a <code>b &lt;c&gt;</code> <strong>d</strong> <code>**e**</code><br>&lt;f&gt; &amp; `g",
+            )
+            self.assertIn("<code>spark-ds41f</code>", love_page)
+            # Relative addresses, so the pages work at switchle.ss and under a project path alike.
+            self.assertNotIn('love.js"', love_page)
+            # Its link-preview image is its own card view (?card), photographed by scripts/render-og.
+            card = re.findall(r'content="(https://switchle\.ss/[^"]*\.png[^"]*)"', love_page)
+            self.assertEqual(len(card), 2)
+            self.assertRegex(card[0], r"^https://switchle\.ss/love/og\.png\?v=[0-9a-f]{10}$")
+            self.assertEqual(card[0], card[1])
+            self.assertIn('<div class="og-h">tokens<br>are <em>love</em></div>', love_page)
+            for name in ("og.png", "heart.png"):
+                self.assertEqual((site_dir / "love" / name).read_bytes(), (ROOT / "docs/love" / name).read_bytes())
+            self.assertIn('<script src="love.js" defer></script>', home_page)
+            self.assertIn('href="love/"', home_page)
+            for name in linked:
+                shape_page = (site_dir / name / "index.html").read_text()
+                self.assertNotIn("__", shape_page, name)
+                self.assertIn(f'<meta property="og:url" content="https://switchle.ss/{name}/">', shape_page)
+                self.assertRegex(
+                    shape_page,
+                    rf'<meta name="twitter:image" content="https://switchle\.ss/og/{name}\.png\?v=[0-9a-f]{{10}}">',
+                )
+                self.assertIn(f'location.replace("../?shape={name}" + location.hash)', shape_page)
+                # A crawler that followed a refresh would read the page's card, not the shape's.
+                self.assertNotIn("http-equiv", shape_page)
             html_text = (site_dir / "index.html").read_text()
             self.assertNotIn("__SPARK_RANGE__", html_text)
             self.assertIn("one to eight DGX Sparks", html_text)

@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:26:19 +0800
+Subject: [PATCH] Reject truncated DSML arguments on the text fallback path
+
+Upstream base: f07ca06331e194be6b7ef56504f38a0f258535ee + candidate-83
+Rationale: The token-aware parser rejects an incomplete last parameter while plain-text extraction silently returned a partial call.
+Quality impact: Keep partial streams and complete calls intact. Fail closed on final conversion without exposing argument data.
+Tests: Real 1214 structural closer suite and the native incomplete-argument regressions.
+Upstream status: Downstream counterpart to candidate-83 seam 0022.
+
+diff --git a/vllm/parser/deepseek_v41.py b/vllm/parser/deepseek_v41.py
+index 53727c9..b13b762 100644
+--- a/vllm/parser/deepseek_v41.py
++++ b/vllm/parser/deepseek_v41.py
+@@ -225,6 +225,17 @@ def _store(params: dict, name: str, is_str: str | None, value: str, partial: boo
+             params[name] = value
+ 
+ 
++def _reject_incomplete_parameter(offset: int) -> None:
++    # Report only an offset. Do not expose a tool's unfinished argument value.
++    from vllm.exceptions import GenerationError
++
++    raise GenerationError(
++        "Generated tool call has an incomplete DSML parameter "
++        f"at argument character {offset}. "
++        "Discard the incomplete call and retry the request."
++    )
++
++
+ def _structural_dsml_arg_converter(raw_args: str, partial: bool) -> str:
+     """Stock's text-path converter, with the structural rule for closers."""
+     params: dict[str, object] = {}
+@@ -236,15 +247,16 @@ def _structural_dsml_arg_converter(raw_args: str, partial: bool) -> str:
+         name, is_str = m.group(1), m.group(2)
+         found = _find_value_end(raw_args, m.end(), partial)
+         if found is None:
+-            if partial:
+-                value = raw_args[m.end() : _open_value_end(raw_args, m.end())]
+-                if is_str == "true":
+-                    params[name] = value
+-                else:
+-                    try:
+-                        params[name] = json.loads(value)
+-                    except (json.JSONDecodeError, ValueError):
+-                        pass
++            if not partial:
++                _reject_incomplete_parameter(m.start())
++            value = raw_args[m.end() : _open_value_end(raw_args, m.end())]
++            if is_str == "true":
++                params[name] = value
++            else:
++                try:
++                    params[name] = json.loads(value)
++                except (json.JSONDecodeError, ValueError):
++                    pass
+             break
+         vend, pos = found
+         _store(params, name, is_str, raw_args[m.end() : vend], partial=False)
+@@ -1060,13 +1072,7 @@ class DeepSeekV41Parser(DeepSeekV4Parser):
+             # Final conversion silently omits a head with no following
+             # boundary. Never authorize a call with that argument dropped.
+             if not partial and boundaries and boundaries[-1][2] is not None:
+-                from vllm.exceptions import GenerationError
+-
+-                raise GenerationError(
+-                    "Generated tool call has an incomplete DSML parameter "
+-                    f"at argument character {boundaries[-1][0]}. "
+-                    "Discard the incomplete call and retry the request."
+-                )
++                _reject_incomplete_parameter(boundaries[-1][0])
+             result = _args_from_boundaries(raw_args, partial, boundaries)
+         else:
+             result = _token_origin_args(raw_args, partial, spans or ())

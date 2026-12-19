@@ -34,7 +34,7 @@ cluster keeps working while results are read and the next spec is written. An em
 queue keeps the window held for the next spec; --idle-minutes M closes it after M idle
 minutes instead. Terminal lines for watchers:
 "QUEUE job <name> done|failed", "QUEUE idle", "QUEUE closed". A "sync" job moves the node
-checkouts to origin/main between jobs, so newly published arms can join an open window.
+checkouts to the configured deployment branch between jobs, so newly published arms can join an open window.
 
 A run spec is JSON: {"experiment": "experiments/<dir>", "run": "rec6", "jobs": [...]} with
 jobs of kind "measure" (arms booted in turn and measured; profile "lean" or "full";
@@ -89,7 +89,7 @@ REQUEST = Path.home() / "spark-request.json"
 LEGACY_HOLD = Path.home() / "spark3-hold.json"
 LEGACY_REQUEST = Path.home() / "spark3-request.json"
 HOLDER_PREFIX = "spark-lab"
-# The image's source trees (vLLM, B12X) live under its candidate root: /opt/spark-ds41f/candidate
+# The image's source trees (vLLM) live under its candidate root: /opt/spark-ds41f/candidate
 # from the release after spark-ds41f-1022, /opt/spark3/candidate in the images before it.
 SOURCE_ROOTS = ("/opt/spark-ds41f/candidate", "/opt/spark3/candidate")
 DEFAULT_MINUTES = 0  # no time cap: a window ends when its work is done or it is asked for
@@ -130,7 +130,7 @@ PROFILES = {
 _DETERMINISM = "scripts/sonar_determinism.py"
 PROFILES["release"] = {
     "bench_args": ["--suites", "quality,decode,prefill", "--min-samples", "5", "--max-samples", "10",
-                   "--precision", "2", "--concurrency", "1,2,4,8,16", "--decode-cases", "prose,code",
+                   "--precision", "2", "--concurrency", "1,2,4,8,16,32", "--decode-cases", "prose,code",
                    "--prefill-text", "source", "--prefill-sizes", "1024,32768,131072,262144,524288,1000000",
                    "--prefill-repeats", "3", "--compare", "none"],
     "extras": [(_DETERMINISM, ["--tokens", "192", "--long-lines", "700", "--wide"], "determinism"),
@@ -138,7 +138,7 @@ PROFILES["release"] = {
                # One stream: twelve prompts one at a time (distinct_streams.py --streams 1 is one prompt).
                ("scripts/sonar_single.py", ["--tokens", "256", "--prompts", "12"], "c1-distinct"),
                *[("scripts/distinct_streams.py", ["--streams", str(n), "--samples", str(s), "--tokens", "256"],
-                  f"c{n}-distinct") for n, s in ((4, 3), (8, 4), (16, 4))],
+                  f"c{n}-distinct") for n, s in ((4, 3), (8, 4), (16, 4), (32, 4))],
                ("scripts/sonar_ttft.py", ["--reps", "3"], "ttft"),
                ("scripts/sonar_mixed.py", ["--rounds", "3"], "mixed")],
     "table": "scripts/release_table.py",
@@ -146,9 +146,10 @@ PROFILES["release"] = {
 # TP3's recipe limits: eight streams, 1M context (sizes below max-model-len - 64).
 PROFILES["release-tp3"] = {
     **PROFILES["release"],
-    "bench_args": [{"1,2,4,8,16": "1,2,4,8"}.get(a, a)
+    "bench_args": [{"1,2,4,8,16,32": "1,2,4,8"}.get(a, a)
                    for a in PROFILES["release"]["bench_args"]],
-    "extras": [extra for extra in PROFILES["release"]["extras"] if extra[2] != "c16-distinct"],
+    "extras": [extra for extra in PROFILES["release"]["extras"]
+               if extra[2] not in ("c16-distinct", "c32-distinct")],
 }
 BENCH_BASE = ["--compare", "none", "--suites", "decode,prefill",
               "--decode-cases", "prose,json-nothink", "--concurrency", "1", "--prefill-text", "source"]
@@ -287,6 +288,22 @@ def new_hold(minutes: int, note: str, at: float | None = None) -> dict:
     }
 
 
+def check_restore_target(relative: str) -> str:
+    """Reject a retired site recovery target before a window can stop anything."""
+    spark.require_current_deployment({}, relative)
+    if relative == spark.DEFAULT_CLUSTER_CONFIG:
+        settings = spark.read_json(relative)
+    elif (spark.ROOT / relative).is_file():
+        settings = spark.read_cluster(relative)
+    else:
+        return relative  # The ordinary configuration check handles missing inputs.
+    spark.require_current_deployment(settings, relative)
+    lock = settings.get("upstreams_config") or "upstreams.lock.json"
+    spark.repository_config_path(lock)
+    spark.require_current_deployment(spark.read_json(lock), lock)
+    return relative
+
+
 def resolve_production(explicit: str | None, hold: dict | None) -> str:
     """The profile to restore: our open window's record, else --production-config, else the default.
 
@@ -301,7 +318,7 @@ def resolve_production(explicit: str | None, hold: dict | None) -> str:
     if recorded and explicit and canonical(explicit) != canonical(recorded):
         raise SystemExit(f"window {hold.get('window')} restores {recorded}; "
                          f"--production-config {explicit} differs")
-    return canonical(recorded or explicit or spark.DEFAULT_CLUSTER_CONFIG)
+    return check_restore_target(canonical(recorded or explicit or spark.DEFAULT_CLUSTER_CONFIG))
 
 
 def heartbeat_age(hold: dict, at: float | None = None) -> float:
@@ -525,7 +542,7 @@ def describe_boot_probe(config: str, probe: dict) -> str | None:
 
 
 def boot_problem(cluster: dict) -> str | None:
-    if not cluster["deployment"]["launch_enabled"]:
+    if spark.retired_deployment(cluster) or not cluster["deployment"]["launch_enabled"]:
         return "this cluster configuration is not authorized for launch"
     return None
 
@@ -943,6 +960,7 @@ class Telemetry:
 
 
 def restore_production(dry: bool = False) -> bool:
+    check_restore_target(PRODUCTION_CONFIG)
     if GPU_CLOCKS_MARKER.exists():
         log("resetting the GPU clocks a lab job locked")
         if not dry:
@@ -1981,9 +1999,14 @@ def profile_costs(step: dict) -> None:
 
 
 def sync_checkouts() -> bool:
-    """Move every node's checkout to origin/main (between jobs: nothing runs from them)."""
-    subprocess.run(["git", "-C", str(ROOT), "fetch", "-q", "origin"], check=False)
-    moved = subprocess.run(["git", "-C", str(ROOT), "checkout", "-q", "--detach", production_ref()])
+    """Move every node's checkout to the deployment branch (between jobs: nothing runs from them)."""
+    fetched = subprocess.run(["git", "-C", str(ROOT), "fetch", "-q", "origin"], check=False)
+    if fetched.returncode:
+        log("sync refused: cannot refresh the production branch")
+        return False
+    revision = spark.repository_revision(production_ref())
+    spark.verify_deployment_revision(revision, PRODUCTION_CONFIG)
+    moved = subprocess.run(["git", "-C", str(ROOT), "checkout", "-q", "--detach", revision])
     if moved.returncode:
         return False
     head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], text=True,
@@ -2676,7 +2699,7 @@ def image_source_root(image: str) -> str:
 
 
 def bundle_command(bundle: Path, candidate: dict, out: Path) -> list[str]:
-    """docker run for one kernel-lab bundle: overlay/{vllm,b12x}/... mounted at the image's candidate
+    """docker run for one kernel-lab bundle: overlay/vllm/... mounted at the image's candidate
     tree (``source_root``, else the image's own). A relative ``workdir`` is under that root."""
     image = candidate["image"]
     root = candidate.get("source_root") or image_source_root(image)
@@ -2692,13 +2715,13 @@ def bundle_command(bundle: Path, candidate: dict, out: Path) -> list[str]:
         for path in sorted(p for p in overlay.rglob("*") if p.is_file()):
             relative = path.relative_to(overlay)
             package = relative.parts[0]
-            if package not in ("vllm", "b12x"):
+            if package != "vllm":
                 continue
             command += ["-v", f"{path}:{root}/{package}/{package}/{Path(*relative.parts[1:])}:ro"]
     for source, destination in bundle_mounts(bundle, candidate):
         command += ["-v", f"{source}:{destination}:ro"]
     command += ["-v", f"{compile_cache(candidate)}:/c"]
-    command += ["-w", str(Path(root) / candidate.get("workdir", "b12x")), "--entrypoint", "python3", image,
+    command += ["-w", str(Path(root) / candidate.get("workdir", "vllm")), "--entrypoint", "python3", image,
                 *candidate["argv"]]
     return command
 

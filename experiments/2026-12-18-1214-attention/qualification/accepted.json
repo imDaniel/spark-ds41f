@@ -1,0 +1,33 @@
+{
+  "status": "passed",
+  "variant": "tuned",
+  "recipe": "prefill",
+  "baseline": "2026-12-14-spark-ds41f-1214",
+  "profile_sha256": "83ff3364c8f9fdbeb0064339fc6048bc0c91d781e4fb3af80f2e48a82bf0880f",
+  "image": "ds41f-1214-attention:ea6fc59f0c-067d850788",
+  "expected_labels": {
+    "local.spark-ds41f.vllm.tree": "ea6fc59f0cadbf6709c91eb85a98cc72d3f542f9",
+    "local.spark-ds41f.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217",
+    "local.spark-ds41f.tilelang.tree": "272ad5cae8234df9ceaacb93f93c8fb575510c34",
+    "local.spark-ds41f.sparknet.tree": "515b443891a95eed8dad98b58ec87005c45ecd34",
+    "local.spark-ds41f.spark_ds41.tree": "067d850788908212ce800c32a8c007d4abdda9ce0d70a6f1918d7e276f5eddae"
+  },
+  "image_id": "sha256:0b246baf8a3bdc888e0d8e3a0860139657fce8c79790d9905a8e061e9b490481",
+  "evidence_sha256": {
+    "native.json": "ef6bd0eb769bf9bae15a855eb7d31a39d889e437b0ec043a51d3313ae3bae13f",
+    "comparison.json": "c34c9c156b164cb469c8df263b35a136b23eb240b2dac36004dd62385572db94",
+    "hardware.json": "786d4e96b12b4a9143e7b33055cfcd62b967f95f4c84424a8d81895c6e376c26"
+  },
+  "recipe_sha256": "c72f4730cac480e2d193ac91f64ecc1d423ec345e47634d068a5c7e6177864b1",
+  "recipe_digests": {
+    "config/attention-1214.json": "c72f4730cac480e2d193ac91f64ecc1d423ec345e47634d068a5c7e6177864b1",
+    "config/cluster.json": "e3f3bccec0756ea550300efd9ed9e64a44aca4e6f2f436cbf799fc3e85227b6d",
+    "experiments/2026-12-18-1214-attention/cluster.json": "b18dfc1bc3c6600fdfb844f8dcd38bcbf9462e97e3f55c281196c082d774c056",
+    "experiments/2026-12-18-1214-attention/qualification/kernel.json": "f0f31809435d98b4fb422169f48197afb330feaad291103b252dd43fd08471cd",
+    "experiments/2026-12-18-1214-attention/qualification/prefill.json": "272ffe5ab98ed1eb8ab0a3006ecf13c9ccc957d75255fda4ac9d8ebe2a16c3d9",
+    "experiments/2026-12-18-1214-attention/qualification/reference.json": "3d96a080b2a867d5705648b75aac155de163fc35aebf9def3fb448f6267444c9",
+    "experiments/2026-12-18-1214-attention/upstreams-prefill.lock.json": "b21e9fb31aab32f47b27994ae61af4fd8a8c5ef26b9fff6c1db938d292ea20d1",
+    "releases/spark-ds41f-1214/cluster.json": "8a8496c5e73cb17e834ce89304b58a53077f4869f29d9479ae5156bdb24ad81f",
+    "upstreams.lock.json": "0eb508087da25c2749cd4a824b2558497646a5bcd24a699027418c65f23ca4a3"
+  }
+}

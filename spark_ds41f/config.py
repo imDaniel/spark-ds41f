@@ -27,7 +27,7 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +38,12 @@ import kernel_backend
 import kernel_readiness
 import topology
 import recipe as cluster_recipe
+
+from . import release_guard
+from .release_guard import (
+    CURRENT_RELEASE, RETIRED_VLLM_TREES, require_current_deployment,
+    retired_deployment, retired_image_labels,
+)
 
 def read_json(relative: str) -> dict:
     path = ROOT / relative
@@ -189,6 +195,7 @@ def configuration(
         cluster["deployment"]["launch_enabled"] = launch_enabled
         if branch is not None:
             cluster["deployment"]["branch"] = branch
+    cluster = cluster_recipe.with_site_settings(cluster, cluster_recipe.site_settings(ROOT))
     if "host" in cluster:
         cluster["host"]["home"] = node_home(cluster["host"].get("home"), nodes.get("ssh_user"))
     if (is_recipe_config or (is_overlay_config and not overlay_sets_master)) and cluster.get("distributed", {}).get("master_addr") == "10.0.1.71":
@@ -198,47 +205,12 @@ def configuration(
     return cluster, nodes, json.loads(upstreams_path.read_text(encoding="utf-8"))
 
 
-# Imported arms retain the upstream recipe they resolved against at integration.
-# The site root advances independently; keep the published arm files unchanged.
-IMPORTED_RECIPE_PROFILES = frozenset([
-    'experiments/2026-10-25-agentx/production-agentx.json',
-    'experiments/2026-10-25-final-names/loader/b12x-tp3.json',
-    'experiments/2026-10-25-final-names/loader/b12x-tp4.json',
-    'experiments/2026-10-25-final-names/loader/direct-tp3.json',
-    'experiments/2026-10-25-final-names/loader/direct-tp4.json',
-    'experiments/2026-10-25-final-names/loader/safetensors-tp3.json',
-    'experiments/2026-10-25-final-names/loader/safetensors-tp4.json',
-    'experiments/2026-10-26-c1-100tps/arm-1025.json',
-    'experiments/2026-10-26-cluster-program/arm-1025.json',
-    'experiments/2026-10-26-spark-ds41f-candidate/candidate-74/tp3-1126-dev.json',
-    'experiments/2026-10-26-suffix-drafter/arm-1025.json',
-    'experiments/2026-10-27-no-flashinfer-kernels/1025-tp4.json',
-    'experiments/2026-10-31-glp-specv3-fold-steering/glp27-tp3.json',
-    'experiments/2026-10-31-glp-specv3-fold-steering/glp27-tp4.json',
-    'experiments/2026-11-01-direct-exchange-switched/candidate-36/runs/c36-direct-1/arm.json',
-    'experiments/2026-11-01-direct-exchange-switched/candidate-36/runs/c36-direct-2/arm.json',
-    'experiments/2026-11-01-switched-nccl-profile/tp4-switched.json',
-    'experiments/2026-11-03-site-tp4-1030-1017/candidate-arm-4k.json',
-    'experiments/2026-11-03-site-tp4-1030-1017/candidate-arm-64k.json',
-    'experiments/2026-11-04-clustered-indexer/serving/restore.json',
-    'experiments/2026-11-06-ced-local-projection/sp567-image.json',
-    'experiments/2026-11-20-pp2-tp2/pp2-tp2-ring.json',
-    'experiments/2026-11-20-pp2-tp2/pp2-tp2-socket.json',
-    'experiments/2026-11-20-pp2-tp2/pp2-tp2-switched.json',
-    'experiments/2026-11-20-pp2-tp2/pp2-tp3-switched.json',
-    'experiments/2026-11-20-pp2-tp2/pp2-tp4-switched.json',
-    'experiments/2026-11-23-decode-rope-empty-index-slice/tp8-switched-fix.json',
-])
-
-
 def read_cluster(relative: str, shape: str | None = None) -> dict:
     """A cluster configuration file as concrete settings: a recipe resolves to
     ``shape``, else to the site's; an arm overlay resolves its base first."""
     cluster = read_json(relative)
     if cluster_recipe.is_overlay(cluster):
         base = cluster["extends"]
-        if base["config"] == "config/cluster.json" and relative in IMPORTED_RECIPE_PROFILES:
-            base = {**base, "config": "releases/spark-ds41f-1126/cluster.json"}
         if cluster_recipe.is_recipe(read_json(base["config"])) and not base.get("shape"):
             raise SystemExit(f"{relative} extends the recipe {base['config']}: name its shape, an arm must not "
                              "follow the site's cabling")
@@ -417,24 +389,37 @@ def cpu_capacities(text: str) -> dict[int, int]:
     return out
 
 
-def cpuset_problems(node_name: str, configured: str | None, live: str, capacities: dict[int, int]) -> list[str]:
-    """A pinned profile must run pinned, on exactly the node's fast cores."""
+def cpuset_problems(
+    node_name: str,
+    configured: str | None,
+    live: str,
+    capacities: dict[int, int],
+    extra_cpus: str | None = None,
+) -> list[str]:
+    """A pinned profile must run pinned on the node's fast cores (plus any
+    explicitly configured NCCL proxy efficiency cores)."""
     if configured is None:
         return []
     problems = []
     if cpu_list(live) != cpu_list(configured):
         problems.append(f"{node_name}: container runs on CPUs {live or 'all'}, the profile pins {configured}")
     fast = fast_cpus(capacities)
-    if fast and cpu_list(configured) != fast:
-        problems.append(f"{node_name}: --cpuset-cpus={configured} is not this node's fast cores "
-                        f"({','.join(map(str, sorted(fast)))})")
+    expected = fast | cpu_list(extra_cpus) if (fast and extra_cpus) else fast
+    if expected and cpu_list(configured) != expected:
+        label = "fast + proxy cores" if extra_cpus else "fast cores"
+        problems.append(f"{node_name}: --cpuset-cpus={configured} is not this node's {label} "
+                        f"({','.join(map(str, sorted(expected)))})")
     return problems
 
 
 def rendered_docker_command(cluster: dict, node: dict) -> list[str]:
     container = cluster["container"]
     command = ["docker", "run", "-d", "--name", container["name"]]
-    command.extend(container["docker_run_args"])
+    for argument in container["docker_run_args"]:
+        prefix = "--security-opt=seccomp="
+        if argument.startswith(prefix + "{checkout}/"):
+            argument = prefix + host_path(cluster, argument[len(prefix):])
+        command.append(argument)
     for key, value in sorted(expected_environment(cluster, node).items()):
         command.extend(["--env", f"{key}={value}"])
     for bind in expected_binds(cluster):
@@ -456,7 +441,10 @@ def transfer_target(nodes: dict, node: dict) -> str:
     return f"{node.get('management_ssh_user', nodes['ssh_user'])}@{host}"
 
 
-SSH_CONTROL_DIR = Path(tempfile.gettempdir()) / f"spark-ssh-{os.getuid()}"
+_TMP_BASE = Path(tempfile.gettempdir())
+if len(str(_TMP_BASE)) > 24 and Path("/tmp").is_dir():
+    _TMP_BASE = Path("/tmp")
+SSH_CONTROL_DIR = _TMP_BASE / f"spark-ssh-{os.getuid()}"
 
 
 def ssh_options() -> list[str]:
@@ -719,6 +707,88 @@ def node_glp_problems(cluster: dict, nodes: dict, node: dict) -> list[str]:
                 f"{cluster['glp']['sha256']}; remove it and {fix}"]
     # Every rank holds the same image and file, so the head's reader speaks for all.
     return glp_reader_problems(cluster, nodes, node, path) if node.get("head") else []
+
+
+_NODE_MODEL_CHECK = """
+import json, os, sys
+root = sys.argv[1]
+if not os.path.isdir(root):
+    print(json.dumps({"missing": root})); raise SystemExit(0)
+names = sorted(os.listdir(root))
+full = lambda n: os.path.join(root, n)
+dangling = [n for n in names if os.path.islink(full(n)) and not os.path.exists(full(n))]
+shards = [n for n in names if n.endswith(".safetensors") and os.path.isfile(full(n)) and os.path.getsize(full(n)) > 0]
+listed = []
+if os.path.isfile(full("model.safetensors.index.json")):
+    with open(full("model.safetensors.index.json"), encoding="utf-8") as handle:
+        listed = sorted(set(json.load(handle).get("weight_map", {}).values()))
+print(json.dumps({"config": os.path.isfile(full("config.json")), "shards": len(shards),
+                  "dangling": dangling, "absent": [n for n in listed if n not in shards]}))
+"""
+
+
+def _some(names: list[str]) -> str:
+    return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+
+
+def node_model_problems(cluster: dict, nodes: dict, node: dict) -> list[str]:
+    """The selected model's snapshot on one node: present, with its config and every weight
+    shard. It reads names and sizes only and hashes nothing, so it costs a directory
+    listing; a download cut short or an older revision shows here, not at the start."""
+    if "models" not in cluster:
+        return []
+    path = host_path(cluster, cluster_recipe.model_snapshot(cluster))
+    result = run_ssh(nodes, node, "python3", "-c", _NODE_MODEL_CHECK, path)
+    if result.returncode == 255:
+        return [f"{node['name']}: cannot check the model snapshot: {result.stderr.strip()}"]
+    download = cluster_recipe.model_download(cluster)
+    fix = (f"run `{download}` on the node" if download else f"copy the snapshot to {path}") + " (docs/setup.md, Model)"
+    try:
+        report = json.loads(result.stdout.strip())
+    except ValueError:
+        return [f"{node['name']}: cannot inspect the model snapshot at {path}: "
+                f"{result.stderr.strip() or result.stdout.strip()}"]
+    if "missing" in report:
+        return [f"{node['name']}: the model snapshot is missing: {path}; {fix}"]
+    problems = []
+    if not report.get("config"):
+        problems.append(f"{node['name']}: the model snapshot {path} has no config.json; {fix}")
+    if report.get("dangling"):
+        problems.append(f"{node['name']}: the model snapshot {path} links to files the cache does not hold "
+                        f"({_some(report['dangling'])}); {fix}")
+    if report.get("absent"):
+        problems.append(f"{node['name']}: the model snapshot {path} lacks weight shards its index lists "
+                        f"({_some(report['absent'])}); {fix}")
+    elif not report.get("shards"):
+        problems.append(f"{node['name']}: the model snapshot {path} holds no weight files; {fix}")
+    return problems
+
+
+def verify_deployment_revision(revision: str, relative: str, *, tracked: bool = True,
+                               reader: Callable[[str], str | None] | None = None) -> None:
+    """Read untrusted revision data without checking it out or executing any of its code."""
+    def read(path: str) -> dict:
+        repository_config_path(path)
+        try:
+            if reader is None:
+                raw = subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=ROOT,
+                                              stderr=subprocess.PIPE, text=True)
+            else:
+                raw = reader(path)
+                if raw is None:
+                    raise ValueError
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
+        except (subprocess.CalledProcessError, ValueError):
+            raise SystemExit(f"Cannot verify {path} at {revision}. Keep the current checkout.") from None
+
+    def local(path: str) -> dict:
+        repository_config_path(path)
+        return read_json(path)
+
+    release_guard.verify_inputs(revision, DEFAULT_CLUSTER_CONFIG, relative, read, None if tracked else local)
 
 
 def repository_revision(revision: str = "HEAD") -> str:

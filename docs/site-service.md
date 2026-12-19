@@ -1,44 +1,64 @@
 # Site service controls
 
-The site selects the qualified 1126 Attention maintenance release from PR #60.
-The four-rank backend and ordered shutdown program target the production
-container `ds41f-1126-attention-fixes` in
-`/srv/ai-cluster/runtimes/1126-attention-fixes/source/spark-ds41f`.
-The display name is `DeepSeek v4.1 Flash 1017`. Existing clients retain the
-service and launcher identities `deepseek-1017-attention-1022` and `deepseek-1022`.
-[Site baseline](../manifests/baselines/2026-11-28-homelab-1126-attention-fixes-rc3.json) ·
-[Qualification results](../experiments/2026-11-28-pr60-tp4/RESULTS.md)
+The default [recipe](../config/cluster.json) runs upstream **spark-ds41f-1214**.
+The optional [Attention service](../config/attention-1214.json) selects a
+four-rank overlay of that release. It uses the official 1214 tensors, a read-only
+ressl 1214 profile, separate caches and a loopback API. The service ID is
+`deepseek-1214-attention` and the container is `ds41f-1214-attention`.
+The [qualification results](../experiments/2026-12-18-1214-attention/RESULTS.md)
+identify the selected variant. The [source and profile notes](../experiments/2026-12-18-1214-attention/README.md)
+describe how to build it. The fixed profile remains separate from the default.
 
-`host/site/render_controls.py` renders host policy from a clean published
-checkout and a snapshot of the installed controls. The policies pin the
-deployment revision, CLI source hashes, frozen lock, node map, read-only
-profile, image, complete rank commands, environment and mounts. Installation
-preserves unrelated services and launcher registrations. The backend probe
-uses the fixed admin identity for the coordinator and cluster SSH access.
+## Before any change
 
-For this promotion, acquire the global window and synchronize the new checkout
-on all four nodes while the previous service is running. Verify the image,
-profile and merged revision on every node before draining ingress. Stop the
-previous four-rank group and start the new group with `config/cluster.json`. Use
-the journaled host-control installation and validate the running image, model
-and profile, four active memory guards and scheduler readiness. After reopening
-ingress, verify one real completion each on `group/deepseek-v4.1-flash-sec-1.1`
-and `group/deepseek-v4.1-flash-sec-4.0` through the existing gateway route.
-The existing two-start benchmark is the performance reference for this release.
-The activation and gateway receipts belong in `/srv/ai-cluster/operations/pr60-tp4-promotion/0086dc06-c4b9-4da5-9a4e-a9bc32903ed6`.
+1. Identify the actual supervisor, service owner and original command on each
+   rank. Preserve the current **1214** image ID, model revision, profile digest,
+   node map, parent recipes, launch arguments and rollback command. Check the
+   management path and fabric routes. Use a single maintenance window.
+2. Inspect `bin/spark --cluster-config config/attention-1214.json doctor` and
+   the plan from `bin/spark --cluster-config config/attention-1214.json cluster start`.
+   Verify the [accepted image and recipe](../experiments/2026-12-18-1214-attention/qualification/accepted.json)
+   against the intended target before applying the plan.
+3. A historical checkout or a different model needs a separate migration.
+   Stage the verified 1214 checkout and assets while the older service is
+   untouched. Keep the previous checkout for evidence. Check ownership,
+   names, ports and restart policies before stopping the old group. A retired
+   profile can still be inspected or stopped explicitly. It cannot serve as
+   the recovery target of a launch, lab window or checkout sync.
 
-The previous formal 1126 runtime at
-`/srv/ai-cluster/runtimes/1126-attention/source/spark-ds41f`, commit
-`63b0c0d31e4378888951295325179211d00cbde6`, uses its own container, cache
-and read-only profile. Recover that complete group and its saved controls if
-cutover validation fails. The frozen recipe at
-`releases/homelab-1126-attention/` records its build and configuration.
-The historical 1022 source remains at `archive/1022-attention-20261128`
-(`3e5eb7693f4b83c6232448270615e61e8e5520b2`).
+## Optional fixed host controls
 
-The owner's 2026-10-24 decision retired the older physical r6x deployment and
-node-local configuration. Its published baseline, raw evidence and
-`archive/r6x-attention-steering-20261023` (`223a3bb3498d12f470e876db3b9e1f5bdc8772b6`)
-remain available for a reviewed future rebuild. No r6x rebuild is claimed here.
-Model weights, direction sources, active caches and unrelated applications are
-preserved; no broad Docker prune or manual layer deletion is part of adoption.
+These files support sites already using the fixed service registry. They are
+not required for a systemd-managed deployment. Cloning this repository, running
+tests and rendering files do not install the controls.
+
+`host/site/render_controls.py` uses a clean published checkout, a snapshot of
+the host registry and the matching TP4 receipt. It checks every inherited
+recipe, the locks, kernel policy, image identity and profile. The rendered
+policy pins the source revision, CLI inputs, node map, four rank commands,
+environment and mounts. It rejects retired DeepSeek registrations and ambiguous
+launcher mappings. A preview from a stock 1214 entry requires separate review
+before adoption. The installer accepts only an existing fixed 1214 Attention
+registration, with no retirement or deletion step.
+
+For an authorized update, use a single window UUID and the `prepare`, `install`
+and, if needed, `rollback` actions of `host/site/install_controls.py`. Render the
+captured `controls-input` into a new `controls-rendered` directory inside that
+window. Review its manifest before installation. Recovery requires an intact
+backup of the same 1214 service, a matching journal and unchanged host inputs.
+It never runs an installer from an archived experiment.
+
+## Verify or recover
+
+Check all four ranks, model identity, memory guards and scheduler readiness.
+Verify an authenticated ordinary completion, a steered request and a second
+ordinary completion before reopening ingress. Keep site receipts and raw logs
+outside Git.
+
+A replacement inspects the existing containers on every rank before disarming
+the guards. An unverified model, image, mount or inconsistent group blocks
+replacement. A failed start restores previously running containers by their
+inspected IDs. Stopped containers stay stopped. When a host uses a separate
+supervisor, restore its recorded 1214 configuration as one group and verify the
+API again. If no verified 1214 recovery target is available, keep the window
+open and investigate.

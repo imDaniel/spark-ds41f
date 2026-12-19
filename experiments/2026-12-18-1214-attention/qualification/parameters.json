@@ -1,0 +1,41 @@
+{
+  "extends": {
+    "config": "experiments/2026-12-18-1214-attention/qualification/reference.json"
+  },
+  "set": {
+    "speculative": {
+      "num_speculative_tokens": 4,
+      "adaptive_verification_row_cost": 0.045
+    },
+    "l2_prefetch": {
+      "wo_mb": 18,
+      "ffn_mb": 20,
+      "next_mb": 20,
+      "grid": 2
+    },
+    "scheduler": {
+      "idle_burst_coalesce_ms": 40,
+      "late_admission_layer": 30
+    },
+    "container": {
+      "mounts": [
+        [
+          "{home}/.local/share/spark-ds41f/1214/models/1589ebaad349c28fa53ee02584ff0b48c1728522",
+          "/models",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/attention-1214-parameters",
+          "/cache",
+          "rw"
+        ],
+        [
+          "{home}/.local/share/spark-ds41f/1214/profiles",
+          "/profiles",
+          "ro"
+        ]
+      ]
+    }
+  },
+  "notes": "Keep the reference image and its upstream WO-A arithmetic. Vary only the draft, L2 and scheduler settings with a separate cache."
+}

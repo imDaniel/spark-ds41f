@@ -1,0 +1,11 @@
+# Keep private inputs and local products outside this experiment.
+*.pt
+*.pth
+*.safetensors
+*.gguf
+*.f32
+*.cubin
+*.whl
+inputs/
+profiles/
+model-file-hashes.json

@@ -392,6 +392,7 @@ class SyncProfileTest(unittest.TestCase):
                 mock.patch.object(spark, "require_local_deployment_state", return_value="abc"), \
                 mock.patch.object(spark, "checked"), \
                 mock.patch.object(spark.subprocess, "run", return_value=published), \
+                mock.patch.object(spark, "verify_deployment_revision"), \
                 mock.patch.object(spark, "profile_committed", return_value=False), \
                 mock.patch.object(spark, "remote_repository_state", return_value=("old", "https://example.com/r", "")), \
                 mock.patch.object(spark, "run_ssh", side_effect=run_ssh), \
@@ -416,6 +417,7 @@ class UnqualifiedShapeTest(unittest.TestCase):
         with mock.patch.object(spark, "configuration", return_value=(cluster, NODES3, {})), \
                 mock.patch.object(spark, "expected_command", return_value=TP3), \
                 mock.patch.object(spark, "live_engine", return_value=None), \
+                mock.patch.object(spark, "replacement_inventory", return_value={}), \
                 mock.patch.object(spark, "run_ssh", side_effect=no_ssh), \
                 mock.patch.object(spark, "without_missing_glp",
                                   side_effect=AssertionError("preflight reached")), \
@@ -445,7 +447,7 @@ class UnqualifiedShapeTest(unittest.TestCase):
         self.assertEqual(self.start(stripped, unqualified_shape=True), "preflight reached")
 
         for shape in ("tp4-ring", "tp3-triangle", "tp3-triangle-4k"):
-            qualified = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1126/cluster.json"), shape)
+            qualified = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), shape)
             self.assertEqual(self.start(qualified), "preflight reached", shape)
         # The frozen r6n recipe still starts the ring it was released on.
         frozen = spark.cluster_recipe.resolve(spark.read_json("experiments/2026-10-16-r6s/r6n/cluster.json"), "tp4-ring")
@@ -477,13 +479,29 @@ class BuddyDefragmentationBeforeLaunchTest(unittest.TestCase):
                     "-n",
                     "sh",
                     "-c",
-                    "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory; "
+                    "sync; echo 3 > /proc/sys/vm/drop_caches; "
+                    "if [ -w /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages ]; then "
+                    "hp2m=$(awk '/^MemFree:/{v=int(($2-4194304)/2048); if (v>0) print v}' /proc/meminfo 2>/dev/null); "
+                    "if [ -n \"$hp2m\" ] && [ \"$hp2m\" -gt 0 ] 2>/dev/null; then "
+                    "echo \"$hp2m\" > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages 2>/dev/null || true; "
+                    "echo 0 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages 2>/dev/null || true; "
+                    "fi; fi; "
+                    "echo 1 > /proc/sys/vm/compact_memory; "
                     "if [ -w /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages ]; then "
                     "for _pass in 1 2; do "
-                    "o13=$(awk '/Node 0, zone[[:space:]]+Normal/{print $NF}' /proc/buddyinfo 2>/dev/null); "
-                    "if [ -n \"$o13\" ] && [ \"$o13\" -gt 0 ] 2>/dev/null; then "
-                    "echo \"$o13\" > /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages 2>/dev/null || true; "
+                    "hp512=$(awk '/^MemFree:/{v=int(($2-4194304)/524288); if (v>0) print v}' /proc/meminfo 2>/dev/null); "
+                    "if [ -n \"$hp512\" ] && [ \"$hp512\" -gt 0 ] 2>/dev/null; then "
+                    "echo \"$hp512\" > /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages 2>/dev/null || true; "
                     "echo 0 > /sys/kernel/mm/hugepages/hugepages-524288kB/nr_hugepages 2>/dev/null || true; "
+                    "fi; "
+                    "if [ \"$_pass\" -eq 1 ]; then echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; fi; "
+                    "done; "
+                    "elif [ -w /sys/kernel/mm/hugepages/hugepages-32768kB/nr_hugepages ]; then "
+                    "for _pass in 1 2; do "
+                    "hp32=$(awk '/^MemFree:/{v=int(($2-4194304)/32768); if (v>0) print v}' /proc/meminfo 2>/dev/null); "
+                    "if [ -n \"$hp32\" ] && [ \"$hp32\" -gt 0 ] 2>/dev/null; then "
+                    "echo \"$hp32\" > /sys/kernel/mm/hugepages/hugepages-32768kB/nr_hugepages 2>/dev/null || true; "
+                    "echo 0 > /sys/kernel/mm/hugepages/hugepages-32768kB/nr_hugepages 2>/dev/null || true; "
                     "fi; "
                     "if [ \"$_pass\" -eq 1 ]; then echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; fi; "
                     "done; fi",

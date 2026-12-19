@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,12 +40,44 @@ else:
 class SelectionTest(unittest.TestCase):
     def test_stack_paths(self):
         for path in ("tests/kernels/test_deepseek_v41_tilelang_rope.py",
-                     "tests/v1/worker/test_b12x_roce_health.py",
+                     "tests/v1/worker/test_sparknet_roce_health.py",
                      "tests/v1/worker/test_startup_rendezvous.py"):
             self.assertTrue(release_tests.STACK.search(path), path)
         for path in ("tests/models/multimodal/processing/test_common.py",
                      "tests/v1/core/test_scheduler.py"):
             self.assertFalse(release_tests.STACK.search(path), path)
+
+    def test_seam_mirror_candidates_map_vllm_paths(self):
+        mirrors = release_tests.seam_mirror_candidates
+        self.assertIn("tests/v1/core/test_scheduler.py", mirrors("vllm/v1/core/sched/scheduler.py"))
+        self.assertIn("tests/tokenizers_/test_registry.py", mirrors("vllm/tokenizers/registry.py"))
+        self.assertIn("tests/utils_/test_torch_utils.py", mirrors("vllm/utils/torch_utils.py"))
+        self.assertIn("tests/v1/worker/test_gpu_model_runner.py", mirrors("vllm/v1/worker/gpu/model_runner.py"))
+        self.assertIn("tests/v1/spec_decode/test_rejection_sampler.py",
+                      mirrors("vllm/v1/worker/gpu/spec_decode/rejection_sampler.py"))
+        self.assertIn("tests/entrypoints/serve/utils/test_api_utils.py",
+                      mirrors("vllm/entrypoints/serve/utils/api_utils.py"))
+        self.assertEqual(mirrors("README.md"), set())
+
+    def test_monolithic_selection_only_applies_to_the_pre_split_base(self):
+        legacy = "tests/kernels/test_b12x.py"
+        shared = "tests/models/test_deepseek_v41.py"
+        changed = "tests/test_new.py"
+        mirror = "tests/v1/core/test_scheduler.py"
+        package = "packages/spark_ds41/tests/test_weightless.py"
+        diff = f"vllm/v1/core/sched/scheduler.py\n{changed}\n"
+        with patch.object(release_tests, "git", return_value=diff), patch.object(
+                release_tests, "test_files", return_value=[legacy, shared, changed, mirror]):
+            old = release_tests.candidates("repo", release_tests.MONOLITHIC_BASE, "head")
+            current = release_tests.candidates("repo", "f07ca06331e1", "head")
+        self.assertEqual(set(old), {legacy, shared, changed})
+        self.assertNotIn(legacy, current)
+        self.assertTrue({shared, changed, mirror, package}.issubset(current))
+
+    def test_package_test_files_discovered_under_spark_ds41(self):
+        pkg_files = release_tests.package_test_files()
+        self.assertTrue(any(p.startswith("packages/spark_ds41/tests/") for p in pkg_files))
+        self.assertIn("packages/spark_ds41/tests/test_weightless.py", pkg_files)
 
 
 class ClassificationTest(unittest.TestCase):
@@ -59,7 +92,7 @@ class ClassificationTest(unittest.TestCase):
         classify = release_tests.classify
         self.assertEqual(classify("tests/kernels/test_deepseek_v41_engram_rows.py", self.CONFIG),
                          ["periodic"])
-        self.assertEqual(classify("tests/models/qwen4_exp/test_b12x_qsa.py", self.CONFIG),
+        self.assertEqual(classify("tests/models/qwen4_exp/test_qwen_qsa.py", self.CONFIG),
                          ["excluded"])
         self.assertEqual(classify("tests/v1/core/test_scheduler.py", self.CONFIG), [])
         # A gate file that also matches an exclusion is ambiguous, which check reports.
@@ -107,16 +140,16 @@ class BundleTest(unittest.TestCase):
             self.assertTrue((bundle / "deepseek_models.py").is_file())
         mounts = dict((destination, source) for source, destination in candidate["mounts"])
         self.assertEqual(mounts["/b/deepseek_models.py"], "deepseek_models.py")
-        self.assertEqual(mounts["/models"], profile["snapshot"].replace("{home}", "~"))
-        self.assertEqual(candidate["env"]["DS41F_SNAPSHOT"], "/models")
+        self.assertEqual(mounts["/hub"], profile["hub"].replace("{home}", "~"))
+        self.assertEqual(candidate["env"]["DS41F_SNAPSHOT"], f"/hub/{profile['snapshot']}")
         self.assertIn("deepseek_models", runner.pytest.__code__.co_consts)
 
 
 class DeepseekModelsTest(unittest.TestCase):
     def snapshot(self, root: Path) -> Path:
         """A hub entry like the served one: snapshot files linking into blobs."""
-        repo = root / "models--deepseek-ai--DeepSeek-V4.1-Flash-1017"
-        snapshot = repo / "snapshots" / "1bae0e10"
+        repo = root / "models--deepseek-ai--DeepSeek-V4.1-Flash-1214"
+        snapshot = repo / "snapshots" / "8108c1f4"
         (repo / "blobs").mkdir(parents=True)
         snapshot.mkdir(parents=True)
         for name in ("config.json", "tokenizer.json", "tokenizer_config.json",
@@ -130,14 +163,15 @@ class DeepseekModelsTest(unittest.TestCase):
             snapshot = self.snapshot(Path(directory) / "hub")
             cache = Path(directory) / "overlay"
             deepseek_models.build_cache(snapshot, cache)
+            self.assertFalse(deepseek_models.repo_dir(cache, "facebook/opt-125m").exists())
             for repo in deepseek_models.STAND_INS:
                 root = deepseek_models.repo_dir(cache, repo)
-                self.assertEqual((root / "refs" / "main").read_text(), "1bae0e10")
-                files = sorted(p.name for p in (root / "snapshots" / "1bae0e10").iterdir())
+                self.assertEqual((root / "refs" / "main").read_text(), "8108c1f4")
+                files = sorted(p.name for p in (root / "snapshots" / "8108c1f4").iterdir())
                 self.assertEqual(files, sorted(deepseek_models.STAND_IN_FILES), repo)
-                self.assertEqual((root / "snapshots" / "1bae0e10" / "tokenizer.json").read_text(),
+                self.assertEqual((root / "snapshots" / "8108c1f4" / "tokenizer.json").read_text(),
                                  "tokenizer.json")
-            served = deepseek_models.repo_dir(cache, deepseek_models.REPO) / "snapshots" / "1bae0e10"
+            served = deepseek_models.repo_dir(cache, deepseek_models.REPO) / "snapshots" / "8108c1f4"
             self.assertEqual(len(list(served.iterdir())), 5)
             self.assertEqual((served / "model-00001-of-00048.safetensors").read_text(),
                              "model-00001-of-00048.safetensors")
@@ -149,7 +183,12 @@ class DeepseekModelsTest(unittest.TestCase):
             "rows within the 8192-token step budget"))
         self.assertIn("DBO", refusal("ValidationError: Value error, DeepSeek V4.1 Engram does not "
                                      "support DBO or microbatching."))
+        self.assertIn("DBO", refusal("ValidationError: Value error, DeepseekV41ForCausalLM Engram does not "
+                                     "support DBO or microbatching."))
         self.assertIn("DSpark", refusal("ValidationError: DeepSeek V4.1 has no classic-MTP draft: ..."))
+        self.assertIn("TileLang", refusal("ValidationError: Value error, DeepSeek V4.1 requires the tilelang MoE backend"))
+        self.assertIn("FP8", refusal("ValidationError: Value error, torch.float32 is not supported for quantization method deepseek_v4_fp8."))
+        self.assertIn("multimodal budget", refusal("ValueError: Chunked MM input disabled but max_tokens_per_mm_item (1024) is larger than max_num_batched_tokens (512)."))
         self.assertIn("tokenizer", refusal(
             "ValueError: DeepseekV4VLMultiModalProcessor requires a tokenizer and cannot be "
             "initialized when `skip_tokenizer_init=True`."))
@@ -159,21 +198,33 @@ class DeepseekModelsTest(unittest.TestCase):
         self.assertIsNone(refusal("AssertionError: assert 2 == 3"))
 
     def test_snapshot_is_found_in_the_hub_cache_or_named(self):
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as directory:
-            snapshot = self.snapshot(Path(directory) / "hub")
-            saved = {name: os.environ.pop(name, None) for name in ("DS41F_SNAPSHOT", "HF_HUB_CACHE")}
-            try:
-                os.environ["HF_HUB_CACHE"] = str(Path(directory) / "hub")
+            hub = Path(directory) / "hub"
+            old = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+            archive = deepseek_models.repo_dir(hub, old) / "snapshots" / "1bae0e10"
+            archive.mkdir(parents=True)
+            (archive / "config.json").write_text("{}")
+            with patch.dict(os.environ, HF_HUB_CACHE=str(hub), HF_HOME=directory, HOME=directory):
+                os.environ.pop("DS41F_SNAPSHOT", None)
+                self.assertIsNone(deepseek_models.find_snapshot())
+                snapshot = self.snapshot(hub)
                 self.assertEqual(deepseek_models.find_snapshot(), snapshot)
-                os.environ["DS41F_SNAPSHOT"] = str(Path(directory) / "missing")
+                os.environ["DS41F_SNAPSHOT"] = str(hub / "missing")
                 self.assertIsNone(deepseek_models.find_snapshot())
                 os.environ["DS41F_SNAPSHOT"] = str(snapshot)
                 self.assertEqual(deepseek_models.find_snapshot(), snapshot)
-            finally:
-                for name, value in saved.items():
-                    os.environ.pop(name, None)
-                    if value is not None:
-                        os.environ[name] = value
+                os.environ["DS41F_SNAPSHOT"] = str(archive)
+                self.assertEqual(deepseek_models.find_snapshot(), archive)
+                cache = Path(directory) / "cache"
+                deepseek_models.build_cache(archive, cache)
+                self.assertFalse(deepseek_models.repo_dir(cache, deepseek_models.REPO).exists())
+                self.assertTrue(deepseek_models.repo_dir(cache, old).is_dir())
+                other = snapshot.parent / "another"
+                other.mkdir()
+                (other / "config.json").write_text("{}")
+                os.environ.pop("DS41F_SNAPSHOT")
+                self.assertIsNone(deepseek_models.find_snapshot())
 
 
 class OfflineSkipTest(unittest.TestCase):

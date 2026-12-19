@@ -9,8 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 POWER = runpy.run_path(str(ROOT / "host/site/cluster-shutdown.py"))
 
 
-SERVICE = {"repository": "/srv/ai-cluster/runtimes/1126-attention-fixes/source/spark-ds41f",
-           "container": "ds41f-1126-attention-fixes", "image_id": "sha256:qualified"}
+SERVICE = {"repository": "/home/admin/projects/spark-ds41f-1214-attention",
+           "container": "ds41f-1214-attention", "image_id": "sha256:qualified"}
 
 
 class Fleet:
@@ -54,7 +54,7 @@ class SiteShutdownTests(unittest.TestCase):
         self.assertEqual(set(result["nodes"]), {1, 2, 3, 4})
         self.assertEqual(fleet.calls, [(1, [
             str(fleet.repository / "bin/spark"),
-            "--cluster-config", "config/cluster.json", "cluster", "stop", "--parallel"])])
+            "--cluster-config", "config/attention-1214.json", "cluster", "stop", "--parallel"])])
 
     def test_wrong_rank_or_incomplete_plan_refuses(self):
         for fault in ("host", "tp", "permission", "missing", "other_container", "image", "refused"):

@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:24:40 +0800
+Subject: [PATCH] Declare prompt logprob kernels only for the Spark TileLang
+ provider
+
+Upstream base: christopherowen/spark-ds41f 759419e964f76b9df154a9828ebe1dd3760687a4, packages/spark_ds41
+Rationale: GPUModelRunner selects the Spark worker only for its TileLang path. Canonical PromptLogprobsWorker lacks register_warmups.
+Quality impact: Gate registration on the same provider choice. Keep a missing hook fatal when Spark kernels are in use.
+Tests: Full test_gpu_worker.py with the real OPT-125m checkpoint including startup heap freeze, plus the 1214 prepare-kernels and TP4 tests.
+Upstream status: Local compatibility fix for the pinned runner.
+
+diff --git a/spark_ds41/runner/mixin.py b/spark_ds41/runner/mixin.py
+index fcc7768..1d4eabc 100644
+--- a/spark_ds41/runner/mixin.py
++++ b/spark_ds41/runner/mixin.py
+@@ -1464,7 +1464,7 @@ class SparkModelRunnerMixin:
+                         num_speculative_steps=_rej_steps,
+                         dead_rows=dead_rows,
+                     )
+-            if self.prompt_logprobs_worker is not None:
++            if self.prompt_logprobs_worker is not None and self._use_spark_tilelang:
+                 self.prompt_logprobs_worker.register_warmups(
+                     logits=logits,
+                     vocab_size=vocab_size,

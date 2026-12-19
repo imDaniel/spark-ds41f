@@ -30,6 +30,12 @@ jobs:
           for shape in $(python3 -c 'import json; print(*json.load(open("config/cluster.json"))["shapes"])'); do
             bin/spark --shape "$shape" doctor
           done
+      - name: Check the 1214 Attention profiles
+        run: |
+          bin/spark --cluster-config config/attention-1214.json doctor
+          for config in experiments/2026-12-18-1214-attention/{cluster,cluster-tuned,qualification/reference,qualification/cluster,qualification/bf16,qualification/parameters,qualification/prefill}.json; do
+            bin/spark --cluster-config "$config" doctor
+          done
       - name: Compile helper
         run: python3 -m py_compile bin/spark
       - name: Unit tests
@@ -101,7 +107,7 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           if [ "$EVENT" != pull_request ] || git diff --name-only HEAD^1 HEAD | grep -qE \
-              '^(patches/|upstreams\.lock\.json$|bin/spark$|spark_ds41f/|experiments/[^/]+/(vllm|nccl[^/]*|tilelang|tile_kernels|sparknet)/|experiments/2026-10-03-balanced-policy/)'; then
+              '^(experiments/2026-12-18-1214-attention/|patches/|upstreams\.lock\.json$|bin/spark$|spark_ds41f/|experiments/[^/]+/(vllm|nccl[^/]*|tilelang|tile_kernels|sparknet)/|experiments/2026-10-03-balanced-policy/)'; then
             echo patches=true >> "$GITHUB_OUTPUT"
           else
             echo patches=false >> "$GITHUB_OUTPUT"
@@ -124,8 +130,28 @@ jobs:
       - uses: actions/checkout@v5
       - name: Use the example site
         run: scripts/example_site.py
+      - name: Verify the historical 1126 TileKernels series
+        if: matrix.source == 'tile_kernels'
+        run: |
+          python3 - <<'PY'
+          import spark_ds41f as spark
+
+          # The old component is absent from the active 1214 build. Replay it only here.
+          lock = spark.read_json("releases/homelab-1126-attention-fixes-rc3/upstreams.lock.json")
+          source = lock["sources"]["tile_kernels"]
+          record = spark.read_json(lock["source_manifest"])["tile_kernels"]
+          if (source["revision"] != record["base_revision"]
+                  or source["patch_series"] != record["patch_series"]
+                  or spark.patchset_sha256(source) != record["patchset_sha256"]):
+              raise SystemExit("Historical TileKernels source or patch identity changed")
+          spark.prepare_project(spark.ROOT / ".work" / "historical", "tile_kernels", {**source, **record})
+          PY
       - name: Apply the local series and check the recorded patch head and tree
+        if: matrix.source != 'tile_kernels'
         run: bin/spark build prepare --only "${{ matrix.source }}"
+      - name: Replay the shared 1214 Attention vLLM series
+        if: matrix.source == 'vllm'
+        run: bin/spark --cluster-config experiments/2026-12-18-1214-attention/cluster.json build prepare --only vllm
 
   request-steering-stack:
     needs: changes
@@ -257,7 +283,7 @@ jobs:
           lock = json.loads((root / "upstreams.lock.json").read_text())
           inputs = spark["build_inputs"](lock)
           source = spark["build_directory"](inputs) / "src/vllm"
-          classification = (Path("config/release-tests.json") if root.name.startswith("2026-11-28-1126-attention")
+          classification = (Path("config/release-tests-1126-attention.json") if root.name.startswith("2026-11-28-1126-attention")
                             else root / "release-tests.json")
           subprocess.run(["python3", "scripts/release_tests.py", "check", str(source),
                           inputs["vllm"]["revision"], inputs["vllm"]["patch_head"],

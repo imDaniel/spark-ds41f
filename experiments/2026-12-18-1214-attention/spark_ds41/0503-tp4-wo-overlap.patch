@@ -1,0 +1,2665 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:14:48 +0800
+Subject: [PATCH] Carry the TP4 attention and WO projection overlap as an
+ optional layer
+
+Upstream base: christopherowen/spark-ds41f 759419e964f76b9df154a9828ebe1dd3760687a4, packages/spark_ds41
+Rationale: Keep the selected MXFP8 output and TP4 collective implementation with its kernel coverage.
+Quality impact: This optimized path requires a separate TP4 accuracy and stability gate with active Attention.
+Tests: Upstream attention, WO, sparse MLA and collectives tests. Source equality against e8683343.
+Upstream status: Adapted from Seth For Privacy, https://github.com/christopherowen/spark-ds41f/pull/1413 at e86833433b662d6104e42503ac4e8b86d74f0d9c. Only package changes. Trimmed final blank test lines.
+
+diff --git a/spark_ds41/model/attention.py b/spark_ds41/model/attention.py
+index 8f0f263..94d00e7 100644
+--- a/spark_ds41/model/attention.py
++++ b/spark_ds41/model/attention.py
+@@ -6,6 +6,8 @@ layer (``tilelang/attention.py``) runs the indexer and sparse MLA kernels."""
+ from typing import cast
+ 
+ import regex as re
++import os
++
+ import torch
+ from torch import nn
+ 
+@@ -456,6 +458,27 @@ class DeepseekV4Indexer(nn.Module):
+         self.ratio = ratio
+ 
+ 
++class _Mxfp8AttnOut:
++    """Contiguous MXFP8 attention output (E4M3 values + UE8M0 scales) for WO-A."""
++
++    __slots__ = ("values", "scales")
++
++    def __init__(self, values: torch.Tensor, scales: torch.Tensor):
++        self.values = values
++        self.scales = scales
++
++    @property
++    def shape(self):
++        return self.values.shape
++
++    @property
++    def device(self):
++        return self.values.device
++
++    def __getitem__(self, sl):
++        return _Mxfp8AttnOut(self.values[sl], self.scales[sl])
++
++
+ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+     """The V4.1 attention layer: caches, metadata, projections and ownership. Its
+     kernels are the TileLang layer's (``DeepseekV41TileLangAttention``), which
+@@ -1490,6 +1513,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+                 )
+             pre_index_query = None
+             finish_front = None
++            prefetched_q = None
+             if overlap_index:
+                 (q_cast, swa_records), wait_front = sp_rows.gather_mxfp8_async(
+                     local_q_cast, local_records
+@@ -1520,17 +1544,68 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+                             page_size=self.swa_cache_layer.block_size,
+                         )
+             else:
+-                q_cast, swa_records, *comp_gathered_list = sp_rows.gather_mxfp8(
+-                    local_q_cast, local_records, *comp_locals
++                _async_front_wqb = (
++                    os.environ.get("SPARK_DS41F_ASYNC_FRONT_WQB", "1") != "0"
++                    and can_async
++                    and not comp_locals
++                    and self.indexer is None
++                    and getattr(self, "n_local_heads", 0) > 0
++                    and real >= 512
++                    and getattr(self.wq_b.quant_method, "apply_into", None) is not None
++                    and getattr(self.wq_b, "tilelang_mxfp8_input", False)
+                 )
+-                comp_gathered = tuple(comp_gathered_list)
+-                if getattr(self, "n_local_heads", 1) > 0:
+-                    write_swa_records(
+-                        swa_records,
+-                        swa_cache,
+-                        swa.slot_mapping[: sp_rows.num_tokens],
+-                        page_size=self.swa_cache_layer.block_size,
++                if _async_front_wqb:
++                    comp_gathered = ()
++                    T_rows = sp_rows.num_tokens
++                    st = sp_rows.start
++                    en = st + real
++                    slots_all = swa.slot_mapping[:T_rows]
++                    pg_sz = self.swa_cache_layer.block_size
++                    q_pre = torch.empty(
++                        (T_rows, self.n_local_heads * 512),
++                        dtype=local_qr.dtype,
++                        device=local_qr.device,
++                    )
++                    (q_cast, swa_records), wait_front = sp_rows.gather_mxfp8_async(
++                        local_q_cast, local_records
++                    )
++                    try:
++                        write_swa_records(
++                            local_records[:real],
++                            swa_cache,
++                            slots_all[st:en],
++                            page_size=pg_sz,
++                        )
++                        local_sub = kernels.slice_mxfp8(local_q_cast, 0, real)
++                        with kernels.mxfp8_inputs(local_sub):
++                            self.wq_b.quant_method.apply_into(
++                                self.wq_b, local_sub.rows, q_pre[st:en]
++                            )
++                    finally:
++                        wait_front()
++                    if st > 0:
++                        write_swa_records(swa_records[:st], swa_cache, slots_all[:st], page_size=pg_sz)
++                        sub_lo = kernels.slice_mxfp8(q_cast, 0, st)
++                        with kernels.mxfp8_inputs(sub_lo):
++                            self.wq_b.quant_method.apply_into(self.wq_b, sub_lo.rows, q_pre[:st])
++                    if en < T_rows:
++                        write_swa_records(swa_records[en:T_rows], swa_cache, slots_all[en:T_rows], page_size=pg_sz)
++                        sub_hi = kernels.slice_mxfp8(q_cast, en, T_rows)
++                        with kernels.mxfp8_inputs(sub_hi):
++                            self.wq_b.quant_method.apply_into(self.wq_b, sub_hi.rows, q_pre[en:T_rows])
++                    prefetched_q = q_pre.view(T_rows, self.n_local_heads, 512)
++                else:
++                    q_cast, swa_records, *comp_gathered_list = sp_rows.gather_mxfp8(
++                        local_q_cast, local_records, *comp_locals
+                     )
++                    comp_gathered = tuple(comp_gathered_list)
++                    if getattr(self, "n_local_heads", 1) > 0:
++                        write_swa_records(
++                            swa_records,
++                            swa_cache,
++                            swa.slot_mapping[: sp_rows.num_tokens],
++                            page_size=self.swa_cache_layer.block_size,
++                        )
+             if comp_gathered:
+                 self.compressor._prefetched_sp_gathered = comp_gathered
+             return (
+@@ -1541,6 +1616,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+                 index_weights,
+                 pre_index_query,
+                 finish_front,
++                prefetched_q,
+             )
+         if self.indexer is not None:
+             index_weights = self.indexer.weights_proj(hidden_states)
+@@ -1559,7 +1635,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+         else:
+             qr, kv = sp_rows.gather_many(qr, kv)
+             q_cast = None
+-        return None, qr, kv, q_cast, index_weights, None, None
++        return None, qr, kv, q_cast, index_weights, None, None, None
+ 
+     def _front(self, qr_kv, positions, sp_rows=None):
+         """The front after the fused projection in one launch (``tilelang.front``):
+@@ -1655,6 +1731,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+         front = None
+         q_cast = None
+         local_hidden = None
++        prefetched_q = None
+         if sp_rows is not None and (
+             self.compressor is None
+             or (
+@@ -1683,6 +1760,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+                     index_weights,
+                     pre_index_query,
+                     finish_front,
++                    prefetched_q,
+                 ) = self._sp_front(sp_rows, hidden_states, qr_kv, positions)
+                 del qr_kv
+                 hidden_states = None
+@@ -1787,8 +1865,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+         if defer_q:
+             q = None
+         elif self.n_local_heads > 0:
+-            with kernels.mxfp8_inputs(q_cast):
+-                q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
++            if prefetched_q is not None:
++                q = prefetched_q
++                prefetched_q = None
++            else:
++                with kernels.mxfp8_inputs(q_cast):
++                    q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
+         else:
+             q = torch.empty((rows, 0, 512), dtype=qr.dtype, device=qr.device)
+         if not defer_q:
+@@ -1801,7 +1883,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+                 q = self._rope(q, positions, "q")
+             q_cast = None
+             del qr, kv, hidden_states, local_hidden, index_weights, q_cast
+-            output = torch.zeros_like(q)
++            output = self._alloc_attn_out(q, zeros=True)
+             del q
+         else:
+             if not overlap_decode and not defer_q and self.n_local_heads > 0:
+@@ -1822,7 +1904,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+                     q_cast,
+                 )
+                 del q_cast, qr, hidden_states, index_weights
+-                output = torch.empty_like(q)
++                output = self._alloc_attn_out(q)
+                 self.forward_mqa(q, kv, positions, output, index_query=index_query)
+                 del q, kv, index_query
+             else:
+@@ -1882,7 +1964,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+                 else:
+                     deferred_q = None
+                     del qr, hidden_states, index_weights
+-                    output = torch.empty_like(q)
++                    output = self._alloc_attn_out(q)
+                 if deferred_q is not None:
+                     output = self.forward_mqa(
+                         q,
+@@ -2378,7 +2460,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+                 self._issue_wo_prefetch(rows, after="q-b")
+                 q = self._rope(q, positions, "q")
+             if output is None:
+-                output = torch.empty_like(q)
++                output = self._alloc_attn_out(q)
+             pad_kw = {"is_padding": pad_mask} if pad_mask is not None else {}
+             self._attend_split(
+                 q, output, positions, swa, main, owner, rows, decode_rows,
+@@ -2397,7 +2479,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+             self._issue_wo_prefetch(rows, after="q-b")
+             q = self._rope(q, positions, "q")
+         if output is None:
+-            output = torch.empty_like(q)
++            output = self._alloc_attn_out(q)
+         # Reuse the shared arena only after indexing completes. Keep full-batch
+         # metadata beside, not overlapping, the native attention scratch.
+         metadata_specs = self._attention_workspace_specs[mode]
+@@ -2828,6 +2910,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
+         if enable_sp is not None:
+             enable_sp(self._sp_wo_rank_groups())
+ 
++    def _alloc_attn_out(self, q: torch.Tensor, *, zeros: bool = False):
++        wo = getattr(self, "_wo_projection_weights", None)
++        if getattr(wo, "accepts_mxfp8", False) and q.shape[1] > 0:
++            rows, heads, d = q.shape
++            if zeros:
++                v = torch.zeros((rows, heads, d), dtype=torch.float8_e4m3fn, device=q.device)
++                s = torch.full((rows, heads, d // 32), 127, dtype=torch.uint8, device=q.device)
++            else:
++                v = torch.empty((rows, heads, d), dtype=torch.float8_e4m3fn, device=q.device)
++                s = torch.empty((rows, heads, d // 32), dtype=torch.uint8, device=q.device)
++            return _Mxfp8AttnOut(v, s)
++        return torch.zeros_like(q) if zeros else torch.empty_like(q)
++
+     def _o_proj(self, o, sp_rows=None):
+         """The TileLang WO projection of WO-A's input ``o``, which the attention
+         kernels store already rotated back and through ``act_quant``.
+diff --git a/spark_ds41/model/sp_prefill.py b/spark_ds41/model/sp_prefill.py
+index bae8b66..278beef 100644
+--- a/spark_ds41/model/sp_prefill.py
++++ b/spark_ds41/model/sp_prefill.py
+@@ -103,6 +103,7 @@ each slice runs under the combine of this rank's block and of the next slice.
+ """
+ 
+ from collections.abc import Callable, Iterator
++import os
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+ from dataclasses import dataclass
+@@ -345,14 +346,18 @@ class SPRows:
+         device = inputs[0].device
+         side = _side_stream(device)
+         ready_ev, done_ev = _next_gather_events(device)
+-        outs = self._launch_pynccl_gather(
+-            inputs,
+-            limits,
+-            comm,
+-            stream=side,
+-            ready_event=ready_ev,
+-            done_event=done_ev,
+-        )
++        try:
++            outs = self._launch_pynccl_gather(
++                inputs,
++                limits,
++                comm,
++                stream=side,
++                ready_event=ready_ev,
++                done_event=done_ev,
++            )
++        except Exception:
++            torch.cuda.current_stream(device).wait_stream(side)
++            raise
+         # Keep both contiguous sources and outputs alive until main waits on done_ev
+         # so the caching allocator cannot recycle them on main mid-transfer.
+         held: tuple[list[torch.Tensor], tuple[torch.Tensor, ...]] | None = (
+@@ -407,17 +412,17 @@ class SPRows:
+                 f"SP MXFP8 gather expects {local} rows, got {x_q.rows.shape}"
+             )
+         rows_q = mxfp8_rows(self.num_tokens)
++        rows = torch.empty(
++            (self.num_tokens, *x_q.rows.shape[1:]),
++            dtype=x_q.rows.dtype,
++            device=x_q.rows.device,
++        )
+         (values, scales, *rest), wait = self.gather_many_async(
+             x_q.values[:local],
+             x_q.scales[:local],
+             *extra,
+             padded_rows=(rows_q, rows_q),
+         )
+-        rows = torch.empty(
+-            (self.num_tokens, *x_q.rows.shape[1:]),
+-            dtype=x_q.rows.dtype,
+-            device=x_q.rows.device,
+-        )
+         return (MXFP8Rows(rows, values, scales), *rest), wait
+ 
+     def reduce_scatter(self, padded: torch.Tensor) -> torch.Tensor:
+@@ -716,6 +721,7 @@ class SPRows:
+         dev_comm = get_tp_group().device_communicator
+         comm = dev_comm.pynccl_comm
+         roce_comm = _tp_roce_comm()
++        group_ring4 = os.environ.get("SPARK_DS41F_GROUP_RING4", "1") != "0"
+         nccl_pairs = []
+         for send, recv in pairs:
+             if (
+@@ -728,6 +734,17 @@ class SPRows:
+                 nccl_pairs.append((send, recv))
+         if not nccl_pairs:
+             return
++        if (
++            group_ring4
++            and self.world_size == 4
++            and collectives.ring4_relay()
++            and hasattr(comm, "group_start")
++            and all(isinstance(recv, torch.Tensor) for _, recv in nccl_pairs)
++        ):
++            collectives.exchange_many_into_ring4(
++                comm, nccl_pairs, self.rank, self.world_size
++            )
++            return
+         if (
+             len(nccl_pairs) == 1
+             or (self.world_size == 4 and collectives.ring4_relay())
+@@ -747,6 +764,41 @@ class SPRows:
+         comm.group_end()
+ 
+ 
++
++    def exchange_many_ring4_phased(
++        self, side: torch.cuda.Stream, *pairs
++    ) -> torch.cuda.Event | None:
++        """Run grouped 2-phase ring4_relay on ``side`` and return an event recorded
++        after Phase 1 (when recv[nxt] and recv[prv] are ready), or None if fallback."""
++        if (
++            self.world_size != 4
++            or os.environ.get("SPARK_DS41F_GROUP_RING4", "1") == "0"
++            or not model_parallel_is_initialized()
++            or not all(isinstance(recv, torch.Tensor) for _, recv in pairs)
++        ):
++            return None
++        from spark_ds41.tilelang import collectives
++
++        if not collectives.ring4_relay():
++            return None
++        roce_comm = _tp_roce_comm()
++        if roce_comm is not None and any(
++            _roce_should_exchange(roce_comm, send, recv) for send, recv in pairs
++        ):
++            return None
++        dev_comm = get_tp_group().device_communicator
++        comm = dev_comm.pynccl_comm
++        if not hasattr(comm, "group_start"):
++            return None
++        ev_p1 = torch.cuda.Event(enable_timing=False)
++        with torch.cuda.stream(side):
++            collectives.exchange_many_into_ring4(
++                comm, pairs, self.rank, self.world_size,
++                phase1_event=ev_p1, stream=side,
++            )
++        return ev_p1
++
++
+ _DEFAULT_GATHER_MXFP8 = SPRows.gather_mxfp8
+ _DEFAULT_EXCHANGE_INTO = SPRows.exchange_into
+ SPRows._DEFAULT_GATHER_MXFP8 = _DEFAULT_GATHER_MXFP8
+@@ -777,7 +829,7 @@ def engram_slices(num_tokens: int) -> int:
+ # The MoE output is exchanged in one slice per this many tokens: each slice's
+ # exchange runs under the combine of the next. A slice's message to a peer is at
+ # least 1,024 rows at TP4, so an exchange's fixed cost stays small beside it.
+-MOE_SLICE_TOKENS = 4096
++MOE_SLICE_TOKENS = int(os.environ.get("SPARK_DS41F_MOE_SLICE_TOKENS", "4096"))
+ 
+ 
+ def moe_slices(num_tokens: int) -> int:
+@@ -894,9 +946,12 @@ def _roce_should_exchange(
+ 
+ 
+ def _side_stream(device: torch.device) -> torch.cuda.Stream:
+-    """One stream per device for the reduce-scatters of sliced projections."""
++    """One high-priority stream per device for overlapped SP collectives."""
+     if device not in _SIDE_STREAMS:
+-        _SIDE_STREAMS[device] = torch.cuda.Stream(device)
++        req = int(os.environ.get("SPARK_DS41F_SIDE_STREAM_PRIORITY", "-3"))
++        lo, hi = torch.cuda.Stream.priority_range()
++        prio = max(hi, min(lo, req))
++        _SIDE_STREAMS[device] = torch.cuda.Stream(device=device, priority=prio)
+     return _SIDE_STREAMS[device]
+ 
+ 
+diff --git a/spark_ds41/tilelang/attention.py b/spark_ds41/tilelang/attention.py
+index f563a5d..ea69566 100644
+--- a/spark_ds41/tilelang/attention.py
++++ b/spark_ds41/tilelang/attention.py
+@@ -48,10 +48,10 @@ class DeepseekV41TileLangBackend(DeepseekV41Backend):
+         return "TILELANG"
+ 
+ 
+-def _mla_options(heads, swa_width, idx_width, idx_page, swa_page, max_rows, device):
++def _mla_options(heads, swa_width, idx_width, idx_page, swa_page, max_rows, device, mxfp8_out=False):
+     """``SparseMlaV41Plan``'s arguments for one layer shape."""
+     return (heads, swa_width, idx_width, idx_page), dict(
+-        swa_page_size=swa_page, max_rows=max_rows, device=device
++        swa_page_size=swa_page, max_rows=max_rows, device=device, mxfp8_out=mxfp8_out
+     )
+ 
+ 
+@@ -104,6 +104,7 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
+             self.swa_cache_layer.block_size,
+             self.capacity,
+             self.rotary_emb.cos_sin_cache.device,
++            bool(getattr(self._wo_projection_weights, "accepts_mxfp8", False)),
+         )
+         index, chunks = {}, {}
+         if self.indexer is not None:
+@@ -356,7 +357,8 @@ class DeepseekV41TileLangAttention(DeepseekV4Attention):
+             self.attn_sink,
+             positions,
+             self.rotary_emb.cos_sin_cache,
+-            output,
++            output if isinstance(output, torch.Tensor) else output.values,
++            out_scale=None if isinstance(output, torch.Tensor) else output.scales,
+             scratch=scratch or None,
+             **indexed,
+         )
+diff --git a/spark_ds41/tilelang/collectives.py b/spark_ds41/tilelang/collectives.py
+index d06abc4..7a28124 100644
+--- a/spark_ds41/tilelang/collectives.py
++++ b/spark_ds41/tilelang/collectives.py
+@@ -621,38 +621,84 @@ def rank_order_sum(
+     return out
+ 
+ 
+-def exchange_into(
+-    comm, chunks: torch.Tensor, parts: torch.Tensor, rank: int, world: int
++
++_RING4_RELAY_CACHE: dict[tuple, torch.Tensor] = {}
++
++
++def _ring4_relay_buf(template: torch.Tensor, tag: int) -> torch.Tensor:
++    """Per-(device, stream, tag) reusable CUDA relay buffer for ring4_relay."""
++    if not template.is_cuda:
++        return torch.empty_like(template)
++    nbytes = template.numel() * template.element_size()
++    stream_id = torch.cuda.current_stream(template.device).cuda_stream
++    key = (template.device, stream_id, tag)
++    buf = _RING4_RELAY_CACHE.get(key)
++    if buf is None or buf.numel() < nbytes:
++        buf = torch.empty(max(nbytes, 1), dtype=torch.uint8, device=template.device)
++        _RING4_RELAY_CACHE[key] = buf
++    return buf[:nbytes].view(template.dtype).view(template.shape)
++
++
++def exchange_many_into_ring4(
++    comm,
++    pairs,
++    rank: int,
++    world: int,
++    *,
++    phase1_event: torch.cuda.Event | None = None,
++    stream: torch.cuda.Stream | None = None,
+ ) -> None:
+-    """Send ``chunks[r]`` to every rank ``r`` and receive its chunk for this rank
+-    into ``parts[r]``; ``chunks[rank]`` and ``parts[rank]`` are not touched.
++    """Grouped 2-phase ring4_relay for one or more (chunks, parts) pairs.
+ 
+-    ``chunks`` and ``parts`` are ``(world, L, ...)``, each ``[r]`` contiguous (a
+-    row range of a larger buffer will do). ``comm`` is the group's PyNCCL
+-    communicator (``send``, ``recv``, ``group_start``, ``group_end``)."""
+-    if world == 4 and ring4_relay():
+-        nxt, prv, opp = (rank + 1) % 4, (rank + 3) % 4, (rank + 2) % 4
++    Phase 1 delivers parts[prv] and parts[nxt] plus relay halves; if phase1_event
++    is provided, it is recorded on ``stream`` right after Phase 1 so the caller
++    can consume parts[nxt]/parts[prv] while Phase 2 relays parts[opp].
++    """
++    assert world == 4
++    nxt, prv, opp = (rank + 1) % 4, (rank + 3) % 4, (rank + 2) % 4
++    staged = []
++    for idx, (chunks, parts) in enumerate(pairs):
+         half = -(-chunks.shape[1] // 2)
+-        # Halves of the opposite rank's chunks, in transit: from the previous rank
+-        # for the next one (rows :half), from the next rank for the previous one.
+-        relay_a = torch.empty_like(chunks[0, :half])
+-        relay_b = torch.empty_like(chunks[0, half:])
+-        comm.group_start()
++        opp_a = chunks[opp, :half]
++        opp_b = chunks[opp, half:]
++        relay_a = _ring4_relay_buf(opp_a, idx * 2)
++        relay_b = _ring4_relay_buf(opp_b, idx * 2 + 1)
++        staged.append((chunks, parts, opp_a, opp_b, relay_a, relay_b, half))
++    comm.group_start()
++    for chunks, parts, opp_a, opp_b, relay_a, relay_b, _half in staged:
+         _send(comm, chunks[nxt], nxt)
+-        _send(comm, chunks[opp, :half], nxt)
++        _send(comm, opp_a, nxt)
+         _send(comm, chunks[prv], prv)
+-        _send(comm, chunks[opp, half:], prv)
++        _send(comm, opp_b, prv)
+         _recv(comm, parts[prv], prv)
+         _recv(comm, relay_a, prv)
+         _recv(comm, parts[nxt], nxt)
+         _recv(comm, relay_b, nxt)
+-        comm.group_end()
+-        comm.group_start()
++    comm.group_end()
++    if phase1_event is not None:
++        if stream is not None:
++            phase1_event.record(stream)
++        else:
++            phase1_event.record()
++    comm.group_start()
++    for _chunks, parts, _opp_a, _opp_b, relay_a, relay_b, half in staged:
+         _send(comm, relay_a, nxt)
+         _send(comm, relay_b, prv)
+-        _recv(comm, parts[opp, :half], prv)
+-        _recv(comm, parts[opp, half:], nxt)
+-        comm.group_end()
++        _recv(comm, parts[opp][:half], prv)
++        _recv(comm, parts[opp][half:], nxt)
++    comm.group_end()
++
++def exchange_into(
++    comm, chunks: torch.Tensor, parts: torch.Tensor, rank: int, world: int
++) -> None:
++    """Send ``chunks[r]`` to every rank ``r`` and receive its chunk for this rank
++    into ``parts[r]``; ``chunks[rank]`` and ``parts[rank]`` are not touched.
++
++    ``chunks`` and ``parts`` are ``(world, L, ...)``, each ``[r]`` contiguous (a
++    row range of a larger buffer will do). ``comm`` is the group's PyNCCL
++    communicator (``send``, ``recv``, ``group_start``, ``group_end``)."""
++    if world == 4 and ring4_relay():
++        exchange_many_into_ring4(comm, ((chunks, parts),), rank, world)
+     else:
+         comm.group_start()
+         for peer in range(world):
+diff --git a/spark_ds41/tilelang/gemm.py b/spark_ds41/tilelang/gemm.py
+index 2b5c693..e84e15c 100644
+--- a/spark_ds41/tilelang/gemm.py
++++ b/spark_ds41/tilelang/gemm.py
+@@ -1045,6 +1045,90 @@ bf16_gemm_decode = tilelang.jit(
+ # Not warp-specialized: a producer warp's scale stores would reach the consumers only
+ # through the copy barriers, which order the asynchronous copies alone (graph replays
+ # gave other bits).
++@tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
++def mxfp8_gemm_cast(
++    N: int,
++    K: int,
++    groups: int = 1,
++    block_M: int = 128,
++    block_N: int = 128,
++    block_K: int = 128,
++    num_stages: int = 2,
++    threads: int = 256,
++    swizzle_panel: int = 0,
++    pdl_chain: bool = False,
++):
++    """Native MXFP8 x MXFP8 GEMM whose epilogue rounds each output tile to BF16 and
++    applies ``_reference_cast`` into E4M3 ``Q_out`` and UE8M0 bytes ``S_out``."""
++    assert K % block_K == 0 and block_K % SF_WORD_K == 0
++    assert N % block_N == 0 and block_N % 32 == 0
++    total_N = groups * N
++    sf_words = scale_words(K)
++    k_blocks = K // block_K
++    b_sf_words = block_scale_words(block_K)
++    blocks = block_N // 32
++    M = T.dynamic("M")
++
++    @T.prim_func
++    def gemm_mxfp8_cast(
++        A: T.Tensor((M, groups * K), T.float8_e4m3fn),
++        B: T.Tensor((total_N, K), T.float8_e4m3fn),
++        SFA: T.Tensor((M, groups * sf_words), T.uint32),
++        SFB: T.Tensor((total_N // 32, sf_words), T.uint32),
++        Q_out: T.Tensor((M, total_N), T.float8_e4m3fn),
++        S_out: T.Tensor((M, total_N // 32), T.uint8),
++    ):
++        with T.Kernel(
++            T.ceildiv(total_N, block_N), T.ceildiv(M, block_M), threads=threads
++        ) as (bx, by):
++            if swizzle_panel:
++                T.use_swizzle(panel_size=swizzle_panel)
++            if pdl_chain:
++                pdl.chain()
++            group = bx * block_N // N
++            a_k = group * K if groups > 1 else 0
++            a_sf = group * sf_words if groups > 1 else 0
++            A_shared = T.alloc_shared((block_M, block_K), T.float8_e4m3fn)
++            B_shared = T.alloc_shared((block_N, block_K), T.float8_e4m3fn)
++            SFA_shared = T.alloc_shared((block_M, b_sf_words), T.uint32)
++            SFB_shared = T.alloc_shared((block_N, b_sf_words), T.uint32)
++            C_shared = T.alloc_shared((block_M, block_N), T.bfloat16)
++            C_local = T.alloc_fragment((block_M, block_N), T.float32)
++            X = T.alloc_fragment((block_M * blocks, 32), T.float32)
++            amax = T.alloc_fragment((block_M * blocks,), T.float32)
++            inv = T.alloc_fragment((block_M * blocks,), T.float32)
++            T.clear(C_local)
++            for ko in T.Pipelined(k_blocks, num_stages=num_stages):
++                T.copy(A[by * block_M, a_k + ko * block_K], A_shared)
++                T.copy(B[bx * block_N, ko * block_K], B_shared)
++                for i, j in T.Parallel(block_M, b_sf_words):
++                    row = T.min(by * block_M + i, M - 1)
++                    SFA_shared[i, j] = SFA[row, a_sf + ko * b_sf_words + j]
++                for i, j in T.Parallel(block_N, b_sf_words):
++                    SFB_shared[i, j] = SFB[(bx * block_N + i) // 32, ko * b_sf_words + j]
++                T.mma_gemm_blockscaled(
++                    A_shared,
++                    B_shared,
++                    C_local,
++                    SFA_shared,
++                    SFB_shared,
++                    transpose_B=True,
++                    k_start=0,
++                    sf_a_granularity_k=SF_BLOCK,
++                    sf_b_granularity_k=SF_BLOCK,
++                )
++            T.copy(C_local, C_shared)
++            for r, e in T.Parallel(block_M * blocks, 32):
++                X[r, e] = T.Cast(
++                    T.float32, C_shared[r // blocks, (r % blocks) * 32 + e]
++                )
++            _reference_cast(
++                X, amax, inv, Q_out, S_out, by * block_M, bx * block_N, block_M, blocks, M
++            )
++
++    return gemm_mxfp8_cast
++
++
+ @tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
+ def fp8w_bf16_gemm(
+     N: int,
+diff --git a/spark_ds41/tilelang/sparse_mla.py b/spark_ds41/tilelang/sparse_mla.py
+index 12dc04c..932a657 100644
+--- a/spark_ds41/tilelang/sparse_mla.py
++++ b/spark_ds41/tilelang/sparse_mla.py
+@@ -70,6 +70,8 @@ from types import SimpleNamespace
+ 
+ import tilelang
+ import tilelang.language as T
++import os
++
+ import torch
+ 
+ from . import pdl, prepare
+@@ -125,6 +127,65 @@ def wo_input(O_shared, heads, position, CosSin, X, amax, inv, scale):
+     _reference_roundtrip(O_shared, O_shared, X, amax, inv, scale, heads, HEAD_DIM)
+ 
+ 
++def _patch_tilelang_fp_headers() -> None:
++    """Ensure SM12x native cvt.rn.bf16x2.e2m1x2 / fast fp8->bf16 template patches are applied."""
++    from contextlib import suppress
++    from pathlib import Path
++
++    tl_cuda_dir = Path(tilelang.__file__).resolve().parent / "src/tl_templates/cuda"
++    with suppress(OSError):
++        fp4_h = tl_cuda_dir / "cuda_fp4.h"
++        if fp4_h.is_file():
++            fp4_txt = fp4_h.read_text()
++            old_fp4 = (
++                "TL_DEVICE __nv_bfloat162\n"
++                "__tl_cvt_fp4x2_to_bfloat162(const __nv_fp4x2_storage_t src) {\n"
++                "  float2 tmp = __tl_cvt_fp4x2_to_float2(src);\n"
++                "  return __floats2bfloat162_rn(tmp.x, tmp.y);\n"
++                "}"
++            )
++            if "cvt.rn.bf16x2.e2m1x2" not in fp4_txt and old_fp4 in fp4_txt:
++                fp4_h.write_text(
++                    fp4_txt.replace(
++                        old_fp4,
++                        "TL_DEVICE __nv_bfloat162\n"
++                        "__tl_cvt_fp4x2_to_bfloat162(const __nv_fp4x2_storage_t src) {\n"
++                        "#if (__CUDACC_VER_MAJOR__ > 13 ||                                              \\\n"
++                        "     (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) &&             \\\n"
++                        "    defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)\n"
++                        "  uint16_t in_u16 = static_cast<uint16_t>(src);\n"
++                        "  unsigned int out;\n"
++                        '  asm volatile("{\\n"\n'
++                        '               ".reg .b8 byte0;\\n"\n'
++                        '               "mov.b16 {byte0, _}, %1;\\n"\n'
++                        '               "cvt.rn.bf16x2.e2m1x2 %0, byte0;\\n"\n'
++                        '               "}\\n"\n'
++                        '               : "=r"(out)\n'
++                        '               : "h"(in_u16));\n'
++                        "  return *reinterpret_cast<__nv_bfloat162 *>(&out);\n"
++                        "#else\n"
++                        "  float2 tmp = __tl_cvt_fp4x2_to_float2(src);\n"
++                        "  return __floats2bfloat162_rn(tmp.x, tmp.y);\n"
++                        "#endif\n"
++                        "}",
++                    )
++                )
++        fp8_h = tl_cuda_dir / "cuda_fp8.h"
++        if fp8_h.is_file():
++            fp8_txt = fp8_h.read_text()
++            old_fp8_elif = (
++                "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)\n"
++                "  // fp8 -> half2, then two exact cvt.bf16.f16 (no fp32 detour).\n"
++                "  __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(x, __NV_E4M3);\n"
++                "  __nv_bfloat162_raw b;\n"
++                '  asm("cvt.rn.bf16.f16 %0, %1;" : "=h"(b.x) : "h"(h.x));\n'
++                '  asm("cvt.rn.bf16.f16 %0, %1;" : "=h"(b.y) : "h"(h.y));\n'
++                "  return *reinterpret_cast<__nv_bfloat162 *>(&b);\n"
++            )
++            if old_fp8_elif in fp8_txt:
++                fp8_h.write_text(fp8_txt.replace(old_fp8_elif, ""))
++
++
+ @tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True})
+ def sparse_mla_fwd_v41(
+     heads: int,
+@@ -139,6 +200,7 @@ def sparse_mla_fwd_v41(
+     threads: int = 256,
+     segment_chunks: int = SEGMENT_CHUNKS,
+     skip_inactive: bool = True,
++    mxfp8_out: bool = False,
+ ):
+     """Build one schedule of the sparse MLA kernel.
+ 
+@@ -358,61 +420,7 @@ def sparse_mla_fwd_v41(
+             SwaRecords, IdxRecords, chunk, staged_swa, staged_idx, copy_slot
+         )
+ 
+-    from contextlib import suppress
+-    from pathlib import Path
+-
+-    tl_cuda_dir = Path(tilelang.__file__).resolve().parent / "src/tl_templates/cuda"
+-    with suppress(OSError):
+-        fp4_h = tl_cuda_dir / "cuda_fp4.h"
+-        if fp4_h.is_file():
+-            fp4_txt = fp4_h.read_text()
+-            old_fp4 = (
+-                "TL_DEVICE __nv_bfloat162\n"
+-                "__tl_cvt_fp4x2_to_bfloat162(const __nv_fp4x2_storage_t src) {\n"
+-                "  float2 tmp = __tl_cvt_fp4x2_to_float2(src);\n"
+-                "  return __floats2bfloat162_rn(tmp.x, tmp.y);\n"
+-                "}"
+-            )
+-            if "cvt.rn.bf16x2.e2m1x2" not in fp4_txt and old_fp4 in fp4_txt:
+-                fp4_h.write_text(
+-                    fp4_txt.replace(
+-                        old_fp4,
+-                        "TL_DEVICE __nv_bfloat162\n"
+-                        "__tl_cvt_fp4x2_to_bfloat162(const __nv_fp4x2_storage_t src) {\n"
+-                        "#if (__CUDACC_VER_MAJOR__ > 13 ||                                              \\\n"
+-                        "     (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) &&             \\\n"
+-                        "    defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)\n"
+-                        "  uint16_t in_u16 = static_cast<uint16_t>(src);\n"
+-                        "  unsigned int out;\n"
+-                        "  asm volatile(\"{\\n\"\n"
+-                        "               \".reg .b8 byte0;\\n\"\n"
+-                        "               \"mov.b16 {byte0, _}, %1;\\n\"\n"
+-                        "               \"cvt.rn.bf16x2.e2m1x2 %0, byte0;\\n\"\n"
+-                        "               \"}\\n\"\n"
+-                        "               : \"=r\"(out)\n"
+-                        "               : \"h\"(in_u16));\n"
+-                        "  return *reinterpret_cast<__nv_bfloat162 *>(&out);\n"
+-                        "#else\n"
+-                        "  float2 tmp = __tl_cvt_fp4x2_to_float2(src);\n"
+-                        "  return __floats2bfloat162_rn(tmp.x, tmp.y);\n"
+-                        "#endif\n"
+-                        "}",
+-                    )
+-                )
+-        fp8_h = tl_cuda_dir / "cuda_fp8.h"
+-        if fp8_h.is_file():
+-            fp8_txt = fp8_h.read_text()
+-            old_fp8_elif = (
+-                "#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)\n"
+-                "  // fp8 -> half2, then two exact cvt.bf16.f16 (no fp32 detour).\n"
+-                "  __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(x, __NV_E4M3);\n"
+-                "  __nv_bfloat162_raw b;\n"
+-                "  asm(\"cvt.rn.bf16.f16 %0, %1;\" : \"=h\"(b.x) : \"h\"(h.x));\n"
+-                "  asm(\"cvt.rn.bf16.f16 %0, %1;\" : \"=h\"(b.y) : \"h\"(h.y));\n"
+-                "  return *reinterpret_cast<__nv_bfloat162 *>(&b);\n"
+-            )
+-            if old_fp8_elif in fp8_txt:
+-                fp8_h.write_text(fp8_txt.replace(old_fp8_elif, ""))
++    _patch_tilelang_fp_headers()
+ 
+     @T.macro
+     def dequant_swa(staged_swa, staged_swa_fp8, KV_shared):
+@@ -579,6 +587,7 @@ def sparse_mla_fwd_v41(
+         Positions,
+         CosSin,
+         Output,
++        OutScale=None,
+     ):
+         with T.Kernel(head_blocks, rows, threads=threads) as (hb, row):
+             Q_shared = T.alloc_shared([block_H, D], dtype)
+@@ -756,35 +765,46 @@ def sparse_mla_fwd_v41(
+                             bits = T.reinterpret(
+                                 floored * T.float32(_FP8_MAX_INV), T.uint32
+                             )
+-                            exponent = (
+-                                T.Cast(
+-                                    T.int32, ((bits - T.uint32(1)) >> 23) + T.uint32(1)
+-                                )
+-                                - 127
+-                            )
++                            biased = ((bits - T.uint32(1)) >> 23) + T.uint32(1)
++                            exponent = T.Cast(T.int32, biased) - 127
+                             inv[r] = T.reinterpret(
+                                 T.Cast(T.uint32, 127 - exponent) << 23, T.float32
+                             )
+                             scale[r] = T.reinterpret(
+                                 T.Cast(T.uint32, 127 + exponent) << 23, T.float32
+                             )
++                            if mxfp8_out:
++                                hh = h0 + h_base + r // blocks_per_head
++                                if hh < heads:
++                                    OutScale[row, hh, r % blocks_per_head] = T.Cast(
++                                        T.uint8, biased
++                                    )
+                         for r, e in T.Parallel(h_chunk * blocks_per_head, 32):
+                             hh = h0 + h_base + r // blocks_per_head
+                             if hh < heads:
+-                                Output[row, hh, (r % blocks_per_head) * 32 + e] = (
+-                                    T.Cast(
+-                                        T.bfloat16,
++                                if mxfp8_out:
++                                    Output[row, hh, (r % blocks_per_head) * 32 + e] = (
++                                        T.Cast(T.float8_e4m3fn, X[r, e] * inv[r])
++                                    )
++                                else:
++                                    Output[row, hh, (r % blocks_per_head) * 32 + e] = (
+                                         T.Cast(
+-                                            T.float32,
+-                                            T.Cast(T.float8_e4m3fn, X[r, e] * inv[r]),
++                                            T.bfloat16,
++                                            T.Cast(
++                                                T.float32,
++                                                T.Cast(T.float8_e4m3fn, X[r, e] * inv[r]),
++                                            )
++                                            * scale[r],
+                                         )
+-                                        * scale[r],
+                                     )
+-                                )
+             else:
+                 for h, d in T.Parallel(block_H, D):
+                     if h0 + h < heads:
+                         Output[row, h0 + h, d] = 0
++                if mxfp8_out:
++                    for h, b in T.Parallel(block_H, blocks_per_head):
++                        if h0 + h < heads:
++                            OutScale[row, h0 + h, b] = T.Cast(T.uint8, 127)
+ 
+     @T.macro
+     def decode_body(
+@@ -802,6 +822,7 @@ def sparse_mla_fwd_v41(
+         Partial,
+         PartialStats,
+         Output,
++        OutScale=None,
+     ):
+         with T.Kernel(segments, head_blocks, rows, threads=threads) as (seg, hb, row):
+             pdl.chain()
+@@ -981,28 +1002,107 @@ def sparse_mla_fwd_v41(
+                 L = 1.0 / L
+                 for d in T.Parallel(D):
+                     O_shared[0, d] = T.fmul(o[d], L)
+-                wo_input(O_shared, 1, None, cs_shared, X, amax, inv, scale)
+-                for d in T.Parallel(D):
+-                    Output[rc, hc, d] = O_shared[0, d]
++                if mxfp8_out:
++                    half = ROPE_DIM // 2
++                    for i in T.Parallel(half):
++                        first = T.Cast(T.float32, O_shared[0, NOPE_DIM + 2 * i])
++                        second = T.Cast(T.float32, O_shared[0, NOPE_DIM + 2 * i + 1])
++                        cosine = cs_shared[i]
++                        sine = cs_shared[half + i]
++                        O_shared[0, NOPE_DIM + 2 * i] = T.Cast(
++                            T.bfloat16, T.ieee_fmaf(first, cosine, second * sine)
++                        )
++                        O_shared[0, NOPE_DIM + 2 * i + 1] = T.Cast(
++                            T.bfloat16, T.ieee_fmaf(first, -sine, second * cosine)
++                        )
++                    T.sync_threads()
++                    for b, e in T.Parallel(D // 32, 32):
++                        X[b, e] = T.Cast(T.float32, O_shared[0, b * 32 + e])
++                    T.reduce_absmax(X, amax, dim=1)
++                    for b in T.Parallel(D // 32):
++                        floored = T.max(amax[b], T.float32(_AMAX_FLOOR))
++                        bits = T.reinterpret(
++                            floored * T.float32(_FP8_MAX_INV), T.uint32
++                        )
++                        biased = ((bits - T.uint32(1)) >> 23) + T.uint32(1)
++                        exponent = T.Cast(T.int32, biased) - 127
++                        inv[b] = T.reinterpret(
++                            T.Cast(T.uint32, 127 - exponent) << 23, T.float32
++                        )
++                        OutScale[rc, hc, b] = T.Cast(T.uint8, biased)
++                    for b, e in T.Parallel(D // 32, 32):
++                        Output[rc, hc, b * 32 + e] = T.Cast(
++                            T.float8_e4m3fn, X[b, e] * inv[b]
++                        )
++                else:
++                    wo_input(O_shared, 1, None, cs_shared, X, amax, inv, scale)
++                    for d in T.Parallel(D):
++                        Output[rc, hc, d] = O_shared[0, d]
+             else:
+                 for d in T.Parallel(D):
+                     Output[rc, hc, d] = 0
++                if mxfp8_out:
++                    for b in T.Parallel(D // 32):
++                        OutScale[rc, hc, b] = T.Cast(T.uint8, 127)
+ 
+     # SWA-only layers (idx_width == 0) compile without the indexed tensors.
+     if schedule == "extend":
++        if mxfp8_out:
++            if idx_blocks:
++
++                @T.prim_func
++                def sparse_mla(
++                    Q: T.Tensor([rows, heads, D], dtype),
++                    SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++                    SwaIndices: T.Tensor([rows, swa_width], T.int32),
++                    SwaLengths: T.Tensor([rows], T.int32),
++                    IdxRecords: T.StridedTensor([idx_pool, idx_bytes], [idx_stride, 1], T.uint8),
++                    IdxIndices: T.Tensor([rows, idx_width], T.int32),
++                    IdxLengths: T.Tensor([rows], T.int32),
++                    IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
++                    Sinks: T.Tensor([heads], accum_dtype),
++                    Positions: T.Tensor([rows], T.int64),
++                    CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++                    Output: T.Tensor([rows, heads, D], T.float8_e4m3fn),
++                    OutScale: T.Tensor([rows, heads, D // 32], T.uint8),
++                ):
++                    extend_body(
++                        Q, SwaRecords, SwaIndices, SwaLengths,
++                        IdxRecords, IdxIndices, IdxLengths, IdxPageTable,
++                        Sinks, Positions, CosSin, Output, OutScale,
++                    )
++
++                return sparse_mla
++
++            @T.prim_func
++            def sparse_mla(
++                Q: T.Tensor([rows, heads, D], dtype),
++                SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++                SwaIndices: T.Tensor([rows, swa_width], T.int32),
++                SwaLengths: T.Tensor([rows], T.int32),
++                Sinks: T.Tensor([heads], accum_dtype),
++                Positions: T.Tensor([rows], T.int64),
++                CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++                Output: T.Tensor([rows, heads, D], T.float8_e4m3fn),
++                OutScale: T.Tensor([rows, heads, D // 32], T.uint8),
++            ):
++                extend_body(
++                    Q, SwaRecords, SwaIndices, SwaLengths,
++                    None, None, None, None,
++                    Sinks, Positions, CosSin, Output, OutScale,
++                )
++
++            return sparse_mla
++
+         if idx_blocks:
+ 
+             @T.prim_func
+             def sparse_mla(
+                 Q: T.Tensor([rows, heads, D], dtype),
+-                SwaRecords: T.StridedTensor(
+-                    [swa_pool, swa_bytes], [swa_stride, 1], T.uint8
+-                ),
++                SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
+                 SwaIndices: T.Tensor([rows, swa_width], T.int32),
+                 SwaLengths: T.Tensor([rows], T.int32),
+-                IdxRecords: T.StridedTensor(
+-                    [idx_pool, idx_bytes], [idx_stride, 1], T.uint8
+-                ),
++                IdxRecords: T.StridedTensor([idx_pool, idx_bytes], [idx_stride, 1], T.uint8),
+                 IdxIndices: T.Tensor([rows, idx_width], T.int32),
+                 IdxLengths: T.Tensor([rows], T.int32),
+                 IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
+@@ -1012,18 +1112,9 @@ def sparse_mla_fwd_v41(
+                 Output: T.Tensor([rows, heads, D], dtype),
+             ):
+                 extend_body(
+-                    Q,
+-                    SwaRecords,
+-                    SwaIndices,
+-                    SwaLengths,
+-                    IdxRecords,
+-                    IdxIndices,
+-                    IdxLengths,
+-                    IdxPageTable,
+-                    Sinks,
+-                    Positions,
+-                    CosSin,
+-                    Output,
++                    Q, SwaRecords, SwaIndices, SwaLengths,
++                    IdxRecords, IdxIndices, IdxLengths, IdxPageTable,
++                    Sinks, Positions, CosSin, Output,
+                 )
+ 
+             return sparse_mla
+@@ -1031,9 +1122,7 @@ def sparse_mla_fwd_v41(
+         @T.prim_func
+         def sparse_mla(
+             Q: T.Tensor([rows, heads, D], dtype),
+-            SwaRecords: T.StridedTensor(
+-                [swa_pool, swa_bytes], [swa_stride, 1], T.uint8
+-            ),
++            SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
+             SwaIndices: T.Tensor([rows, swa_width], T.int32),
+             SwaLengths: T.Tensor([rows], T.int32),
+             Sinks: T.Tensor([heads], accum_dtype),
+@@ -1042,18 +1131,60 @@ def sparse_mla_fwd_v41(
+             Output: T.Tensor([rows, heads, D], dtype),
+         ):
+             extend_body(
+-                Q,
+-                SwaRecords,
+-                SwaIndices,
+-                SwaLengths,
+-                None,
+-                None,
+-                None,
+-                None,
+-                Sinks,
+-                Positions,
+-                CosSin,
+-                Output,
++                Q, SwaRecords, SwaIndices, SwaLengths,
++                None, None, None, None,
++                Sinks, Positions, CosSin, Output,
++            )
++
++        return sparse_mla
++
++    if mxfp8_out:
++        if idx_blocks:
++
++            @T.prim_func
++            def sparse_mla(
++                Q: T.Tensor([rows, heads, D], dtype),
++                SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++                SwaIndices: T.Tensor([rows, swa_width], T.int32),
++                SwaLengths: T.Tensor([rows], T.int32),
++                IdxRecords: T.StridedTensor([idx_pool, idx_bytes], [idx_stride, 1], T.uint8),
++                IdxIndices: T.Tensor([rows, idx_width], T.int32),
++                IdxLengths: T.Tensor([rows], T.int32),
++                IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
++                Sinks: T.Tensor([heads], accum_dtype),
++                Positions: T.Tensor([rows], T.int64),
++                CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++                Partial: T.Tensor([rows, segments, heads, D], accum_dtype),
++                PartialStats: T.Tensor([rows, segments, heads, 2], accum_dtype),
++                Output: T.Tensor([rows, heads, D], T.float8_e4m3fn),
++                OutScale: T.Tensor([rows, heads, D // 32], T.uint8),
++            ):
++                decode_body(
++                    Q, SwaRecords, SwaIndices, SwaLengths,
++                    IdxRecords, IdxIndices, IdxLengths, IdxPageTable,
++                    Sinks, Positions, CosSin, Partial, PartialStats, Output, OutScale,
++                )
++
++            return sparse_mla
++
++        @T.prim_func
++        def sparse_mla(
++            Q: T.Tensor([rows, heads, D], dtype),
++            SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++            SwaIndices: T.Tensor([rows, swa_width], T.int32),
++            SwaLengths: T.Tensor([rows], T.int32),
++            Sinks: T.Tensor([heads], accum_dtype),
++            Positions: T.Tensor([rows], T.int64),
++            CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++            Partial: T.Tensor([rows, segments, heads, D], accum_dtype),
++            PartialStats: T.Tensor([rows, segments, heads, 2], accum_dtype),
++            Output: T.Tensor([rows, heads, D], T.float8_e4m3fn),
++            OutScale: T.Tensor([rows, heads, D // 32], T.uint8),
++        ):
++            decode_body(
++                Q, SwaRecords, SwaIndices, SwaLengths,
++                None, None, None, None,
++                Sinks, Positions, CosSin, Partial, PartialStats, Output, OutScale,
+             )
+ 
+         return sparse_mla
+@@ -1063,14 +1194,10 @@ def sparse_mla_fwd_v41(
+         @T.prim_func
+         def sparse_mla(
+             Q: T.Tensor([rows, heads, D], dtype),
+-            SwaRecords: T.StridedTensor(
+-                [swa_pool, swa_bytes], [swa_stride, 1], T.uint8
+-            ),
++            SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
+             SwaIndices: T.Tensor([rows, swa_width], T.int32),
+             SwaLengths: T.Tensor([rows], T.int32),
+-            IdxRecords: T.StridedTensor(
+-                [idx_pool, idx_bytes], [idx_stride, 1], T.uint8
+-            ),
++            IdxRecords: T.StridedTensor([idx_pool, idx_bytes], [idx_stride, 1], T.uint8),
+             IdxIndices: T.Tensor([rows, idx_width], T.int32),
+             IdxLengths: T.Tensor([rows], T.int32),
+             IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
+@@ -1082,20 +1209,9 @@ def sparse_mla_fwd_v41(
+             Output: T.Tensor([rows, heads, D], dtype),
+         ):
+             decode_body(
+-                Q,
+-                SwaRecords,
+-                SwaIndices,
+-                SwaLengths,
+-                IdxRecords,
+-                IdxIndices,
+-                IdxLengths,
+-                IdxPageTable,
+-                Sinks,
+-                Positions,
+-                CosSin,
+-                Partial,
+-                PartialStats,
+-                Output,
++                Q, SwaRecords, SwaIndices, SwaLengths,
++                IdxRecords, IdxIndices, IdxLengths, IdxPageTable,
++                Sinks, Positions, CosSin, Partial, PartialStats, Output,
+             )
+ 
+         return sparse_mla
+@@ -1114,87 +1230,785 @@ def sparse_mla_fwd_v41(
+         Output: T.Tensor([rows, heads, D], dtype),
+     ):
+         decode_body(
+-            Q,
+-            SwaRecords,
+-            SwaIndices,
+-            SwaLengths,
+-            None,
+-            None,
+-            None,
+-            None,
+-            Sinks,
+-            Positions,
+-            CosSin,
+-            Partial,
+-            PartialStats,
+-            Output,
++            Q, SwaRecords, SwaIndices, SwaLengths,
++            None, None, None, None,
++            Sinks, Positions, CosSin, Partial, PartialStats, Output,
+         )
+ 
+     return sparse_mla
+ 
+ 
+-class SparseMlaV41Plan:
+-    """The kernels for one layer shape.
++@tilelang.jit(
++    pass_configs={
++        tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
++    },
++)
++def sparse_mla_fwd_v41_tp8_transposed(
++    heads: int,
++    swa_width: int,
++    idx_width: int,
++    idx_page_size: int = 64,
++    schedule: str = "extend",
++    sm_scale: float = HEAD_DIM**-0.5,
++    block_H: int = 8,
++    block_I: int = 64,
++    threads: int = 128,
++    segment_chunks: int = 2,
++    skip_inactive: bool = True,
++    swa_page_size: int = 1,
++    mxfp8_out: bool = False,
++):
++    """Pure BF16 transposed Sparse MLA for TP=8 (heads=8, BI=64, G=2, threads=128).
+ 
+-    All kernels implement the same arithmetic, fixed by ``segment_chunks`` and
+-    ``block_I``, so choosing one by row count never changes results:
++    Computes S^T = K @ Q^T ([64, 512] @ [8, 512]^T -> [64, 8]) and
++    O^T = V^T @ P^T ([512, 64] @ [64, 8] -> [512, 8]) with ZERO 50% head padding,
++    4 active warps/CTA, and 2x fewer chunks (10 vs 20) while preserving exact
++    128-key segment boundaries (G * BI = 128) across BOTH extend and decode so
++    solo (decode) and batched (extend) are bit-for-bit identical (0/182 invariance).
++    """
++    assert heads == 8 and block_H == 8 and block_I == 64 and threads == 128
++    assert schedule in ("extend", "decode"), schedule
++    assert swa_width > 0 and swa_width % 64 == 0 and idx_width % 64 == 0
+ 
+-    - ``decode`` with ``split_block_H``-head blocks while it fits one wave of
+-      CTAs (``split_max_rows``);
+-    - ``decode`` with ``block_H``-head blocks while it needs at most
+-      ``DECODE_MAX_WAVES`` waves (``decode_max_rows``);
+-    - ``extend`` with ``block_H``-head blocks above that.
++    rows, swa_pool, swa_stride, idx_pool, idx_stride, idx_pages = T.dynamic(
++        "rows, swa_pool, swa_stride, idx_pool, idx_stride, idx_pages"
++    )
++    positions_max = T.dynamic("positions_max")
++    swa_bytes = swa_page_size * SWA_RECORD_BYTES
++    idx_bytes = idx_page_size * IDX_RECORD_BYTES
+ 
+-    The plan holds no buffers: ``scratch_specs(rows)`` lists the segment
+-    workspace the decode kernels need, which a caller can borrow from a shared
+-    workspace. ``run`` only launches kernels and can be captured in a CUDA
+-    graph.
++    D = HEAD_DIM
++    BI = 64
++    BH = 8
++    G = segment_chunks
++    dtype = T.bfloat16
++    accum_dtype = T.float32
++    scale_log2 = sm_scale * LOG2E
++    blocks_per_head = D // 32
++    half_rope = ROPE_DIM // 2
+ 
+-    The constructor takes ``routes``' arguments; ``calls`` lists the kernels a
+-    plan of those arguments makes, for declaring them before it is built.
+-    """
++    swa_blocks = swa_width // BI
++    idx_blocks = idx_width // BI
++    chunks = swa_blocks + idx_blocks
++    segments = tilelang.cdiv(chunks, G)
++    slot_count = chunks * BI if schedule == "extend" else G * BI
+ 
+-    def __init__(self, *args, **kwargs):
+-        routes = self.routes(*args, **kwargs)
+-        self.max_rows = routes.max_rows
+-        self.idx_width = routes.idx_width
+-        self.swa_bytes = routes.swa_bytes
+-        self.idx_bytes = routes.idx_bytes
+-        self.decode_max_rows = routes.decode_max_rows
+-        self.split_max_rows = routes.split_max_rows
+-        self.kernels = {
+-            name: function(*call_args, **call_kwargs)
+-            for name, (function, call_args, call_kwargs) in routes.kernels.items()
+-        }
+-        self.segments, self.heads = routes.segments, routes.heads
++    swa_segs = SWA_RECORD_BYTES // 16  # 33
++    idx_segs = IDX_RECORD_BYTES // 16  # 18
++    # 19,008 B = 36 * 528 (holds a 32-row SWA half) = 66 * 288 (holds a full 64-row IDX chunk)!
++    staged_bytes = 19008
++    swa_rows = staged_bytes // SWA_RECORD_BYTES  # 36
++    idx_rows = staged_bytes // IDX_RECORD_BYTES  # 66
++    swa_half_copies = tilelang.cdiv(32 * swa_segs, threads)  # 9
++    idx_copies = tilelang.cdiv(64 * idx_segs, threads)       # 9 (exact: 64*18 = 1152 = 9*128)
++    copies = max(swa_half_copies, idx_copies)
+ 
+-    @staticmethod
+-    def routes(
+-        heads,
+-        swa_width,
+-        idx_width,
+-        idx_page_size=64,
+-        *,
+-        swa_page_size=1,
+-        max_rows,
+-        segment_chunks=SEGMENT_CHUNKS,
+-        decode_max_rows=None,
+-        split_max_rows=None,
+-        sm_scale=HEAD_DIM**-0.5,
+-        block_H=32,
+-        split_block_H=16,
+-        block_I=32,
+-        threads=256,
+-        device="cuda",
+-    ) -> SimpleNamespace:
+-        """The plan's segments, route bounds and kernels (``prepare.call``s by
+-        route name) for one layer shape."""
+-        shape = (heads, swa_width, idx_width, idx_page_size)
++    _patch_tilelang_fp_headers()
++
++    @T.macro
++    def gather_swa(SwaIndices, SwaLengths, row, first, count, slots, base):
++        for i in T.Parallel(count):
++            pos = first + i
++            slot = SwaIndices[row, T.min(pos, swa_width - 1)]
++            slots[base + i] = T.if_then_else(
++                (pos < swa_width) & (pos < SwaLengths[row]) & (slot >= 0), slot, -1
++            )
++
++    @T.macro
++    def gather_idx(IdxIndices, IdxLengths, IdxPageTable, row, first, count, slots, base):
++        for i in T.Parallel(count):
++            pos = first + i
++            logical = IdxIndices[row, T.min(pos, idx_width - 1)]
++            page = IdxPageTable[
++                row, T.min(T.max(logical, 0) // idx_page_size, idx_pages - 1)
++            ]
++            slots[base + i] = T.if_then_else(
++                (pos < idx_width) & (pos < IdxLengths[row]) & (logical >= 0),
++                page * idx_page_size + logical % idx_page_size,
++                -1,
++            )
++
++    @T.macro
++    def stage_swa_half(SwaRecords, slots, base, staged_swa, copy_slot):
++        tx = T.get_thread_binding()
++        for k in T.unroll(swa_half_copies):
++            e = k * threads + tx
++            copy_slot[k] = T.if_then_else(e < 32 * swa_segs, slots[base + e // swa_segs], -1)
++        for k in T.unroll(swa_half_copies):
++            e = k * threads + tx
++            if e < 32 * swa_segs:
++                slot = copy_slot[k]
++                valid = slot >= 0
++                i = e // swa_segs
++                s = e % swa_segs
++                page = slot // swa_page_size
++                off = (slot % swa_page_size) * SWA_RECORD_BYTES + s * 16
++                T.ptx_cp_async(
++                    T.access_ptr(staged_swa[i, s * 16], "w", 16),
++                    T.access_ptr(
++                        SwaRecords[T.if_then_else(valid, page, 0), T.if_then_else(valid, off, 0)],
++                        "r",
++                        16,
++                    ),
++                    16,
++                    valid,
++                )
++        T.ptx_commit_group()
++
++    @T.macro
++    def stage_idx_full(IdxRecords, slots, base, staged_idx, copy_slot):
++        tx = T.get_thread_binding()
++        for k in T.unroll(idx_copies):
++            e = k * threads + tx
++            copy_slot[k] = slots[base + e // idx_segs]
++        for k in T.unroll(idx_copies):
++            e = k * threads + tx
++            slot = copy_slot[k]
++            valid = slot >= 0
++            i = e // idx_segs
++            s = e % idx_segs
++            page = slot // idx_page_size
++            off = (slot % idx_page_size) * IDX_RECORD_BYTES + s * 16
++            T.ptx_cp_async(
++                T.access_ptr(staged_idx[i, s * 16], "w", 16),
++                T.access_ptr(
++                    IdxRecords[T.if_then_else(valid, page, 0), T.if_then_else(valid, off, 0)],
++                    "r",
++                    16,
++                ),
++                16,
++                valid,
++            )
++        T.ptx_commit_group()
++
++    @T.macro
++    def stage_chunk_start(SwaRecords, IdxRecords, chunk, slots, base, staged_swa, staged_idx, copy_slot):
++        is_swa = True if not idx_blocks else chunk < swa_blocks
++        if is_swa:
++            stage_swa_half(SwaRecords, slots, base, staged_swa, copy_slot)
++        else:
++            stage_idx_full(IdxRecords, slots, base, staged_idx, copy_slot)
++
++    @T.macro
++    def dequant_swa_half(staged_swa, staged_swa_fp8, KV_shared, row_off):
++        for tx in T.thread_binding(threads, thread="threadIdx.x"):
++            for step in T.unroll(32 * D // (threads * 8)):
++                flat = (step * threads + tx) * 8
++                i = flat // D
++                d0 = flat % D
++                scale = T.reinterpret(
++                    T.shift_left(T.cast(staged_swa[i, D + d0 // SWA_GROUP], T.uint16), T.uint16(7)),
++                    dtype,
++                )
++                for v in T.vectorized(8):
++                    KV_shared[row_off + i, d0 + v] = T.cast(staged_swa_fp8[i, d0 + v], dtype) * scale
++
++    @T.macro
++    def dequant_idx_full(staged_idx_fp8, staged_idx_fp4, KV_shared):
++        for tx in T.thread_binding(threads, thread="threadIdx.x"):
++            for k in T.unroll(BI * D // (threads * 16)):
++                pos = (k * threads + tx) * 16
++                i = pos // D
++                d0 = pos % D
++                scale = T.cast(staged_idx_fp8[i, D // 2 + d0 // IDX_GROUP], dtype)
++                for j in T.vectorized(16):
++                    KV_shared[i, d0 + j] = T.cast(staged_idx_fp4[i, d0 + j], dtype) * scale
++
++    @T.macro
++    def chunk_update_t(Q_shared, KV_shared, slots, base, P_T, acc_s, acc_g, m_g, l_g, m_prev, alpha, row_sum):
++        T.clear(acc_s)
++        T.gemm(KV_shared, Q_shared, acc_s, transpose_B=True)
++        for i, h in T.Parallel(BI, BH):
++            acc_s[i, h] = T.if_then_else(
++                slots[base + i] >= 0,
++                T.fmul(acc_s[i, h], scale_log2),
++                -T.infinity(accum_dtype),
++            )
++        T.copy(m_g, m_prev)
++        T.reduce_max(acc_s, m_g, dim=0, clear=True)
++        for h in T.Parallel(BH):
++            m_g[h] = T.max(m_g[h], m_prev[h])
++            alpha[h] = T.if_then_else(
++                m_prev[h] == -T.infinity(accum_dtype), 0, T.exp2(m_prev[h] - m_g[h])
++            )
++        for i, h in T.Parallel(BI, BH):
++            acc_s[i, h] = T.if_then_else(
++                acc_s[i, h] != -T.infinity(accum_dtype),
++                T.exp2(acc_s[i, h] - m_g[h]),
++                0,
++            )
++        T.reduce_sum(acc_s, row_sum, dim=0)
++        for h in T.Parallel(BH):
++            l_g[h] = T.fma(l_g[h], alpha[h], row_sum[h])
++        for d, h in T.Parallel(D, BH):
++            acc_g[d, h] = T.fmul(acc_g[d, h], alpha[h])
++        for i, h in T.Parallel(BI, BH):
++            P_T[i, h] = T.Cast(dtype, acc_s[i, h])
++        T.sync_threads()
++        T.gemm(KV_shared, P_T, acc_g, transpose_A=True)
++
++    @T.macro
++    def row_active(SwaLengths, IdxLengths, row):
++        if not idx_blocks:
++            return SwaLengths[row] > 0
++        return (SwaLengths[row] > 0) | (IdxLengths[row] > 0)
++
++    @T.macro
++    def seg_active(seg, SwaLengths, IdxLengths, row):
++        swa_active = (seg * G < swa_blocks) & (seg * G * BI < SwaLengths[row])
++        if not idx_blocks:
++            return swa_active
++        idx_first = T.max(seg * G - swa_blocks, 0) * BI
++        return swa_active | (
++            (seg * G + G > swa_blocks) & (seg * G < chunks) & (idx_first < IdxLengths[row])
++        )
++
++    @T.macro
++    def extend_body(
++        Q, SwaRecords, SwaIndices, SwaLengths,
++        IdxRecords, IdxIndices, IdxLengths, IdxPageTable,
++        Sinks, Positions, CosSin, Output, OutScale=None,
++    ):
++        with T.Kernel(rows, threads=threads) as row:
++            Q_shared = T.alloc_shared([BH, D], dtype)
++            KV_shared = T.alloc_shared([BI, D], dtype)
++            P_T = T.alloc_shared([BI, BH], dtype)
++            cs_shared = T.alloc_shared([ROPE_DIM], accum_dtype)
++            staged_swa = T.alloc_shared([swa_rows, SWA_RECORD_BYTES], T.uint8)
++            staged_swa_fp8 = T.view(staged_swa, dtype=T.float8_e4m3fn)
++            staged_idx = T.view(staged_swa, [idx_rows, IDX_RECORD_BYTES], T.uint8)
++            staged_idx_fp8 = T.view(staged_swa, [idx_rows, IDX_RECORD_BYTES], T.float8_e4m3fn)
++            staged_idx_fp4 = T.view(staged_swa, [idx_rows, IDX_RECORD_BYTES * 2], T.float4_e2m1fn)
++            slots = T.alloc_shared([slot_count], T.int32)
++            copy_slot = T.alloc_local([copies], T.int32)
++
++            acc_s = T.alloc_fragment([BI, BH], accum_dtype)
++            acc_g = T.alloc_fragment([D, BH], accum_dtype)
++            acc_o = T.alloc_fragment([D, BH], accum_dtype)
++            m_g = T.alloc_fragment([BH], accum_dtype)
++            l_g = T.alloc_fragment([BH], accum_dtype)
++            m_prev = T.alloc_fragment([BH], accum_dtype)
++            alpha = T.alloc_fragment([BH], accum_dtype)
++            row_sum = T.alloc_fragment([BH], accum_dtype)
++            M = T.alloc_fragment([BH], accum_dtype)
++            L = T.alloc_fragment([BH], accum_dtype)
++            a = T.alloc_fragment([BH], accum_dtype)
++            b = T.alloc_fragment([BH], accum_dtype)
++            X = T.alloc_fragment([BH * blocks_per_head, 32], accum_dtype)
++            amax = T.alloc_fragment([BH * blocks_per_head], accum_dtype)
++            inv = T.alloc_fragment([BH * blocks_per_head], accum_dtype)
++            scale = T.alloc_fragment([BH * blocks_per_head], accum_dtype)
++
++            for h in T.Parallel(BH):
++                M[h] = T.fmul(Sinks[h], LOG2E)
++            pos_ext = Positions[row]
++            for i in T.Parallel(ROPE_DIM):
++                cs_shared[i] = CosSin[pos_ext, i]
++            pdl.chain()
++
++            if row_active(SwaLengths, IdxLengths, row):
++                gather_swa(SwaIndices, SwaLengths, row, 0, swa_blocks * BI, slots, 0)
++                if idx_blocks:
++                    gather_idx(IdxIndices, IdxLengths, IdxPageTable, row, 0, idx_blocks * BI, slots, swa_blocks * BI)
++                T.sync_threads()
++                stage_chunk_start(SwaRecords, IdxRecords, 0, slots, 0, staged_swa, staged_idx, copy_slot)
++                T.copy(Q[row, :, :], Q_shared)
++                T.sync_threads()
++                T.fill(acc_o, 0)
++                T.fill(L, 1)
++
++                active_segs = T.alloc_var(T.int32)
++                active_end = T.alloc_var(T.int32)
++                if idx_blocks and skip_inactive and swa_blocks % G == 0:
++                    active_segs = (swa_blocks // G) + T.min(
++                        tilelang.cdiv(T.max(IdxLengths[row], 0), G * BI),
++                        segments - (swa_blocks // G),
++                    )
++                    active_end = T.min(active_segs * G, chunks)
++                else:
++                    active_segs = segments
++                    active_end = chunks
++
++                for seg in T.serial(active_segs):
++                    T.fill(acc_g, 0)
++                    T.fill(l_g, 0)
++                    T.fill(m_g, -T.infinity(accum_dtype))
++                    for c in T.serial(G):
++                        chunk = seg * G + c
++                        if chunk < chunks:
++                            is_swa = True if not idx_blocks else chunk < swa_blocks
++                            if is_swa:
++                                T.ptx_wait_group(0)
++                                T.sync_threads()
++                                dequant_swa_half(staged_swa, staged_swa_fp8, KV_shared, 0)
++                                T.sync_threads()
++                                stage_swa_half(SwaRecords, slots, chunk * BI + 32, staged_swa, copy_slot)
++                                T.ptx_wait_group(0)
++                                T.sync_threads()
++                                dequant_swa_half(staged_swa, staged_swa_fp8, KV_shared, 32)
++                            else:
++                                T.ptx_wait_group(0)
++                                T.sync_threads()
++                                dequant_idx_full(staged_idx_fp8, staged_idx_fp4, KV_shared)
++                            T.sync_threads()
++                            if chunk + 1 < active_end:
++                                stage_chunk_start(SwaRecords, IdxRecords, chunk + 1, slots, (chunk + 1) * BI, staged_swa, staged_idx, copy_slot)
++                            chunk_update_t(Q_shared, KV_shared, slots, chunk * BI, P_T, acc_s, acc_g, m_g, l_g, m_prev, alpha, row_sum)
++                    for h in T.Parallel(BH):
++                        m_new = T.max(M[h], m_g[h])
++                        a[h] = T.exp2(M[h] - m_new)
++                        b[h] = T.exp2(m_g[h] - m_new)
++                        L[h] = T.fma(l_g[h], b[h], T.fmul(L[h], a[h]))
++                        M[h] = m_new
++                    for d, h in T.Parallel(D, BH):
++                        acc_o[d, h] = T.fma(acc_g[d, h], b[h], T.fmul(acc_o[d, h], a[h]))
++
++                for h in T.Parallel(BH):
++                    L[h] = 1.0 / L[h]
++                T.sync_threads()
++                for d, h in T.Parallel(D, BH):
++                    Q_shared[h, d] = T.fmul(acc_o[d, h], L[h])
++                T.sync_threads()
++                for h, i in T.Parallel(BH, half_rope):
++                    first = T.Cast(T.float32, Q_shared[h, NOPE_DIM + 2 * i])
++                    second = T.Cast(T.float32, Q_shared[h, NOPE_DIM + 2 * i + 1])
++                    cosine = cs_shared[i]
++                    sine = cs_shared[half_rope + i]
++                    Q_shared[h, NOPE_DIM + 2 * i] = T.Cast(T.bfloat16, T.ieee_fmaf(first, cosine, second * sine))
++                    Q_shared[h, NOPE_DIM + 2 * i + 1] = T.Cast(T.bfloat16, T.ieee_fmaf(first, -sine, second * cosine))
++                T.sync_threads()
++                for r, e in T.Parallel(BH * blocks_per_head, 32):
++                    X[r, e] = T.Cast(T.float32, Q_shared[r // blocks_per_head, (r % blocks_per_head) * 32 + e])
++                T.reduce_absmax(X, amax, dim=1)
++                for r in T.Parallel(BH * blocks_per_head):
++                    floored = T.max(amax[r], T.float32(_AMAX_FLOOR))
++                    bits = T.reinterpret(floored * T.float32(_FP8_MAX_INV), T.uint32)
++                    biased = ((bits - T.uint32(1)) >> 23) + T.uint32(1)
++                    exponent = T.Cast(T.int32, biased) - 127
++                    inv[r] = T.reinterpret(T.Cast(T.uint32, 127 - exponent) << 23, T.float32)
++                    scale[r] = T.reinterpret(T.Cast(T.uint32, 127 + exponent) << 23, T.float32)
++                    if mxfp8_out:
++                        OutScale[row, r // blocks_per_head, r % blocks_per_head] = T.Cast(T.uint8, biased)
++                for r, e in T.Parallel(BH * blocks_per_head, 32):
++                    hh = r // blocks_per_head
++                    dd = (r % blocks_per_head) * 32 + e
++                    if mxfp8_out:
++                        Output[row, hh, dd] = T.Cast(T.float8_e4m3fn, X[r, e] * inv[r])
++                    else:
++                        Output[row, hh, dd] = T.Cast(
++                            T.bfloat16,
++                            T.Cast(T.float32, T.Cast(T.float8_e4m3fn, X[r, e] * inv[r])) * scale[r],
++                        )
++            else:
++                for h, d in T.Parallel(BH, D):
++                    Output[row, h, d] = 0
++                if mxfp8_out:
++                    for h, b_i in T.Parallel(BH, blocks_per_head):
++                        OutScale[row, h, b_i] = T.Cast(T.uint8, 127)
++
++    @T.macro
++    def decode_body(
++        Q, SwaRecords, SwaIndices, SwaLengths,
++        IdxRecords, IdxIndices, IdxLengths, IdxPageTable,
++        Sinks, Positions, CosSin, Partial, PartialStats, Output, OutScale=None,
++    ):
++        with T.Kernel(segments, rows, threads=threads) as (seg, row):
++            pdl.chain()
++            Q_shared = T.alloc_shared([BH, D], dtype)
++            KV_shared = T.alloc_shared([BI, D], dtype)
++            P_T = T.alloc_shared([BI, BH], dtype)
++            staged_swa = T.alloc_shared([swa_rows, SWA_RECORD_BYTES], T.uint8)
++            staged_swa_fp8 = T.view(staged_swa, dtype=T.float8_e4m3fn)
++            staged_idx = T.view(staged_swa, [idx_rows, IDX_RECORD_BYTES], T.uint8)
++            staged_idx_fp8 = T.view(staged_swa, [idx_rows, IDX_RECORD_BYTES], T.float8_e4m3fn)
++            staged_idx_fp4 = T.view(staged_swa, [idx_rows, IDX_RECORD_BYTES * 2], T.float4_e2m1fn)
++            slots = T.alloc_shared([slot_count], T.int32)
++            copy_slot = T.alloc_local([copies], T.int32)
++            acc_s = T.alloc_fragment([BI, BH], accum_dtype)
++            acc_g = T.alloc_fragment([D, BH], accum_dtype)
++            m_g = T.alloc_fragment([BH], accum_dtype)
++            l_g = T.alloc_fragment([BH], accum_dtype)
++            m_prev = T.alloc_fragment([BH], accum_dtype)
++            alpha = T.alloc_fragment([BH], accum_dtype)
++            row_sum = T.alloc_fragment([BH], accum_dtype)
++
++            if not skip_inactive or seg_active(seg, SwaLengths, IdxLengths, row):
++                if not idx_blocks:
++                    gather_swa(SwaIndices, SwaLengths, row, seg * G * BI, G * BI, slots, 0)
++                elif swa_blocks % G == 0:
++                    if seg * G < swa_blocks:
++                        gather_swa(SwaIndices, SwaLengths, row, seg * G * BI, G * BI, slots, 0)
++                    else:
++                        gather_idx(IdxIndices, IdxLengths, IdxPageTable, row, (seg * G - swa_blocks) * BI, G * BI, slots, 0)
++                else:
++                    for c in T.serial(G):
++                        chunk = seg * G + c
++                        if chunk < swa_blocks:
++                            gather_swa(SwaIndices, SwaLengths, row, chunk * BI, BI, slots, c * BI)
++                        elif chunk < chunks:
++                            gather_idx(IdxIndices, IdxLengths, IdxPageTable, row, (chunk - swa_blocks) * BI, BI, slots, c * BI)
++                T.sync_threads()
++                stage_chunk_start(SwaRecords, IdxRecords, seg * G, slots, 0, staged_swa, staged_idx, copy_slot)
++                T.copy(Q[row, :, :], Q_shared)
++                T.sync_threads()
++                T.fill(acc_g, 0)
++                T.fill(l_g, 0)
++                T.fill(m_g, -T.infinity(accum_dtype))
++                for c in T.serial(G):
++                    chunk = seg * G + c
++                    if chunk < chunks:
++                        is_swa = True if not idx_blocks else chunk < swa_blocks
++                        if is_swa:
++                            T.ptx_wait_group(0)
++                            T.sync_threads()
++                            dequant_swa_half(staged_swa, staged_swa_fp8, KV_shared, 0)
++                            T.sync_threads()
++                            stage_swa_half(SwaRecords, slots, c * BI + 32, staged_swa, copy_slot)
++                            T.ptx_wait_group(0)
++                            T.sync_threads()
++                            dequant_swa_half(staged_swa, staged_swa_fp8, KV_shared, 32)
++                        else:
++                            T.ptx_wait_group(0)
++                            T.sync_threads()
++                            dequant_idx_full(staged_idx_fp8, staged_idx_fp4, KV_shared)
++                        T.sync_threads()
++                        if (c + 1 < G) & (chunk + 1 < chunks):
++                            stage_chunk_start(SwaRecords, IdxRecords, chunk + 1, slots, (c + 1) * BI, staged_swa, staged_idx, copy_slot)
++                        chunk_update_t(Q_shared, KV_shared, slots, c * BI, P_T, acc_s, acc_g, m_g, l_g, m_prev, alpha, row_sum)
++                for d, h in T.Parallel(D, BH):
++                    Partial[row, seg, h, d] = acc_g[d, h]
++                for h in T.Parallel(BH):
++                    PartialStats[row, seg, h, 0] = m_g[h]
++                    PartialStats[row, seg, h, 1] = l_g[h]
++            else:
++                for h in T.Parallel(BH):
++                    PartialStats[row, seg, h, 0] = -T.infinity(accum_dtype)
++                    PartialStats[row, seg, h, 1] = T.Cast(accum_dtype, 0)
++
++        # Merge segment partials in exact 0..segments-1 FP32 order (identical to extend_body!)
++        with T.Kernel(heads, rows, threads=128) as (hc, rc):
++            o = T.alloc_fragment([D], accum_dtype)
++            O_shared = T.alloc_shared([1, D], dtype)
++            cs_shared = T.alloc_shared([ROPE_DIM], accum_dtype)
++            X = T.alloc_fragment([D // 32, 32], accum_dtype)
++            amax = T.alloc_fragment([D // 32], accum_dtype)
++            inv = T.alloc_fragment([D // 32], accum_dtype)
++            scale = T.alloc_fragment([D // 32], accum_dtype)
++            M = T.alloc_var(accum_dtype)
++            L = T.alloc_var(accum_dtype)
++            a = T.alloc_var(accum_dtype)
++            b = T.alloc_var(accum_dtype)
++            m_new = T.alloc_var(accum_dtype)
++
++            M = T.fmul(Sinks[hc], LOG2E)
++            pos_dec = Positions[rc]
++            for i in T.Parallel(ROPE_DIM):
++                cs_shared[i] = CosSin[pos_dec, i]
++            L = 1.0
++            T.clear(o)
++            pdl.chain()
++            if not skip_inactive or row_active(SwaLengths, IdxLengths, rc):
++                for c in T.unroll(segments):
++                    m_new = T.max(M, PartialStats[rc, c, hc, 0])
++                    a = T.exp2(M - m_new)
++                    b = T.exp2(PartialStats[rc, c, hc, 0] - m_new)
++                    L = T.fma(PartialStats[rc, c, hc, 1], b, T.fmul(L, a))
++                    M = m_new
++                    if not skip_inactive or PartialStats[rc, c, hc, 1] > 0:
++                        for d in T.Parallel(D):
++                            o[d] = T.fma(Partial[rc, c, hc, d], b, T.fmul(o[d], a))
++                L = 1.0 / L
++                for d in T.Parallel(D):
++                    O_shared[0, d] = T.fmul(o[d], L)
++                T.sync_threads()
++                for i in T.Parallel(half_rope):
++                    first = T.Cast(T.float32, O_shared[0, NOPE_DIM + 2 * i])
++                    second = T.Cast(T.float32, O_shared[0, NOPE_DIM + 2 * i + 1])
++                    cosine = cs_shared[i]
++                    sine = cs_shared[half_rope + i]
++                    O_shared[0, NOPE_DIM + 2 * i] = T.Cast(T.bfloat16, T.ieee_fmaf(first, cosine, second * sine))
++                    O_shared[0, NOPE_DIM + 2 * i + 1] = T.Cast(T.bfloat16, T.ieee_fmaf(first, -sine, second * cosine))
++                T.sync_threads()
++                for b_i, e in T.Parallel(D // 32, 32):
++                    X[b_i, e] = T.Cast(T.float32, O_shared[0, b_i * 32 + e])
++                T.reduce_absmax(X, amax, dim=1)
++                for b_i in T.Parallel(D // 32):
++                    floored = T.max(amax[b_i], T.float32(_AMAX_FLOOR))
++                    bits = T.reinterpret(floored * T.float32(_FP8_MAX_INV), T.uint32)
++                    biased = ((bits - T.uint32(1)) >> 23) + T.uint32(1)
++                    exponent = T.Cast(T.int32, biased) - 127
++                    inv[b_i] = T.reinterpret(T.Cast(T.uint32, 127 - exponent) << 23, T.float32)
++                    scale[b_i] = T.reinterpret(T.Cast(T.uint32, 127 + exponent) << 23, T.float32)
++                    if mxfp8_out:
++                        OutScale[rc, hc, b_i] = T.Cast(T.uint8, biased)
++                for b_i, e in T.Parallel(D // 32, 32):
++                    if mxfp8_out:
++                        Output[rc, hc, b_i * 32 + e] = T.Cast(T.float8_e4m3fn, X[b_i, e] * inv[b_i])
++                    else:
++                        Output[rc, hc, b_i * 32 + e] = T.Cast(
++                            T.bfloat16,
++                            T.Cast(T.float32, T.Cast(T.float8_e4m3fn, X[b_i, e] * inv[b_i])) * scale[b_i],
++                        )
++            else:
++                for d in T.Parallel(D):
++                    Output[rc, hc, d] = 0
++                if mxfp8_out:
++                    for b_i in T.Parallel(D // 32):
++                        OutScale[rc, hc, b_i] = T.Cast(T.uint8, 127)
++
++    if schedule == "extend":
++        if mxfp8_out:
++            if idx_blocks:
++                @T.prim_func
++                def sparse_mla(
++                    Q: T.Tensor([rows, heads, D], dtype),
++                    SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++                    SwaIndices: T.Tensor([rows, swa_width], T.int32),
++                    SwaLengths: T.Tensor([rows], T.int32),
++                    IdxRecords: T.StridedTensor([idx_pool, idx_bytes], [idx_stride, 1], T.uint8),
++                    IdxIndices: T.Tensor([rows, idx_width], T.int32),
++                    IdxLengths: T.Tensor([rows], T.int32),
++                    IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
++                    Sinks: T.Tensor([heads], accum_dtype),
++                    Positions: T.Tensor([rows], T.int64),
++                    CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++                    Output: T.Tensor([rows, heads, D], T.float8_e4m3fn),
++                    OutScale: T.Tensor([rows, heads, D // 32], T.uint8),
++                ):
++                    extend_body(Q, SwaRecords, SwaIndices, SwaLengths, IdxRecords, IdxIndices, IdxLengths, IdxPageTable, Sinks, Positions, CosSin, Output, OutScale)
++                return sparse_mla
++            @T.prim_func
++            def sparse_mla(
++                Q: T.Tensor([rows, heads, D], dtype),
++                SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++                SwaIndices: T.Tensor([rows, swa_width], T.int32),
++                SwaLengths: T.Tensor([rows], T.int32),
++                Sinks: T.Tensor([heads], accum_dtype),
++                Positions: T.Tensor([rows], T.int64),
++                CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++                Output: T.Tensor([rows, heads, D], T.float8_e4m3fn),
++                OutScale: T.Tensor([rows, heads, D // 32], T.uint8),
++            ):
++                extend_body(Q, SwaRecords, SwaIndices, SwaLengths, None, None, None, None, Sinks, Positions, CosSin, Output, OutScale)
++            return sparse_mla
++        if idx_blocks:
++            @T.prim_func
++            def sparse_mla(
++                Q: T.Tensor([rows, heads, D], dtype),
++                SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++                SwaIndices: T.Tensor([rows, swa_width], T.int32),
++                SwaLengths: T.Tensor([rows], T.int32),
++                IdxRecords: T.StridedTensor([idx_pool, idx_bytes], [idx_stride, 1], T.uint8),
++                IdxIndices: T.Tensor([rows, idx_width], T.int32),
++                IdxLengths: T.Tensor([rows], T.int32),
++                IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
++                Sinks: T.Tensor([heads], accum_dtype),
++                Positions: T.Tensor([rows], T.int64),
++                CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++                Output: T.Tensor([rows, heads, D], dtype),
++            ):
++                extend_body(Q, SwaRecords, SwaIndices, SwaLengths, IdxRecords, IdxIndices, IdxLengths, IdxPageTable, Sinks, Positions, CosSin, Output)
++            return sparse_mla
++        @T.prim_func
++        def sparse_mla(
++            Q: T.Tensor([rows, heads, D], dtype),
++            SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++            SwaIndices: T.Tensor([rows, swa_width], T.int32),
++            SwaLengths: T.Tensor([rows], T.int32),
++            Sinks: T.Tensor([heads], accum_dtype),
++            Positions: T.Tensor([rows], T.int64),
++            CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++            Output: T.Tensor([rows, heads, D], dtype),
++        ):
++            extend_body(Q, SwaRecords, SwaIndices, SwaLengths, None, None, None, None, Sinks, Positions, CosSin, Output)
++        return sparse_mla
++
++    if mxfp8_out:
++        if idx_blocks:
++            @T.prim_func
++            def sparse_mla(
++                Q: T.Tensor([rows, heads, D], dtype),
++                SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++                SwaIndices: T.Tensor([rows, swa_width], T.int32),
++                SwaLengths: T.Tensor([rows], T.int32),
++                IdxRecords: T.StridedTensor([idx_pool, idx_bytes], [idx_stride, 1], T.uint8),
++                IdxIndices: T.Tensor([rows, idx_width], T.int32),
++                IdxLengths: T.Tensor([rows], T.int32),
++                IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
++                Sinks: T.Tensor([heads], accum_dtype),
++                Positions: T.Tensor([rows], T.int64),
++                CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++                Partial: T.Tensor([rows, segments, heads, D], accum_dtype),
++                PartialStats: T.Tensor([rows, segments, heads, 2], accum_dtype),
++                Output: T.Tensor([rows, heads, D], T.float8_e4m3fn),
++                OutScale: T.Tensor([rows, heads, D // 32], T.uint8),
++            ):
++                decode_body(Q, SwaRecords, SwaIndices, SwaLengths, IdxRecords, IdxIndices, IdxLengths, IdxPageTable, Sinks, Positions, CosSin, Partial, PartialStats, Output, OutScale)
++            return sparse_mla
++        @T.prim_func
++        def sparse_mla(
++            Q: T.Tensor([rows, heads, D], dtype),
++            SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++            SwaIndices: T.Tensor([rows, swa_width], T.int32),
++            SwaLengths: T.Tensor([rows], T.int32),
++            Sinks: T.Tensor([heads], accum_dtype),
++            Positions: T.Tensor([rows], T.int64),
++            CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++            Partial: T.Tensor([rows, segments, heads, D], accum_dtype),
++            PartialStats: T.Tensor([rows, segments, heads, 2], accum_dtype),
++            Output: T.Tensor([rows, heads, D], T.float8_e4m3fn),
++            OutScale: T.Tensor([rows, heads, D // 32], T.uint8),
++        ):
++            decode_body(Q, SwaRecords, SwaIndices, SwaLengths, None, None, None, None, Sinks, Positions, CosSin, Partial, PartialStats, Output, OutScale)
++        return sparse_mla
++    if idx_blocks:
++        @T.prim_func
++        def sparse_mla(
++            Q: T.Tensor([rows, heads, D], dtype),
++            SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++            SwaIndices: T.Tensor([rows, swa_width], T.int32),
++            SwaLengths: T.Tensor([rows], T.int32),
++            IdxRecords: T.StridedTensor([idx_pool, idx_bytes], [idx_stride, 1], T.uint8),
++            IdxIndices: T.Tensor([rows, idx_width], T.int32),
++            IdxLengths: T.Tensor([rows], T.int32),
++            IdxPageTable: T.Tensor([rows, idx_pages], T.int32),
++            Sinks: T.Tensor([heads], accum_dtype),
++            Positions: T.Tensor([rows], T.int64),
++            CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++            Partial: T.Tensor([rows, segments, heads, D], accum_dtype),
++            PartialStats: T.Tensor([rows, segments, heads, 2], accum_dtype),
++            Output: T.Tensor([rows, heads, D], dtype),
++        ):
++            decode_body(Q, SwaRecords, SwaIndices, SwaLengths, IdxRecords, IdxIndices, IdxLengths, IdxPageTable, Sinks, Positions, CosSin, Partial, PartialStats, Output)
++        return sparse_mla
++    @T.prim_func
++    def sparse_mla(
++        Q: T.Tensor([rows, heads, D], dtype),
++        SwaRecords: T.StridedTensor([swa_pool, swa_bytes], [swa_stride, 1], T.uint8),
++        SwaIndices: T.Tensor([rows, swa_width], T.int32),
++        SwaLengths: T.Tensor([rows], T.int32),
++        Sinks: T.Tensor([heads], accum_dtype),
++        Positions: T.Tensor([rows], T.int64),
++        CosSin: T.Tensor([positions_max, ROPE_DIM], accum_dtype),
++        Partial: T.Tensor([rows, segments, heads, D], accum_dtype),
++        PartialStats: T.Tensor([rows, segments, heads, 2], accum_dtype),
++        Output: T.Tensor([rows, heads, D], dtype),
++    ):
++        decode_body(Q, SwaRecords, SwaIndices, SwaLengths, None, None, None, None, Sinks, Positions, CosSin, Partial, PartialStats, Output)
++    return sparse_mla
++
++
++class SparseMlaV41Plan:
++    """The kernels for one layer shape.
++
++    All kernels implement the same arithmetic, fixed by ``segment_chunks`` and
++    ``block_I``, so choosing one by row count never changes results:
++
++    - ``decode`` with ``split_block_H``-head blocks while it fits one wave of
++      CTAs (``split_max_rows``);
++    - ``decode`` with ``block_H``-head blocks while it needs at most
++      ``DECODE_MAX_WAVES`` waves (``decode_max_rows``);
++    - ``extend`` with ``block_H``-head blocks above that.
++
++    The plan holds no buffers: ``scratch_specs(rows)`` lists the segment
++    workspace the decode kernels need, which a caller can borrow from a shared
++    workspace. ``run`` only launches kernels and can be captured in a CUDA
++    graph.
++
++    The constructor takes ``routes``' arguments; ``calls`` lists the kernels a
++    plan of those arguments makes, for declaring them before it is built.
++    """
++
++    def __init__(self, *args, **kwargs):
++        routes = self.routes(*args, **kwargs)
++        self.max_rows = routes.max_rows
++        self.idx_width = routes.idx_width
++        self.swa_bytes = routes.swa_bytes
++        self.idx_bytes = routes.idx_bytes
++        self.decode_max_rows = routes.decode_max_rows
++        self.split_max_rows = routes.split_max_rows
++        self.mxfp8_out = routes.mxfp8_out
++        self.kernels = {
++            name: function(*call_args, **call_kwargs)
++            for name, (function, call_args, call_kwargs) in routes.kernels.items()
++        }
++        self.segments, self.heads = routes.segments, routes.heads
++
++    @staticmethod
++    def routes(
++        heads,
++        swa_width,
++        idx_width,
++        idx_page_size=64,
++        *,
++        swa_page_size=1,
++        max_rows,
++        segment_chunks=SEGMENT_CHUNKS,
++        decode_max_rows=None,
++        split_max_rows=None,
++        sm_scale=HEAD_DIM**-0.5,
++        block_H=32,
++        split_block_H=16,
++        block_I=32,
++        threads=256,
++        device="cuda",
++        mxfp8_out=False,
++    ) -> SimpleNamespace:
++        """The plan's segments, route bounds and kernels (``prepare.call``s by
++        route name) for one layer shape."""
++        shape = (heads, swa_width, idx_width, idx_page_size)
++        use_tp8_t = (
++            os.environ.get("SPARK_DS41F_TP8_MLA_TRANSPOSED", "1") != "0"
++            and heads == 8
++            and swa_width > 0
++            and swa_width % 64 == 0
++            and idx_width % 64 == 0
++            and not (split_max_rows is not None and split_max_rows > 0)
++        )
++        if use_tp8_t:
++            t_cfg = dict(
++                sm_scale=sm_scale,
++                block_H=8,
++                block_I=64,
++                threads=128,
++                segment_chunks=2,
++                swa_page_size=swa_page_size,
++                mxfp8_out=mxfp8_out,
++            )
++            chunks = (swa_width // 64) + (idx_width // 64)
++            segments = tilelang.cdiv(chunks, 2)
++            sms = torch.cuda.get_device_properties(device).multi_processor_count
++            if decode_max_rows is None:
++                decode_max_rows = 0 if segments <= 1 else DECODE_MAX_WAVES * sms // segments
++            decode_max_rows = min(decode_max_rows, max_rows)
++            split_max_rows = 0
++            kernels = {
++                "extend": prepare.call(
++                    sparse_mla_fwd_v41_tp8_transposed, *shape, "extend", **t_cfg
++                )
++            }
++            if decode_max_rows:
++                kernels["decode"] = prepare.call(
++                    sparse_mla_fwd_v41_tp8_transposed, *shape, "decode", **t_cfg
++                )
++            return SimpleNamespace(
++                heads=heads,
++                max_rows=max_rows,
++                idx_width=idx_width,
++                swa_bytes=swa_page_size * SWA_RECORD_BYTES,
++                idx_bytes=idx_page_size * IDX_RECORD_BYTES,
++                segments=segments,
++                decode_max_rows=decode_max_rows,
++                split_max_rows=split_max_rows,
++                mxfp8_out=mxfp8_out,
++                kernels=kernels,
++            )
+         config = dict(
+             sm_scale=sm_scale,
+             block_I=block_I,
+             segment_chunks=segment_chunks,
+             swa_page_size=swa_page_size,
++            mxfp8_out=mxfp8_out,
+         )
+         block_H = min(block_H, tilelang.cdiv(heads, 16) * 16)
+         threads = min(threads, 32 * min(8, (block_H // 16) * (block_I // 8)))
+@@ -1259,6 +2073,7 @@ class SparseMlaV41Plan:
+             segments=segments,
+             decode_max_rows=decode_max_rows,
+             split_max_rows=split_max_rows,
++            mxfp8_out=mxfp8_out,
+             kernels=kernels,
+         )
+ 
+@@ -1298,6 +2113,7 @@ class SparseMlaV41Plan:
+         idx_page_table=None,
+         kernel=None,
+         scratch=None,
++        out_scale=None,
+     ):
+         """Attend over uint8 ``[pages, page_size * record_bytes]`` cache pages.
+ 
+@@ -1329,8 +2145,11 @@ class SparseMlaV41Plan:
+             positions,
+             cos_sin,
+         )
++        out_args = (out, out_scale) if self.mxfp8_out else (out,)
++        if self.mxfp8_out:
++            assert out_scale is not None, "out_scale required when mxfp8_out=True"
+         if kernel == "extend":
+-            self.kernels["extend"](*args, out)
++            self.kernels["extend"](*args, *out_args)
+         else:
+             assert rows <= self.decode_max_rows, (
+                 f"{rows} rows exceed the decode route ({self.decode_max_rows})"
+@@ -1340,5 +2159,5 @@ class SparseMlaV41Plan:
+                     torch.empty(shape, dtype=dtype, device=q.device)
+                     for shape, dtype in self.scratch_specs(rows, kernel)
+                 ]
+-            self.kernels[kernel](*args, *scratch, out)
++            self.kernels[kernel](*args, *scratch, *out_args)
+         return out
+diff --git a/spark_ds41/tilelang/wo.py b/spark_ds41/tilelang/wo.py
+index 8a7384b..eca1bff 100644
+--- a/spark_ds41/tilelang/wo.py
++++ b/spark_ds41/tilelang/wo.py
+@@ -29,6 +29,8 @@ rows, and then projects each peer rank's WO-B shard on the ``L`` local rows into
+ the rank-order FP32 sum identical to the full-row path.
+ """
+ 
++import os
++
+ import torch
+ from torch import nn
+ 
+@@ -39,7 +41,7 @@ from vllm.distributed import (
+ from vllm.v1.worker.workspace import current_preallocated_workspace
+ 
+ from spark_ds41.model import l2_prefetch
+-from . import prepare
++from . import prepare, quant_common
+ from .gemm import (
+     SPLIT_FP8,
+     TILE_CONTIGUOUS_FP8,
+@@ -48,6 +50,7 @@ from .gemm import (
+     fp8w_bf16_gemm_cast,
+     fp8w_bf16_gemm_partials,
+     mxfp8_gemm,
++    mxfp8_gemm_cast,
+     pack_weight_tiles,
+     scale_words,
+     splitk_reduce_cast,
+@@ -255,6 +258,81 @@ class _GroupedBF16:
+         self.reduce(partials, xq, sf)
+ 
+ 
++_WO_A_MXFP8_TILES = {
++    16: dict(block_M=16, block_N=32, block_K=128, num_stages=2, threads=128),
++    32: dict(block_M=32, block_N=32, block_K=128, num_stages=2, threads=128),
++    64: dict(block_M=64, block_N=32, block_K=128, num_stages=2, threads=128),
++    96: dict(block_M=96, block_N=64, block_K=128, num_stages=2, threads=128),
++    128: dict(block_M=128, block_N=64, block_K=128, num_stages=2, threads=128),
++    None: dict(block_M=128, block_N=128, block_K=128, num_stages=2, threads=256),
++}
++
++
++class _GroupedMXFP8:
++    """Native MXFP8 x MXFP8 WO-A consuming sparse_mla's (E4M3, UE8M0) output directly."""
++
++    def __init__(self, layer: nn.Module, groups: int):
++        self.weight = layer.weight.detach()
++        self.tilelang_weight_sf = layer.weight_scale_inv.detach().view(torch.uint8)
++        self.scale_words = self.tilelang_weight_sf.contiguous().view(torch.uint32)
++        self.columns = self.weight.shape[0]
++        self.groups = groups
++
++    def _kernels(self) -> dict:
++        n, k = self.weight.shape
++        groups = self.groups
++        n_grp = n // groups
++        kernels = {}
++        for bucket, cfg in _WO_A_MXFP8_TILES.items():
++            kernels[bucket] = prepare.call(
++                mxfp8_gemm_cast,
++                n_grp,
++                k,
++                groups=groups,
++                pdl_chain=True,
++                **cfg,
++            )
++        return {"kernels": kernels}
++
++    def declare_kernels(self) -> None:
++        if self.groups == 0 or self.columns == 0:
++            from . import columns
++
++            prepare.declare(lambda: [prepare.call(columns.zero_packs_kernel)])
++            return
++        kernels = self._kernels()
++
++        def bind() -> None:
++            for name, kernel in _launch(kernels).items():
++                setattr(self, name, kernel)
++
++        prepare.declare(lambda: _calls(kernels), bind=bind)
++
++    @staticmethod
++    def bucket(rows: int):
++        return next((b for b in _WO_A_MXFP8_TILES if b is not None and rows <= b), None)
++
++    def partial_specs(self, rows: int):
++        return ()
++
++    def __call__(self, x, xq, sf, partials=None) -> None:
++        rows = x.shape[0]
++        if not isinstance(x, torch.Tensor):
++            a_q = x.values.view(rows, -1)
++            a_sf = x.scales.view(rows, -1).view(torch.uint32)
++        else:
++            a_q, a_sf_u8 = quant_common.per_token_cast(
++                x.view(rows, -1),
++                "e4m3",
++                32,
++                round_sf=True,
++                use_packed_ue8m0=True,
++            )
++            a_sf = a_sf_u8.contiguous().view(torch.uint32)
++        bucket = self.bucket(rows)
++        self.kernels[bucket](a_q, self.weight, a_sf, self.scale_words, xq, sf)
++
++
+ class TileLangWOProjection:
+     """WO-A and WO-B of one attention layer (built after loading; its layer declares
+     the kernels with ``declare_kernels``)."""
+@@ -267,7 +345,10 @@ class TileLangWOProjection:
+         groups: int,
+         rank_width: int | None = None,
+     ):
+-        self.a = _GroupedBF16(wo_a, groups)
++        self.accepts_mxfp8 = (
++            os.environ.get("SPARK_DS41F_WOA_MXFP8", "1") != "0" and groups > 0
++        )
++        self.a = _GroupedMXFP8(wo_a, groups) if self.accepts_mxfp8 else _GroupedBF16(wo_a, groups)
+         self.b = _Weight(wo_b, 1)
+         if SPLIT_FP8.get(tuple(self.b.weight.shape)):
+             raise ValueError("WO-B takes WO-A's MXFP8 output: no split-K path")
+@@ -478,19 +559,6 @@ class TileLangWOProjection:
+         )
+         xq_flat = xq_send.view(padded, cols_r)
+         sf_flat = sf_send.view(padded, sf_bytes_r)
+-        if cols_r:
+-            if rows:
+-                partial_specs = self.a.partial_specs(rows)
+-                partials = (
+-                    _scratch(partial_specs, current_preallocated_workspace())[0]
+-                    if partial_specs
+-                    else None
+-                )
+-                self.a(o.view(rows, -1), xq_flat[:rows], sf_flat[:rows], partials)
+-            if rows < padded:
+-                columns.zero_(xq_flat[rows:])
+-                columns.zero_(sf_flat[rows:])
+-
+         if len(set(self.sp_rank_groups)) == 1:
+             xq_recv: torch.Tensor | list[torch.Tensor] = torch.empty_like(xq_send)
+             sf_recv: torch.Tensor | list[torch.Tensor] = torch.empty_like(sf_send)
+@@ -519,26 +587,125 @@ class TileLangWOProjection:
+         parts = torch.empty(
+             (world, local, self.hidden), dtype=torch.bfloat16, device=device
+         )
+-        if device.type == "cuda":
++
++        def _slice_needs_partials(a: int, b: int) -> bool:
++            return b > a and bool(self.a.partial_specs(b - a))
++
++        wo_sp_overlap = (
++            os.environ.get("SPARK_DS41F_WO_SP_OVERLAP", "1") != "0"
++            and device.type == "cuda"
++            and cols_r > 0
++            and rows >= 512
++            and all(
++                not _slice_needs_partials(0, min(r * local, rows))
++                and not _slice_needs_partials(min(r * local + local, rows), rows)
++                and not _slice_needs_partials(r * local, min(r * local + local, rows))
++                for r in range(world)
++            )
++        )
++        if wo_sp_overlap:
++            def _run_a(a: int, b: int) -> None:
++                if b <= a:
++                    return
++                sub = o[a:b]
++                self.a(
++                    sub if not isinstance(sub, torch.Tensor) else sub.view(b - a, -1),
++                    xq_flat[a:b],
++                    sf_flat[a:b],
++                    None,
++                )
++
++            own_lo = rank * local
++            own_hi = min(own_lo + local, rows)
++            _run_a(0, min(own_lo, rows))
++            _run_a(own_hi, rows)
++            if rows < padded:
++                columns.zero_(xq_flat[rows:])
++                columns.zero_(sf_flat[rows:])
++
+             main = torch.cuda.current_stream(device)
+             side = sp_prefill._side_stream(device)
+             side.wait_stream(main)
+-            with torch.cuda.stream(side):
+-                sp_rows.exchange_many_into((xq_send, xq_recv), (sf_send, sf_recv))
+-            self._project_sp_shard(
+-                rank, xq_send[rank], sf_send[rank], parts[rank], real, local
+-            )
+-            main.wait_stream(side)
++            joined = False
++            try:
++                ev_p1 = sp_rows.exchange_many_ring4_phased(
++                    side, (xq_send, xq_recv), (sf_send, sf_recv)
++                )
++                if ev_p1 is not None:
++                    _run_a(own_lo, own_hi)
++                    self._project_sp_shard(
++                        rank, xq_send[rank], sf_send[rank], parts[rank], real, local
++                    )
++                    main.wait_event(ev_p1)
++                    nxt, prv, opp = (rank + 1) % 4, (rank + 3) % 4, (rank + 2) % 4
++                    self._project_sp_shard(
++                        nxt, xq_recv[nxt], sf_recv[nxt], parts[nxt], real, local
++                    )
++                    self._project_sp_shard(
++                        prv, xq_recv[prv], sf_recv[prv], parts[prv], real, local
++                    )
++                    main.wait_stream(side)
++                    joined = True
++                    self._project_sp_shard(
++                        opp, xq_recv[opp], sf_recv[opp], parts[opp], real, local
++                    )
++                else:
++                    with torch.cuda.stream(side):
++                        sp_rows.exchange_many_into(
++                            (xq_send, xq_recv), (sf_send, sf_recv)
++                        )
++                    _run_a(own_lo, own_hi)
++                    self._project_sp_shard(
++                        rank, xq_send[rank], sf_send[rank], parts[rank], real, local
++                    )
++                    main.wait_stream(side)
++                    joined = True
++                    for peer in range(world):
++                        if peer != rank:
++                            self._project_sp_shard(
++                                peer, xq_recv[peer], sf_recv[peer], parts[peer], real, local
++                            )
++            finally:
++                if not joined:
++                    main.wait_stream(side)
+         else:
+-            sp_rows.exchange_many_into((xq_send, xq_recv), (sf_send, sf_recv))
+-            self._project_sp_shard(
+-                rank, xq_send[rank], sf_send[rank], parts[rank], real, local
+-            )
+-        for peer in range(world):
+-            if peer != rank:
++            if cols_r:
++                if rows:
++                    partial_specs = self.a.partial_specs(rows)
++                    partials = (
++                        _scratch(partial_specs, current_preallocated_workspace())[0]
++                        if partial_specs
++                        else None
++                    )
++                    self.a(
++                        o if not isinstance(o, torch.Tensor) else o.view(rows, -1),
++                        xq_flat[:rows],
++                        sf_flat[:rows],
++                        partials,
++                    )
++                if rows < padded:
++                    columns.zero_(xq_flat[rows:])
++                    columns.zero_(sf_flat[rows:])
++            if device.type == "cuda":
++                main = torch.cuda.current_stream(device)
++                side = sp_prefill._side_stream(device)
++                side.wait_stream(main)
++                with torch.cuda.stream(side):
++                    sp_rows.exchange_many_into((xq_send, xq_recv), (sf_send, sf_recv))
+                 self._project_sp_shard(
+-                    peer, xq_recv[peer], sf_recv[peer], parts[peer], real, local
++                    rank, xq_send[rank], sf_send[rank], parts[rank], real, local
+                 )
++                main.wait_stream(side)
++            else:
++                sp_rows.exchange_many_into((xq_send, xq_recv), (sf_send, sf_recv))
++                self._project_sp_shard(
++                    rank, xq_send[rank], sf_send[rank], parts[rank], real, local
++                )
++            for peer in range(world):
++                if peer != rank:
++                    self._project_sp_shard(
++                        peer, xq_recv[peer], sf_recv[peer], parts[peer], real, local
++                    )
+         if then is not None:
+             then()
+         if sp_rows.unreduced:
+@@ -569,7 +736,12 @@ class TileLangWOProjection:
+         )
+         partials = views[0] if partial_specs else None
+         xq, sf = views[-2], views[-1]
+-        self.a(o.view(rows, -1), xq[:rows], sf[:rows], partials)
++        self.a(
++            o if not isinstance(o, torch.Tensor) else o.view(rows, -1),
++            xq[:rows],
++            sf[:rows],
++            partials,
++        )
+         _block32_gemm(self.b, xq, sf, out, rows)
+         return out
+ 
+diff --git a/tests/kernels/attention/test_deepseek_v41_tilelang.py b/tests/kernels/attention/test_deepseek_v41_tilelang.py
+index 16ca2a7..b26bdd6 100644
+--- a/tests/kernels/attention/test_deepseek_v41_tilelang.py
++++ b/tests/kernels/attention/test_deepseek_v41_tilelang.py
+@@ -1103,8 +1103,8 @@ def _mla_ref(case, swa=None):
+ 
+ 
+ @pytest.mark.parametrize("idx_width", [0, 512])
+-# Heads per rank: TP4 (16), TP3 (24 of 72 padded), TP1 (64).
+-@pytest.mark.parametrize("heads", [16, 24, 64])
++# Heads per rank: TP8 (8 transposed BI=64), TP4 (16), TP3 (24 of 72 padded), TP1 (64).
++@pytest.mark.parametrize("heads", [8, 16, 24, 64])
+ def test_sparse_mla(idx_width, heads, rows=6):
+     """Every route's WO-A input, near the reference's: within one E4M3 step (an
+     attention output a rounding away from the reference's can land on the next MXFP8
+@@ -1138,7 +1138,8 @@ def _poisoned_pool(records, page_size):
+ 
+ 
+ @pytest.mark.parametrize("idx_width", [0, 512])
+-def test_sparse_mla_reads_only_selected_records(idx_width, heads=16, rows=6):
++@pytest.mark.parametrize("heads", [8, 16])
++def test_sparse_mla_reads_only_selected_records(idx_width, heads, rows=6):
+     """DeepSeek's ``sparse_attn`` loads zeros for slots it does not select. Here every
+     record no row selects is poisoned (``0xFF`` bytes: NaN payloads and the largest
+     scale), page 0, the padding and the other layers' pages included, and each list
+@@ -1184,7 +1185,7 @@ def test_sparse_mla_reads_only_selected_records(idx_width, heads=16, rows=6):
+         assert torch.equal(out, clean[kernel]), f"{kernel} read an unselected record"
+ 
+ 
+-@pytest.mark.parametrize("heads", [16, 24])
++@pytest.mark.parametrize("heads", [8, 16, 24])
+ def test_sparse_mla_reads_only_live_pages(heads, rows=6):
+     """The TileLang metadata writes a row's indexed page table only over the pages of
+     its visible entries (``tilelang.metadata.decode_metadata``), which hold every
+@@ -1487,3 +1488,141 @@ def test_sparse_mla_bf16x2_dequant_exact_and_codegen():
+     assert "__tl_cvt_fp4x2_to_bfloat162" in cu
+     assert "tl::mul2" in cu
+     assert "__tl_cvt_fp4x2_to_float2" not in cu
++
++
++@pytest.mark.parametrize("idx_width", [0, 512])
++@pytest.mark.parametrize("heads", [8, 16])
++def test_sparse_mla_mxfp8_out(idx_width, heads, rows=6):
++    """mxfp8_out=True writes exact (E4M3, UE8M0) values whose dequantized BF16 equals
++    mxfp8_out=False bit-for-bit, and every route (extend/decode/split) agrees."""
++    case = _mla_case(idx_width, heads, rows)
++    bf16_outs = _mla_run(case)
++    plan_q = SparseMlaV41Plan(
++        heads,
++        128,
++        idx_width,
++        case["idx_page"],
++        swa_page_size=case["swa_page"],
++        max_rows=rows,
++        decode_max_rows=rows,
++        split_max_rows=rows,
++        mxfp8_out=True,
++    )
++    indexed = {}
++    if idx_width:
++        indexed = dict(
++            idx_cache=_paged(case["idx"], case["idx_page"]),
++            idx_indices=case["idx_logical"],
++            idx_lengths=case["idx_len"],
++            idx_page_table=case["table"],
++        )
++    swa_pool = _paged(case["swa"], case["swa_page"])
++    q_outs = {}
++    for kernel in plan_q.kernels:
++        vals = torch.empty((rows, heads, HEAD_DIM), dtype=torch.float8_e4m3fn, device=DEVICE)
++        scales = torch.empty((rows, heads, HEAD_DIM // 32), dtype=torch.uint8, device=DEVICE)
++        plan_q.run(
++            case["q"],
++            swa_pool,
++            case["swa_idx"],
++            case["swa_len"],
++            case["sinks"],
++            case["positions"],
++            case["rope"],
++            vals,
++            out_scale=scales,
++            kernel=kernel,
++            **indexed,
++        )
++        q_outs[kernel] = (vals, scales)
++    ext_v, ext_s = q_outs["extend"]
++    deq = (
++        ext_v.float().view(rows, heads, HEAD_DIM // 32, 32)
++        * torch.exp2(ext_s.float() - 127.0).unsqueeze(-1)
++    ).view(rows, heads, HEAD_DIM).bfloat16()
++    assert torch.equal(deq, bf16_outs["extend"])
++    for kernel, (vals, scales) in q_outs.items():
++        assert torch.equal(vals.view(torch.uint8), ext_v.view(torch.uint8)), kernel
++        assert torch.equal(scales, ext_s), kernel
++
++
++@pytest.mark.parametrize("idx_width", [0, 512])
++def test_sparse_mla_tp8_transposed_and_split_preservation(
++    idx_width, monkeypatch, rows=6
++):
++    """Default 8-head plans (split_max_rows=None) select the transposed BI=64 route
++    with bit-identical extend/decode and exact MXFP8 output, while an explicit
++    positive split_max_rows preserves the regular plan and its split kernel."""
++    monkeypatch.setenv("SPARK_DS41F_TP8_MLA_TRANSPOSED", "1")
++    case = _mla_case(idx_width, 8, rows)
++    # Explicit positive split_max_rows keeps the regular plan with "split" registered.
++    if idx_width:
++        assert "split" in case["plan"].kernels
++    # Default 8-head plan (split_max_rows=None) selects transposed BI=64.
++    plan_t = SparseMlaV41Plan(
++        8,
++        128,
++        idx_width,
++        case["idx_page"],
++        swa_page_size=case["swa_page"],
++        max_rows=rows,
++        decode_max_rows=rows,
++    )
++    plan_tq = SparseMlaV41Plan(
++        8,
++        128,
++        idx_width,
++        case["idx_page"],
++        swa_page_size=case["swa_page"],
++        max_rows=rows,
++        decode_max_rows=rows,
++        mxfp8_out=True,
++    )
++    assert "split" not in plan_t.kernels
++    if idx_width:
++        assert set(plan_t.kernels) == {"extend", "decode"}
++    case_t = {**case, "plan": plan_t}
++    outs = _mla_run(case_t)
++    ref = _mla_ref(case)
++    ext = outs["extend"]
++    diff = (ext.float() - ref.float()).abs()
++    assert diff.mean() < 2e-2 and diff.max() < 2e-1
++    for kernel, out in outs.items():
++        assert torch.equal(out, ext), kernel
++
++    indexed = {}
++    if idx_width:
++        indexed = dict(
++            idx_cache=_paged(case["idx"], case["idx_page"]),
++            idx_indices=case["idx_logical"],
++            idx_lengths=case["idx_len"],
++            idx_page_table=case["table"],
++        )
++    swa_pool = _paged(case["swa"], case["swa_page"])
++    q_outs = {}
++    for kernel in plan_tq.kernels:
++        vals = torch.empty((rows, 8, HEAD_DIM), dtype=torch.float8_e4m3fn, device=DEVICE)
++        scales = torch.empty((rows, 8, HEAD_DIM // 32), dtype=torch.uint8, device=DEVICE)
++        plan_tq.run(
++            case["q"],
++            swa_pool,
++            case["swa_idx"],
++            case["swa_len"],
++            case["sinks"],
++            case["positions"],
++            case["rope"],
++            vals,
++            out_scale=scales,
++            kernel=kernel,
++            **indexed,
++        )
++        q_outs[kernel] = (vals, scales)
++    ext_v, ext_s = q_outs["extend"]
++    deq = (
++        ext_v.float().view(rows, 8, HEAD_DIM // 32, 32)
++        * torch.exp2(ext_s.float() - 127.0).unsqueeze(-1)
++    ).view(rows, 8, HEAD_DIM).bfloat16()
++    assert torch.equal(deq, ext)
++    for kernel, (vals, scales) in q_outs.items():
++        assert torch.equal(vals.view(torch.uint8), ext_v.view(torch.uint8)), kernel
++        assert torch.equal(scales, ext_s), kernel
+diff --git a/tests/kernels/quantization/test_deepseek_v41_tilelang_wo.py b/tests/kernels/quantization/test_deepseek_v41_tilelang_wo.py
+index 68a2383..14ba151 100644
+--- a/tests/kernels/quantization/test_deepseek_v41_tilelang_wo.py
++++ b/tests/kernels/quantization/test_deepseek_v41_tilelang_wo.py
+@@ -259,3 +259,102 @@ def test_wo_a_casts_as_per_token_cast():
+         assert torch.equal(
+             sf, ref_sf.contiguous().view(torch.uint8)[:, : sf.shape[1]]
+         ), rows
++
++
++def test_wo_projection_mxfp8_input(monkeypatch):
++    """TileLangWOProjection accepts pre-quantized MXFP8 (E4M3 values + UE8M0 scales)
++    directly from sparse_mla(mxfp8_out=True) and is bit-exact across row counts."""
++    from spark_ds41.model.attention import _Mxfp8AttnOut
++
++    monkeypatch.setenv("SPARK_DS41F_WOA_MXFP8", "1")
++    wo_a = _block32(GROUPS * RANK, HEADS // GROUPS * HEAD_DIM, 11)
++    wo_b = _block32(HIDDEN, GROUPS * RANK, 12)
++    wo = TileLangWOProjection(wo_a, wo_b, groups=GROUPS)
++    assert wo.accepts_mxfp8
++    wo.declare_kernels()
++    rows = max(ROWS)
++    gen = _gen(14)
++    o = torch.randn((rows, HEADS, HEAD_DIM), generator=gen, device=DEVICE).bfloat16()
++    positions = torch.randint(0, 4096, (rows,), generator=gen, device=DEVICE)
++    prepared = wo_input_reference(o, positions, rope_table())
++    q_vals, q_sf = quant_common.per_token_cast(
++        prepared.view(rows, -1), "e4m3", 32, round_sf=True, use_packed_ue8m0=True
++    )
++    mxfp8_in = _Mxfp8AttnOut(
++        q_vals.view(rows, HEADS, HEAD_DIM),
++        q_sf.contiguous().view(torch.uint8)[:, : HEADS * HEAD_DIM // 32].view(
++            rows, HEADS, HEAD_DIM // 32
++        ),
++    )
++    scratch = torch.empty(32 << 20, dtype=torch.uint8, device=DEVICE)
++
++    def project(inp, count):
++        out = torch.empty((count, HIDDEN), dtype=torch.bfloat16, device=DEVICE)
++        with use_preallocated_workspace(scratch):
++            wo(inp[:count], out)
++        return out
++
++    full_mxfp8 = project(mxfp8_in, rows)
++    full_bf16 = project(prepared, rows)
++    assert torch.equal(full_mxfp8, full_bf16)
++    for count in ROWS:
++        assert torch.equal(project(mxfp8_in, count), full_mxfp8[:count]), f"rows={count}"
++
++
++def test_wo_sp_overlap_bf16_tail_slice_guard(monkeypatch):
++    """Under BF16 WO-A (SPARK_DS41F_WOA_MXFP8=0), TP4 with 513 tokens gives rank 3
++    126 real rows (which require split-K partials), so the overlap guard falls back
++    to the full-row path without error; 516 tokens (129 real rows per rank) overlaps."""
++    from spark_ds41.model import sp_prefill
++    from spark_ds41.tilelang import wo as tl_wo
++
++    monkeypatch.setenv("SPARK_DS41F_WOA_MXFP8", "0")
++    monkeypatch.setenv("SPARK_DS41F_WO_SP_OVERLAP", "1")
++    wo_a = _block32(GROUPS * RANK, HEADS // GROUPS * HEAD_DIM, 21)
++    wo_b = _block32(HIDDEN, GROUPS * RANK, 22)
++    wo = TileLangWOProjection(wo_a, wo_b, groups=GROUPS)
++    assert not wo.accepts_mxfp8
++    wo.declare_kernels()
++    wo.enable_sp((GROUPS,) * 4)
++    p_calls = {
++        c: call[0](*call[1], **call[2]) for c, call in wo._sp_prefill_calls().items()
++    }
++    wo.b.tilelang_prefill = p_calls[GROUPS * RANK]
++    wo.b.tilelang_decode_rows = 128
++    wo.sp_shards = (wo.b,) * 4
++
++    scratch = torch.empty(64 << 20, dtype=torch.uint8, device=DEVICE)
++
++    class _StubSP(sp_prefill.SPRows):
++        def exchange_many_ring4_phased(self, side, *pairs):
++            return None
++
++        def exchange_many_into(self, *pairs):
++            for send, recv in pairs:
++                for peer in range(self.world_size):
++                    if peer != self.rank:
++                        recv[peer].copy_(send[peer])
++
++    for tokens, expect_overlap in ((513, False), (516, True)):
++        o = torch.randn((tokens, HEADS, HEAD_DIM), generator=_gen(tokens), device=DEVICE).bfloat16()
++        calls: list[int] = []
++        orig_a = wo.a
++
++        def _spy(x, xq, sf, partials=None):
++            calls.append(int(x.shape[0]))
++            return orig_a(x, xq, sf, partials)
++
++        wo.a = _spy
++        wo.a.columns = orig_a.columns
++        wo.a.partial_specs = orig_a.partial_specs
++        try:
++            sp = _StubSP(tokens, world_size=4, rank=3, unreduced=True)
++            with use_preallocated_workspace(scratch):
++                parts = wo.project_sp(o, sp)
++            assert parts.shape == (sp.world_size, sp.local_rows, HIDDEN)
++            if expect_overlap:
++                assert len(calls) > 1, calls
++            else:
++                assert calls == [tokens], calls
++        finally:
++            wo.a = orig_a
+diff --git a/tests/kernels/test_deepseek_v41_tilelang_collectives.py b/tests/kernels/test_deepseek_v41_tilelang_collectives.py
+index b9a0e5b..0c2b2e2 100644
+--- a/tests/kernels/test_deepseek_v41_tilelang_collectives.py
++++ b/tests/kernels/test_deepseek_v41_tilelang_collectives.py
+@@ -447,3 +447,40 @@ def test_rank_shards_of_partial_packs_preserve_payload_bits():
+     got = concat_rank_shards(gathered, 2, (4, 5))
+     assert got is not None and got.is_contiguous()
+     assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
++
++
++def test_exchange_many_into_ring4(topology):
++    """Grouped 2-phase ring4_relay exchanges multiple (chunks, parts) pairs across
++    four ranks in 2 NCCL groups with zero opposite-rank sends."""
++    from spark_ds41.tilelang.collectives import exchange_many_into_ring4
++
++    topology("ring")
++    world = 4
++    fabric = _Fabric(world, switched=False)
++    torch.manual_seed(41)
++    xq_in = [torch.randint(-120, 120, (world, 7, 16), dtype=torch.int8) for _ in range(world)]
++    sf_in = [torch.randint(100, 140, (world, 7, 2), dtype=torch.uint8) for _ in range(world)]
++    xq_out = [torch.zeros_like(t) for t in xq_in]
++    sf_out = [torch.zeros_like(t) for t in sf_in]
++
++    def worker(rank: int) -> None:
++        comm = _Comm(fabric, rank)
++        exchange_many_into_ring4(
++            comm,
++            ((xq_in[rank], xq_out[rank]), (sf_in[rank], sf_out[rank])),
++            rank,
++            world,
++        )
++
++    threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++
++    for r in range(world):
++        assert fabric.groups[r] == 2
++        for peer in range(world):
++            if peer != r:
++                assert torch.equal(xq_out[r][peer], xq_in[peer][r])
++                assert torch.equal(sf_out[r][peer], sf_in[peer][r])
+diff --git a/tests/models/test_deepseek_v4_1_attention.py b/tests/models/test_deepseek_v4_1_attention.py
+index d3f81d3..50eca52 100644
+--- a/tests/models/test_deepseek_v4_1_attention.py
++++ b/tests/models/test_deepseek_v4_1_attention.py
+@@ -1570,8 +1570,9 @@ def test_sp_wo_local_exchange_matches_native_tilelang_kernels_on_sm12x(monkeypat
+             proj.a.kernels = {
+                 b: c[0](*c[1], **c[2]) for b, c in proj.a._kernels()["kernels"].items()
+             }
+-            r_call = proj.a._kernels()["reduce"]
+-            proj.a.reduce = r_call[0](*r_call[1], **r_call[2])
++            r_call = proj.a._kernels().get("reduce")
++            if r_call is not None:
++                proj.a.reduce = r_call[0](*r_call[1], **r_call[2])
+         p_calls = {
+             c: call[0](*call[1], **call[2])
+             for c, call in proj._sp_prefill_calls().items()

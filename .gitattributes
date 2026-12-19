@@ -24,3 +24,7 @@ experiments/2026-10-26-spark-ds41f-candidate/rc12/make_series.py whitespace=-bla
 experiments/2026-10-31-iket-full-43l-and-runtime-opt/test_iket_43l_and_runtime.py whitespace=-blank-at-eof
 experiments/2026-11-04-semantic-indexer/bounds.py whitespace=-blank-at-eof
 experiments/2026-11-05-block-load/load_score.py whitespace=-blank-at-eof
+
+# Preserve the exact frozen 1214 package test references and its tree digest.
+packages/spark_ds41/tests/v1/spec_decode/_rejection_triton_ref.py whitespace=-blank-at-eof
+packages/spark_ds41/tests/v1/worker/_topk_topp_triton_ref.py whitespace=-blank-at-eol

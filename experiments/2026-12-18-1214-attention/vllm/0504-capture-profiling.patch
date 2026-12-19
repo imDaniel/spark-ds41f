@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:13:47 +0800
+Subject: [PATCH] Distinguish synthetic batches and measure both Attention
+ capture ladders
+
+Upstream base: f07ca06331e194be6b7ef56504f38a0f258535ee + candidate-83
+Rationale: Guard profiling rows against live slot lookup. Avoid extrapolating one case from the first capture of the other.
+Quality impact: Preserve upstream capture keys, stock profiling and extensible KV handling. Exact profiling may add startup time.
+Tests: test_gpu_model_runner_v2_cudagraph_profiling.py and package model-state contracts.
+Upstream status: Downstream adaptation to the native 1214 model-state hooks.
+
+diff --git a/tests/v1/worker/test_gpu_model_runner_v2_cudagraph_profiling.py b/tests/v1/worker/test_gpu_model_runner_v2_cudagraph_profiling.py
+index a13079c..28f5073 100644
+--- a/tests/v1/worker/test_gpu_model_runner_v2_cudagraph_profiling.py
++++ b/tests/v1/worker/test_gpu_model_runner_v2_cudagraph_profiling.py
+@@ -268,6 +268,23 @@ def test_model_runner_delegates_to_cudagraph_utils(monkeypatch, extensible):
+     assert runner.profile_cudagraph_memory() == (0 if extensible else 42)
+ 
+ 
++def test_attention_profiles_both_full_graph_families(monkeypatch):
++    _patch_module(monkeypatch)
++    mib = 1 << 20
++    runner = _make_profiling_runner(
++        CUDAGraphMode.FULL,
++        num_full_descs=24,
++        captured_bytes=900 * mib,
++        mem_samples=[100 * mib, 100 * mib],
++    )
++    runner.model_state.attention_steering = object()
++    assert cgu.profile_cudagraph_memory(runner) == 900 * mib
++    assert runner.cudagraph_manager._max_full_descs_to_capture is None
++    assert runner.cudagraph_manager._capture_mem_samples is None
++    assert runner.events == ["init", "capture", "teardown"]
++    assert runner.cudagraph_manager.pool == THROWAWAY_POOL
++
++
+ def test_extrapolate_full_graph_memory():
+     mib = 1 << 20
+     # No samples (e.g. no FULL graphs): nothing to add.
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index ad94593..d4d0dcf 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -1461,13 +1461,23 @@ def profile_cudagraph_memory(
+                     for name, value in vars(speculator).items()
+                     if isinstance(value, CudaGraphManager)
+                 ]
+-            manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
++            # The first FULL graph of each Attention case can grow the shared
++            # pool. Neither is a steady-state sample of the other. Measure the
++            # complete pair of ladders on this opt-in path. The extensible KV
++            # runtime already measures real capture and never enters this pass.
++            exact = getattr(runner.model_state, "attention_steering", None) is not None
++            manager._max_full_descs_to_capture = (
++                None if exact else _FULL_GRAPH_PROFILING_SAMPLES
++            )
+             mem_samples: list[int] = []
+-            manager._capture_mem_samples = mem_samples
++            manager._capture_mem_samples = None if exact else mem_samples
+ 
+             with capture_outside_cumem_pool():
+                 measured = int(runner.capture_model(profile_only=True))
+ 
++            if exact:
++                return max(measured, 0)
++
+             # The measured delta covers PIECEWISE, encoder and speculator graphs
+             # plus the sampled FULL graphs; swap the sampled FULL cost for the
+             # extrapolated total. FULL and PIECEWISE share one pool here just as
+diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
+index 45fba4b..9d4c79e 100644
+--- a/vllm/v1/worker/gpu/input_batch.py
++++ b/vllm/v1/worker/gpu/input_batch.py
+@@ -131,6 +131,10 @@ class InputBatch:
+     # (cudagraph capture) batches, which run the KV-sharing layers in full.
+     fast_prefill: "FastPrefillBatchMetadata | None" = None
+ 
++    # Distinguish synthetic profiling rows from real requests. Dummy IDs
++    # are absent from the worker's per-request control table.
++    is_dummy: bool = field(default=False, kw_only=True)
++
+     # Set only on a PCP rank-local batch.
+     pcp: "PCPBatchMetadata | None" = None
+ 
+@@ -273,6 +277,7 @@ class InputBatch:
+         seq_lens_cpu_upper_bound_np[:num_reqs] = num_scheduled_tokens
+         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
+         return cls(
++            is_dummy=True,
+             req_ids=req_ids,
+             num_reqs=num_reqs,
+             num_reqs_after_padding=padded_reqs,

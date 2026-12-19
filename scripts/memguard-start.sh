@@ -45,9 +45,18 @@ if ((warn_gib > 0)) && [[ "$phase" != "steady" ]]; then
 fi
 unit="${name}-memguard.service"
 
+# The transient unit runs as this account but starts with systemd's PATH.
+# Preserve the selected client, including a site wrapper, without passing the
+# interactive environment or changing the account's Docker permissions.
+docker_bin=$(type -P docker || true)
+if [[ "$docker_bin" != /* || ! -f "$docker_bin" || ! -x "$docker_bin" ]]; then
+  echo "cannot resolve an absolute Docker executable for memguard" >&2
+  exit 1
+fi
+
 case "$mode" in
   running)
-    if [[ "$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null || true)" != "true" ]]; then
+    if [[ "$("$docker_bin" inspect --format '{{.State.Running}}' "$name" 2>/dev/null || true)" != "true" ]]; then
       echo "refusing to arm memguard: container $name is not running" >&2
       exit 1
     fi
@@ -100,6 +109,7 @@ sudo -n systemd-run --quiet \
   --property=MemoryMin=64M \
   --property=CPUWeight=1000 \
   "${allowed_cpus_args[@]}" \
+  --setenv="MEMGUARD_DOCKER_BIN=$docker_bin" \
   --setenv="THRESHOLD_GIB=$guard_gib" \
   --setenv="INTERVAL=$interval" \
   --setenv="CONTAINER_NAME=$name" \

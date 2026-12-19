@@ -39,6 +39,9 @@ class MemguardTest(unittest.TestCase):
             """#!/usr/bin/env bash
 set -eu
 case "$1" in
+  ps)
+    [[ "${FAKE_DENY_DOCKER:-}" != "1" ]]
+    ;;
   inspect)
     if [[ -n "${FAKE_INSPECT_COUNT:-}" ]]; then
       count=$(cat "$FAKE_INSPECT_COUNT" 2>/dev/null || printf '0')
@@ -50,6 +53,8 @@ case "$1" in
     fi
     if [[ "$state" == true && -n "${FAKE_CONTAINER_PID:-}" && "$*" == *"State.Pid"* ]]; then
       printf 'true %s\n' "$FAKE_CONTAINER_PID"
+    elif [[ "$state" == false && "$*" == *"State.ExitCode"* ]]; then
+      printf 'false 0 %s false 2026-12-12T00:00:00Z sha256:abc\n' "${FAKE_EXIT_CODE:-0}"
     else
       printf '%s\n' "$state"
     fi
@@ -328,6 +333,7 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("mode prelaunch", result.stdout)
         actions = self.actions.read_text(encoding="utf-8")
+        self.assertIn(f"--setenv=MEMGUARD_DOCKER_BIN={self.bin / 'docker'}", actions)
         self.assertIn("--property=OOMScoreAdjust=-1000", actions)
         self.assertIn("--property=MemoryMin=64M", actions)
         self.assertIn("--property=CPUWeight=1000", actions)
@@ -339,24 +345,46 @@ fi
         self.assertIn("--setenv=MEMGUARD_WARN_GIB=0", actions)
         self.assertIn("no warn line", result.stdout)
 
+    def test_prelaunch_does_not_signal_readiness_when_docker_is_unavailable(self):
+        with mock.patch.dict(os.environ, FAKE_DENY_DOCKER="1"):
+            result = self._run(state="absent", available_gib=48, wait_seconds=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot access Docker", result.stderr)
+        self.assertFalse(self.ready.exists())
+
+    def test_pinned_docker_client_survives_systemd_path_change(self):
+        wrapper = self.root / "site docker"
+        (self.bin / "docker").rename(wrapper)
+        self._write_command("docker", "#!/bin/sh\nexit 126\n")
+        with mock.patch.dict(os.environ, MEMGUARD_DOCKER_BIN=str(wrapper)):
+            result = self._run(state="true", available_gib=2, wait_seconds=120)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("kill kill --signal KILL candidate", self.actions.read_text())
+        self.assertEqual(self.state.read_text().strip(), "false")
+
     def test_low_headroom_warns_once_per_crossing(self) -> None:
         # Kill line 5 GiB, warn line 8: two crossings below 8 log two lines, and nothing dies.
         result = self._run(state="true", available_gib=16, wait_seconds=0, phase="steady",
                            warn_gib=8, mem_sequence=[6, 6, 16, 7, 6], sleep_limit=5)
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        # The harness ends the run by simulating an unexpected container exit.
+        self.assertEqual(result.returncode, 1, result.stderr)
         actions = self.actions.read_text(encoding="utf-8")
         self.assertNotIn("kill --signal", actions)
         self.assertEqual(actions.count("low headroom on candidate during steady"), 2)
         self.assertIn("MemAvailable 6291456 KiB below the 8388608 KiB warn line (kill line 5242880 KiB)",
                       actions)
 
-    def test_no_warn_line_logs_nothing_above_the_kill_line(self) -> None:
+    def test_no_warn_line_only_reports_the_final_exit(self) -> None:
         result = self._run(state="true", available_gib=16, wait_seconds=0, phase="steady",
                            mem_sequence=[6, 6], sleep_limit=2)
 
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.actions.exists())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.actions.read_text().splitlines(), [
+            "logger -p daemon.err -t spark-memguard unexpected exit of candidate "
+            "during steady serving (container exit=0) "
+            "oom=false finished=2026-12-12T00:00:00Z image_id=sha256:abc"
+        ])
 
     def test_warn_line_must_exceed_the_kill_line(self) -> None:
         for warn_gib in (5, 4):
@@ -456,8 +484,17 @@ fi
             container_pid=4242,
         )
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("unexpected exit of candidate during steady serving (container exit=0)", result.stderr)
         self.assertEqual(self.inspect_count.read_text(encoding="utf-8").strip(), "2")
+
+    def test_steady_exit_preserves_nonzero_code_without_a_kill(self) -> None:
+        with mock.patch.dict(os.environ, FAKE_EXIT_CODE="137"):
+            result = self._run(state="true", available_gib=16, wait_seconds=0,
+                               phase="steady", sleep_limit=1, container_pid=4242)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("container exit=137", result.stderr)
+        self.assertNotIn("kill --signal", self.actions.read_text())
 
     def test_transient_unreadable_meminfo_retries_before_failing_closed(self) -> None:
         # An empty /proc/meminfo read under compaction pressure should retry before killing.

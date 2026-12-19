@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:00:27 +0800
+Subject: [PATCH] Check the packed scale grid for the fused WO-A loader
+
+Upstream base: christopherowen/spark-ds41f 759419e964f76b9df154a9828ebe1dd3760687a4, packages/spark_ds41
+Rationale: The WO-A fusion adds a fourth SFB load with a complete-tile precondition. Check its allocation, grid, loop and exact indexing in addition to all existing clamps.
+Quality impact: Tests only. The existing partial-tile assertions remain mandatory.
+Tests: test_deepseek_v41_block_scale_words.py and the real-device WO-A suite.
+Upstream status: Downstream coverage of the #1413 port.
+
+diff --git a/tests/kernels/quantization/test_deepseek_v41_block_scale_words.py b/tests/kernels/quantization/test_deepseek_v41_block_scale_words.py
+index 3d6dc8e..48a6703 100644
+--- a/tests/kernels/quantization/test_deepseek_v41_block_scale_words.py
++++ b/tests/kernels/quantization/test_deepseek_v41_block_scale_words.py
+@@ -207,11 +207,36 @@ def _is_floor_div_32(node: ast.AST) -> bool:
+     )
+ 
+ 
++def _assert_fused_wo_scale_bounds(tree, index):
++    # Fused WO-A accepts only complete N tiles. Prove that the last row is
++    # total_N - 1 and that the packed grid covers exactly total_N // 32 rows.
++    fn, = [n for n in tree.body if isinstance(n, ast.FunctionDef)
++           and n.name == "mxfp8_gemm_cast"]
++    assert ast.unparse(index) == "(bx * block_N + i) // 32"
++    statements = [ast.unparse(n) for n in fn.body]
++    guard = statements.index("assert N % block_N == 0 and block_N % 32 == 0")
++    size = statements.index("total_N = groups * N")
++    kernel, = [n for n in fn.body if isinstance(n, ast.FunctionDef)]
++    assert guard < size < fn.body.index(kernel)
++    scale, = [arg for arg in kernel.args.args if arg.arg == "SFB"]
++    assert ast.unparse(scale.annotation) == "T.Tensor((total_N // 32, sf_words), T.uint32)"
++    grid, = [n for n in kernel.body if isinstance(n, ast.With)]
++    assert ast.unparse(grid.items[0].context_expr.args[0]) == "T.ceildiv(total_N, block_N)"
++    assert ast.unparse(grid.items[0].optional_vars) == "(bx, by)"
++    loop, = [n for n in ast.walk(grid) if isinstance(n, ast.For)
++             and any(isinstance(load, ast.Subscript) and load.slice is not None
++                     and isinstance(load.value, ast.Name) and load.value.id == "SFB"
++                     for line in n.body if isinstance(line, ast.Assign)
++                     for load in ast.walk(line))]
++    assert ast.unparse(loop.target) == "(i, j)"
++    assert ast.unparse(loop.iter) == "T.Parallel(block_N, b_sf_words)"
++
++
+ def test_every_sfb_load_clamps_the_row_then_divides_by_32():
+     """The GEMM reads the packed grid. Clamping after the divide would treat
+     ``N - 1`` as a block-row index and walk off the last block.
+ 
+-    Both loads name the clamped row, then take ``row // 32``. A load that
++    Partial tiles name the clamped row, then take ``row // 32``. A load that
+     indexes ``SFB`` by the output row itself is the old per-row broadcast.
+     """
+     gemm = (
+@@ -223,6 +248,7 @@ def test_every_sfb_load_clamps_the_row_then_divides_by_32():
+         "_mxfp8_gemm",
+         "_mxfp8_gemm_partials",
+         "_mxfp8_gemm_rope_mxfp4_decode",
++        "mxfp8_gemm_cast",
+     ]
+     tree = ast.parse(gemm.read_text())
+     clamps = {}
+@@ -239,6 +265,9 @@ def test_every_sfb_load_clamps_the_row_then_divides_by_32():
+                 clamps.setdefault(node.name, child.value)
+     for name, index in loads:
+         assert _is_floor_div_32(index), name
++        if name == "mxfp8_gemm_cast":
++            _assert_fused_wo_scale_bounds(tree, index)
++            continue
+         assert isinstance(index.left, ast.Name) and index.left.id == "row"
+         clamp = clamps[name]
+         assert isinstance(clamp, ast.Call)

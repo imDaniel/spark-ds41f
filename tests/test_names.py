@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -38,7 +39,7 @@ class SourceLabelTest(unittest.TestCase):
         self.assertEqual(source_labels.get({"local.spark3.vllm.tree": TREE}, "vllm.tree"), TREE)
         self.assertEqual(source_labels.get({"local.spark-ds41f.vllm.tree": TREE}, "vllm.tree"), TREE)
         self.assertIsNone(source_labels.get({}, "vllm.tree"))
-        self.assertIsNone(source_labels.get({"local.spark3.b12x.tree": TREE}, "vllm.tree"))
+        self.assertIsNone(source_labels.get({"local.spark3.nccl.tree": TREE}, "vllm.tree"))
 
     def test_the_current_name_wins_and_names_what_is_missing(self) -> None:
         both = {"local.spark3.vllm.tree": "old", "local.spark-ds41f.vllm.tree": "new"}
@@ -83,20 +84,26 @@ class ServingContainerTest(unittest.TestCase):
 
     def test_every_serving_name_is_recognised_whatever_the_profile_calls_its_own(self) -> None:
         for cluster in (self.OLD, self.NEW):
-            for name in ("spark-ds41f", "dsv41-karmic-kraken", "dsv41-other"):
+            for name in ("spark-ds41f", "dsv41-karmic-kraken", "dsv41-other",
+                         "ds41f-1214-attention", "x4-serving-1214",
+                         "ds41f-1126-attention", "ds41f-1126-attention-fixes"):
                 self.assertTrue(spark.serving_container(name, cluster), (name, cluster))
             for name in ("spark-ds41f-pre-1760000000-x", "tilelang-build", "dsv4-other"):
                 self.assertFalse(spark.serving_container(name, cluster), (name, cluster))
         self.assertTrue(spark.serving_container("custom", {"container": {"name": "custom"}}))
 
     def test_docker_filters_name_every_serving_container(self) -> None:
-        self.assertEqual(spark.serving_filters(self.NEW),
-                         ["--filter", "name=^spark-ds41f$", "--filter", "name=^ds41f-1126-attention$",
-                          "--filter", "name=^ds41f-1126-attention-fixes$", "--filter", "name=^dsv41-"])
-        self.assertEqual(spark.serving_filters(self.OLD),
-                         ["--filter", "name=^dsv41-karmic-kraken$", "--filter", "name=^spark-ds41f$",
-                          "--filter", "name=^ds41f-1126-attention$", "--filter", "name=^ds41f-1126-attention-fixes$",
-                          "--filter", "name=^dsv41-"])
+        for profile in (self.OLD, self.NEW, {"container": {"name": "a.b"}}):
+            flags = spark.serving_filters(profile)
+            self.assertEqual(set(flags[::2]), {"--filter"})
+            self.assertTrue(all(f.startswith("name=") for f in flags[1::2]))
+            for name in ("ds41f-1126-attention", "ds41f-1126-attention-fixes",
+                         "ds41f-1214-attention", "x4-serving-1214", "spark-ds41f",
+                         "dsv41-other", "a.b", "axb", "tilelang-build",
+                         "ds41f-1214-attention-pre-1234", "ds41f-1214-attention-extra"):
+                patterns = [f.removeprefix("name=") for f in flags[1::2]]
+                self.assertEqual(any(re.search(regex, name) for regex in patterns),
+                                 spark.serving_container(name, profile), name)
 
     def test_a_build_refuses_either_service(self) -> None:
         for running in ("spark-ds41f\n", "dsv41-karmic-kraken\n"):
@@ -124,6 +131,9 @@ def start_problems(cluster: dict, ps: str, image_labels: dict | None = None, *,
             return subprocess.CompletedProcess(command, 0, labels, "")
         if command[:2] == ("docker", "inspect"):
             return subprocess.CompletedProcess(command, 1, "", "no such container")
+        if command[:3] == ("python3", "-c", spark._NODE_MODEL_CHECK):
+            complete = {"config": True, "shards": 1, "dangling": [], "absent": []}
+            return subprocess.CompletedProcess(command, 0, json.dumps(complete), "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     cluster = copy.deepcopy(cluster)
@@ -178,6 +188,20 @@ class RenamedRecipeTest(unittest.TestCase):
     """The recipe of the release after spark-ds41f-1022 sets SPARK_DS41F_* variables, which an
     image built before the rename never reads; its literal expected labels make a start (and
     doctor --live) refuse such an image instead of serving it under the wrong names."""
+
+    def test_start_checks_actual_image_labels_even_with_no_tree_requirement(self) -> None:
+        recipe = spark.read_cluster(FIXTURE, "tp4-ring")
+        expected = recipe["container"]["expected_labels"]
+        current = expected.pop(source_labels.PREFIX + "vllm.tree")
+        retired = next(iter(spark.RETIRED_VLLM_TREES))
+        for extra in ({source_labels.PREFIX + "vllm.tree": retired},
+                      {source_labels.LEGACY_PREFIX + "vllm.tree": retired,
+                       source_labels.PREFIX + "vllm.tree": current},
+                      {"spark.cluster-config": "releases/spark-ds41f-1126/cluster.json"}):
+            with self.subTest(extra=extra):
+                problems = start_problems(recipe, "", image_labels={**expected, **extra})
+                self.assertTrue(any("retired runtime image" in row for row in problems), problems)
+        self.assertEqual(start_problems(recipe, "", image_labels=expected), [])
 
     def test_the_renamed_recipe_refuses_an_image_built_before_the_rename(self) -> None:
         recipe = spark.read_cluster(FIXTURE, "tp4-ring")

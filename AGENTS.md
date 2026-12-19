@@ -18,11 +18,11 @@ requires a separate, explicit owner request defining its scope. This policy
 takes precedence over the inherited contribution-flow guidance below and in
 `CONTRIBUTING.md` and `docs/upstreams.md`.
 
-Continue development on the original project's evolving codebase. r6v is the
-stable starting point for the current steering modification and validation
-cycle, not a permanent fork baseline. Pin exact revisions per experiment for
-reproducibility; select and validate a new baseline when integrating upstream
-updates, and preserve earlier experiment records.
+Continue development on the original project's evolving codebase. Read the
+current baseline from `config/cluster.json` and `upstreams.lock.json`. The
+1214 Attention port uses the separate `config/attention-1214.json` profile.
+Pin exact revisions per experiment. Select and validate a new baseline when
+integrating upstream updates and preserve earlier experiment records.
 
 For planning documents and wording revisions, finish drafting and review locally
 before publishing a PR. Keep one final commit in each such PR rather than
@@ -45,9 +45,9 @@ head/tree/patchset rather than rewriting historical evidence.
 
 ## Sources of truth
 
-- `config/cluster.json` is the promoted runtime configuration: one recipe for every
-  shape (`tp4-ring`, `tp3-triangle`, `tp3-triangle-4k`), resolved at the site's
-  cabling (`config/site.json`, `bin/spark site shape`). Never copy it per shape.
+- `config/cluster.json` holds the promoted recipe for every supported shape.
+  Use `config/site.json` and `bin/spark site shape` to resolve the site's cabling.
+  Never copy the recipe per shape.
 - Each shape of `config/cluster.json` names its site node map through `nodes_config`
   (default: `config/nodes.json`). The default is git-ignored and initialized
   from `config/nodes.example.json`. Candidate profiles may select a separate map;
@@ -123,7 +123,7 @@ not ad-hoc SSH: `clear` is a plan unless `--apply`, which needs the engine stopp
 
 ## Shared cluster windows
 
-The three Sparks serve production and host experiments, and several agents use them.
+The four-node TP4 site shares its Sparks between production and experiments.
 Coordinate through `~/spark-hold.json` on dgx1:
 
 - Before any GPU experiment, benchmark, cluster start, stop, restart or sync, read the

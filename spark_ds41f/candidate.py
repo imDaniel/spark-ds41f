@@ -30,6 +30,8 @@ import time
 from pathlib import Path
 from typing import Callable, Iterable
 
+from . import config as deployment
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -686,8 +688,31 @@ def deployment_ref() -> str:
     return "origin/" + (cluster.get("deployment", {}).get("branch") or "main")
 
 
-def fetch_detach_command(ref: str) -> str:
-    return f"git fetch -q origin && git checkout -q --detach {shlex.quote(ref)} && git rev-parse HEAD"
+def checked_reader(local: Local, commit: str | None, *, profiles=(), specs=()):
+    """Check the target before a checkout, queue write or image transfer."""
+    if not commit or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise Refused("Cannot resolve the published deployment revision")
+    read = local.reader(commit)
+    try:
+        deployment.verify_deployment_revision(commit, PRODUCTION_CONFIG, reader=read)
+        targets = set(profiles)
+        for spec in specs:
+            data = read(spec)
+            if data is None:
+                raise Refused(f"{spec} is missing at {commit[:12]}")
+            targets.update(spec_profiles(json.loads(data)))
+        for path in sorted(targets):
+            deployment.verify_deployment_revision(commit, path, reader=read)
+    except (SystemExit, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise Refused(f"Deployment check at {commit[:12]} refused: {error}") from None
+    return read
+
+
+def fetch_detach_command(ref: str, commit: str) -> str:
+    pinned = shlex.quote(commit)
+    branch = shlex.quote("refs/heads/" + ref.removeprefix("origin/"))
+    return (f'git fetch -q origin {branch} && test "$(git rev-parse --verify FETCH_HEAD)" = {pinned} && '
+            f"git checkout -q --detach {pinned} && git rev-parse HEAD")
 
 
 def sync_command() -> str:
@@ -779,10 +804,11 @@ def queue_specs(ssh: Ssh, local: Local, testbed: Testbed, specs: list[str], *, a
     local.fetch()
     ref = deployment_ref()
     origin = local.rev_parse(ref)
+    read_origin = checked_reader(local, origin, specs=specs)
     queued_runs = {run for entry, run in state.runs.items() if entry in state.pending + state.running}
 
     def add_all() -> None:
-        runs = spec_runs(local.reader(origin), specs)
+        runs = spec_runs(read_origin, specs)
         for spec in specs:
             if runs.get(spec) and runs[spec] in queued_runs:
                 say(f"  {spec}: run {runs[spec]} is already pending or running; not queued again")
@@ -811,7 +837,7 @@ def queue_specs(ssh: Ssh, local: Local, testbed: Testbed, specs: list[str], *, a
         say(f"{testbed.name}: a job is running or about to ({what}); the checkout stays where it is "
             f"({state.head[:12]}). Each job's sync moves it to {ref} when it starts.")
         nodes = parse_node_files(ssh.call(head, in_checkout(testbed, node_files_script(specs))).stdout)
-        read_origin = local.reader(origin)
+        checked_reader(local, state.head)
         problems = []
         for spec in specs:
             theirs, ours = nodes.get(spec), read_origin(spec)
@@ -831,30 +857,24 @@ def queue_specs(ssh: Ssh, local: Local, testbed: Testbed, specs: list[str], *, a
             say("plan only; pass --apply to queue")
         return 0
 
+    lint_or_refuse(read_origin, specs, f"{ref} {origin[:12]}")
     say(f"{testbed.name}: nothing is running; the checkout moves to {ref} first")
-    say(f"  {head}$ {in_checkout(testbed, fetch_detach_command(ref))}")
+    say(f"  {head}$ {in_checkout(testbed, fetch_detach_command(ref, origin))}")
     say(f"  {head}$ {in_checkout(testbed, sync_command())}")
     for spec in specs:
         say(f"  {head}$ {in_checkout(testbed, dry_run_command(spec))}   (refuse on any problem)")
     if not apply:
-        lint_or_refuse(local.reader(origin), specs, f"local {ref} {origin[:12] if origin else '?'}")
         add_all()
         if not (state.hold_is_queue or state.watchers):
             say(f"  {head}$ {in_checkout(testbed, watcher_command(idle_minutes, log_name))}")
         say("plan only; pass --apply to queue")
         return 0
-    detached = ssh.call(head, in_checkout(testbed, fetch_detach_command(ref)), timeout=300)
+    detached = ssh.call(head, in_checkout(testbed, fetch_detach_command(ref, origin)), timeout=300)
     commit = last_commit(detached.stdout)
-    if detached.returncode or not commit:
+    if detached.returncode or commit != origin:
         raise Refused(f"{head}: fetch and detach failed (exit {detached.returncode}): "
                       f"{(detached.stdout + detached.stderr).strip()[-400:]}")
     say(f"  {head} detached at {commit[:12]}")
-    if not local.rev_parse(commit):
-        local.fetch()
-    if not local.rev_parse(commit):
-        raise Refused(f"{head} detached at {commit[:12]}, which this checkout cannot read after a fetch")
-    origin = commit
-    lint_or_refuse(local.reader(commit), specs, f"{commit[:12]}")
     synced = ssh.call(head, in_checkout(testbed, sync_command()), timeout=1800)
     say("    " + (synced.stdout + synced.stderr).strip().replace("\n", "\n    "))
     if synced.returncode:
@@ -890,13 +910,25 @@ def command_queue(args: argparse.Namespace, ssh: Ssh | None = None, local: Local
 # ---------------------------------------------------------------- ship
 
 def image_id_command(image: str) -> str:
-    return f"docker image inspect --format '{{{{.Id}}}}' {shlex.quote(image)}"
+    return f"docker image inspect --format '{{{{.Id}}}} {{{{json .Config.Labels}}}}' {shlex.quote(image)}"
 
 
 def image_id(ssh: Ssh, host: str, image: str) -> str | None:
     result = ssh.call(host, image_id_command(image))
-    found = re.search(r"sha256:[0-9a-f]{64}", result.stdout)
-    return found.group(0) if result.returncode == 0 and found else None
+    if result.returncode:
+        return None
+    found = re.search(r"^(sha256:[0-9a-f]{64}) (.+)$", result.stdout, re.MULTILINE)
+    try:
+        if not found:
+            raise ValueError
+        labels = json.loads(found.group(2))
+        if labels is not None and not isinstance(labels, dict):
+            raise ValueError
+    except ValueError:
+        raise Refused(f"{host}: cannot read image identity for {image}") from None
+    if deployment.retired_deployment({"container": {"image": image, "expected_labels": labels}}):
+        raise Refused(f"{host}: refusing retired image {image}")
+    return found.group(1)
 
 
 def image_ids(ssh: Ssh, hosts: Iterable[str], image: str) -> dict[str, str | None]:
@@ -1182,7 +1214,9 @@ def command_ship(args: argparse.Namespace, ssh: Ssh | None = None, local: Local 
     say("every remote command runs under bash -lc on its node")
     local.fetch()
     ref = deployment_ref()
-    read = local.reader(local.rev_parse(ref))
+    origin = local.rev_parse(ref)
+    profiles = [f"{profile_dir}/{testbed.profile}" for testbed in testbeds]
+    read = checked_reader(local, origin, profiles=profiles)
     for testbed in testbeds:
         profile = f"{profile_dir}/{testbed.profile}"
         try:
@@ -1209,7 +1243,7 @@ def command_ship(args: argparse.Namespace, ssh: Ssh | None = None, local: Local 
         for testbed in testbeds:
             profile = f"{profile_dir}/{testbed.profile}"
             say(f"  {testbed.name}: wait until its queue runs nothing, then")
-            say(f"    {testbed.head}$ {in_checkout(testbed, fetch_detach_command(ref))}")
+            say(f"    {testbed.head}$ {in_checkout(testbed, fetch_detach_command(ref, origin))}")
             say(f"    {testbed.head}$ {in_checkout(testbed, sync_command())}")
             say(f"    {testbed.head}$ {in_checkout(testbed, f'bin/spark --cluster-config {shlex.quote(profile)} build distribute --apply')}")
             say(f"    verify {image} on {', '.join(testbed.nodes)} has the source's ID")
@@ -1271,9 +1305,9 @@ def command_ship(args: argparse.Namespace, ssh: Ssh | None = None, local: Local 
                     raise Refused(f"{testbed.name}: held by {state.hold.get('holder')!r}; not distributing")
                 return state if not state.running else None
             wait_until(idle, f"{testbed.name}'s queue to run nothing", args.wait_timeout, args.interval, sleep=sleep)
-            detached = ssh.call(testbed.head, in_checkout(testbed, fetch_detach_command(ref)), timeout=300)
+            detached = ssh.call(testbed.head, in_checkout(testbed, fetch_detach_command(ref, origin)), timeout=300)
             commit = last_commit(detached.stdout)
-            if detached.returncode or not commit:
+            if detached.returncode or commit != origin:
                 raise Refused(f"{testbed.head}: fetch and detach failed: {(detached.stdout + detached.stderr).strip()[-400:]}")
             say(f"{testbed.head}: detached at {commit[:12]}")
             synced = ssh.call(testbed.head, in_checkout(testbed, sync_command()), timeout=1800)
@@ -2158,6 +2192,267 @@ def command_overlay(args: argparse.Namespace, ssh: Ssh | None = None) -> int:
 
 # ---------------------------------------------------------------- close
 
+def refresh_hold_heartbeat_script(holder: str) -> str:
+    return (
+        "python3 - "
+        + shlex.quote(holder)
+        + " <<'PY'\n"
+        "import datetime, json, pathlib, sys\n"
+        "holder = sys.argv[1]\n"
+        "path = pathlib.Path.home() / 'spark-hold.json'\n"
+        "if path.is_file():\n"
+        "    data = json.loads(path.read_text(encoding='utf-8'))\n"
+        "    if data.get('holder') == holder:\n"
+        "        data['heartbeat'] = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
+        "        path.write_text(json.dumps(data, indent=2) + '\\n', encoding='utf-8')\n"
+        "PY"
+    )
+
+
+def command_reboot(
+    args: argparse.Namespace,
+    ssh: Ssh | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    from . import bench as bench_mod
+
+    ssh = ssh or Ssh()
+    testbed = testbeds_of([args.testbed])[0]
+    hosts = tuple(dict.fromkeys(args.nodes)) if args.nodes else testbed.nodes
+    if not hosts:
+        raise Refused("no target hosts specified")
+    state = read_state(ssh, testbed)
+    say("\n".join(describe_state(state)))
+    if state.busy:
+        raise Refused(
+            f"{testbed.name}: queue work is active ({', '.join(state.running + state.pending)}); not rebooting"
+        )
+    active_holder: str | None = None
+    if state.hold:
+        active_holder = str(state.hold.get("holder", ""))
+        if args.holder != active_holder:
+            raise Refused(
+                f"{testbed.name}: held by {active_holder!r}; pass --holder {active_holder!r} if you own this window"
+            )
+    if args.stop and not args.profile:
+        raise Refused("--stop requires --profile PATH naming the profile to stop on the head node")
+
+    survey_script = "\n".join([
+        'printf "boot_id=%s\\n" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"',
+        'printf "containers=%s\\n" "$(docker ps --filter label=spark.cluster-config --format \'{{.Names}}\' 2>/dev/null | tr \'\\n\' \' \')"',
+        bench_mod.REBOOT_THERMAL_FAN_QUERY,
+    ])
+
+    def read_host(host: str) -> tuple[str, list[str], dict]:
+        res = ssh.call(host, survey_script)
+        if res.returncode:
+            raise RemoteError(f"{host}: survey exited {res.returncode}: {res.stderr.strip()[-200:]}")
+        fields: dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            key, sep, val = line.strip().partition("=")
+            if sep:
+                fields[key] = val.strip()
+        boot_id = fields.get("boot_id", "")
+        if not boot_id:
+            raise Refused(f"{host}: cannot read /proc/sys/kernel/random/boot_id")
+        containers = [c for c in fields.get("containers", "").split() if c]
+        tf = bench_mod.parse_reboot_thermal_fan(res.stdout)
+        if tf is None:
+            raise Refused(f"{host}: cannot read thermal zones")
+        return boot_id, containers, tf
+
+    boot_ids: dict[str, str] = {}
+    running_by_host: dict[str, list[str]] = {}
+    thermals: dict[str, dict] = {}
+    for host in hosts:
+        bid, containers, tf = read_host(host)
+        boot_ids[host] = bid
+        if containers:
+            running_by_host[host] = containers
+        thermals[host] = tf
+
+    if running_by_host and not args.stop:
+        where = ", ".join(f"{h} ({', '.join(cs)})" for h, cs in running_by_host.items())
+        raise Refused(f"serving container(s) running on {where}; stop first or pass --stop --profile PATH")
+
+    order = (*[h for h in hosts if h != testbed.head], *([testbed.head] if testbed.head in hosts else []))
+    say(
+        "  thermal: "
+        + ", ".join(bench_mod.describe_reboot_thermal_fan(h, thermals[h]) for h in hosts)
+    )
+    if args.stop and args.profile:
+        stop_cmd = f"bin/spark --cluster-config {shlex.quote(repo_relative(args.profile))} cluster stop --apply"
+        say(f"  {testbed.head}$ {in_checkout(testbed, stop_cmd)}")
+    say(
+        f"  cool {', '.join(hosts)} below {args.cool_below:g} C, settle >= {args.cool_dwell:g} s, "
+        "and verify fans are in the low automatic state"
+    )
+    say(f"  reboot in order ({', '.join(order)}) and wait up to {args.boot_timeout:g} s for a new boot_id")
+    if not args.apply:
+        say("plan only; pass --apply to cool and reboot")
+        return 0
+
+    def refresh_hold() -> None:
+        if active_holder:
+            ssh.call(testbed.head, refresh_hold_heartbeat_script(active_holder), timeout=30)
+
+    if args.stop and args.profile:
+        stop_cmd = f"bin/spark --cluster-config {shlex.quote(repo_relative(args.profile))} cluster stop --apply"
+        stopped = ssh.call(testbed.head, in_checkout(testbed, stop_cmd), timeout=600, retry=False)
+        say((stopped.stdout + stopped.stderr).strip())
+        if stopped.returncode:
+            raise Refused(f"{testbed.name}: cluster stop failed (exit {stopped.returncode})")
+        for host in hosts:
+            bid, containers, tf = read_host(host)
+            boot_ids[host] = bid
+            thermals[host] = tf
+            if containers:
+                raise Refused(f"{host}: serving container(s) still running after stop: {', '.join(containers)}")
+
+    began = clock()
+    min_cool_s = max(0.0, float(args.cool_dwell))
+    active_target_c = max(35.0, args.cool_below - 1.0) if args.cool_below > 0 else 0.0
+    last_hb = began
+
+    def precool_if_needed() -> None:
+        if args.cool_below > 0 and any(thermals[h]["temp_c"] >= args.cool_below for h in hosts):
+            controlled = [
+                h for h in hosts if thermals[h]["service_active"] or thermals[h]["floor_state"] is not None
+            ]
+            for h in controlled:
+                res = ssh.call(
+                    h,
+                    f"sudo -n systemctl stop {shlex.quote(bench_mod.FAN_SERVICE)} 2>/dev/null || true\n"
+                    "sudo -n dgx-fan-control set-state 12",
+                    timeout=30,
+                )
+                if res.returncode:
+                    raise Refused(f"{h}: cannot select fan floor 12 before reboot")
+            try:
+                while not all(
+                    thermals[h]["temp_c"] < (active_target_c if h in controlled else args.cool_below)
+                    for h in hosts
+                ):
+                    if clock() - began > args.cool_timeout:
+                        still = ", ".join(bench_mod.describe_reboot_thermal_fan(h, thermals[h]) for h in hosts)
+                        raise Refused(
+                            f"reboot cooling timed out after {args.cool_timeout:g} s during pre-cool: {still}"
+                        )
+                    sleep(bench_mod.COOL_POLL_S)
+                    for h in hosts:
+                        _, _, thermals[h] = read_host(h)
+            finally:
+                for h in controlled:
+                    res = ssh.call(
+                        h,
+                        f"sudo -n systemctl stop {shlex.quote(bench_mod.FAN_SERVICE)} 2>/dev/null || true\n"
+                        "sudo -n dgx-fan-control automatic",
+                        timeout=30,
+                    )
+                    if res.returncode:
+                        raise Refused(f"{h}: cannot restore NVIDIA automatic fan control before reboot")
+        else:
+            for h in hosts:
+                if thermals[h]["service_active"] or thermals[h]["floor_state"] is not None:
+                    res = ssh.call(
+                        h,
+                        f"sudo -n systemctl stop {shlex.quote(bench_mod.FAN_SERVICE)} 2>/dev/null || true\n"
+                        "sudo -n dgx-fan-control automatic",
+                        timeout=30,
+                    )
+                    if res.returncode:
+                        raise Refused(f"{h}: cannot restore NVIDIA automatic fan control before reboot")
+        for h in hosts:
+            _, _, thermals[h] = read_host(h)
+
+    precool_if_needed()
+    while True:
+        now = clock()
+        elapsed = now - began
+        if now - last_hb >= 120.0:
+            refresh_hold()
+            last_hb = now
+        ready = [
+            (args.cool_below <= 0 or thermals[h]["temp_c"] < args.cool_below)
+            and bench_mod.fan_is_low(thermals[h])
+            for h in hosts
+        ]
+        if elapsed >= min_cool_s and all(ready):
+            break
+        if elapsed > args.cool_timeout:
+            still = ", ".join(bench_mod.describe_reboot_thermal_fan(h, thermals[h]) for h in hosts)
+            raise Refused(
+                f"nodes not cool and fan-low for reboot after {elapsed:.1f} s "
+                f"(limit {args.cool_timeout:g} s, min dwell {min_cool_s:g} s): {still}"
+            )
+        if args.cool_below > 0 and any(
+            (thermals[h]["floor_state"] is not None or thermals[h]["service_active"])
+            and thermals[h]["temp_c"] >= args.cool_below
+            for h in hosts
+        ):
+            precool_if_needed()
+            continue
+        wait_s = (
+            min(bench_mod.COOL_POLL_S, max(0.1, min_cool_s - elapsed))
+            if all(ready)
+            else bench_mod.COOL_POLL_S
+        )
+        sleep(wait_s)
+        for h in hosts:
+            _, _, thermals[h] = read_host(h)
+
+    say(
+        "  cooled:  "
+        + ", ".join(bench_mod.describe_reboot_thermal_fan(h, thermals[h]) for h in hosts)
+        + f" after {clock() - began:.1f} s"
+    )
+    refresh_hold()
+
+    for host in order:
+        try:
+            res = ssh.call(host, "sync && sudo -n systemctl reboot", timeout=30, retry=False)
+            if res.returncode not in (0, 255):
+                raise Refused(f"{host}: reboot failed (exit {res.returncode}): {res.stderr.strip()[-200:]}")
+        except RemoteError:
+            pass  # sshd can close the connection as systemd enters reboot.target
+        say(f"  {host}: reboot triggered (previous boot {boot_ids[host][:8]})")
+
+    boot_began = clock()
+    pending = list(hosts)
+    probe = (
+        'bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || exit 1\n'
+        '[ -n "$bid" ] || exit 1\n'
+        'docker info >/dev/null 2>&1 || exit 2\n'
+        'nvidia-smi -L >/dev/null 2>&1 || exit 3\n'
+        'printf "%s\\n" "$bid"'
+    )
+    while pending:
+        still = []
+        for host in pending:
+            try:
+                res = ssh.call(host, probe, timeout=20, retry=False)
+            except RemoteError:
+                still.append(host)
+                continue
+            new_id = res.stdout.strip() if res.returncode == 0 else ""
+            if new_id and new_id != boot_ids[host]:
+                say(f"  {host}: booted ({new_id[:8]}, ready in {clock() - boot_began:.1f} s)")
+            else:
+                still.append(host)
+        pending = still
+        if not pending:
+            break
+        if clock() - boot_began >= args.boot_timeout:
+            raise Refused(
+                f"timed out after {args.boot_timeout:g} s waiting for rebooted host(s): {', '.join(pending)}"
+            )
+        sleep(5.0)
+    refresh_hold()
+    say(f"all {len(hosts)} host(s) on {testbed.name} rebooted cleanly after cooldown")
+    return 0
+
+
 def command_close(args: argparse.Namespace, ssh: Ssh | None = None) -> int:
     ssh = ssh or Ssh()
     testbed = testbeds_of([args.testbed])[0]
@@ -2302,6 +2597,22 @@ def add_parser(commands) -> None:
     close.add_argument("testbed", choices=sorted(TESTBEDS))
     close.add_argument("--apply", action="store_true")
     close.set_defaults(func=guarded(command_close))
+
+    reboot = sub.add_parser(
+        "reboot",
+        help="cool a testbed's nodes, wait for fans to settle into the low automatic state, and reboot",
+    )
+    reboot.add_argument("testbed", choices=sorted(TESTBEDS))
+    reboot.add_argument("--nodes", nargs="+", metavar="HOST", help="override the testbed's host list")
+    reboot.add_argument("--profile", metavar="PATH", help="with --stop: repository-relative profile to stop first")
+    reboot.add_argument("--stop", action="store_true", help="stop --profile on the head node before cooling")
+    reboot.add_argument("--holder", help="expected ~/spark-hold.json holder when a window hold is open")
+    reboot.add_argument("--cool-below", type=float, default=49.0, help="hottest-zone ceiling in C (default 49)")
+    reboot.add_argument("--cool-dwell", type=float, default=120.0, help="minimum cooldown dwell in s (default 120)")
+    reboot.add_argument("--cool-timeout", type=float, default=900.0, help="cooldown timeout in s (default 900)")
+    reboot.add_argument("--boot-timeout", type=float, default=600.0, help="post-reboot readiness timeout in s (default 600)")
+    reboot.add_argument("--apply", action="store_true")
+    reboot.set_defaults(func=guarded(command_reboot))
 
     lint = sub.add_parser("lint", help="lint specs, profiles and Markdown the candidate process writes")
     lint.add_argument("files", nargs="+")

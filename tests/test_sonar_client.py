@@ -90,7 +90,7 @@ class SuitesTest(unittest.TestCase):
         """The suites are the definitions the recorded references ran, unchanged: every
         reference a profile names is still a run of its suite, so a candidate compares with it."""
         suite = sonar.module("suite")
-        recipe = json.loads((ROOT / "releases/spark-ds41f-1126/cluster.json").read_text())
+        recipe = json.loads((ROOT / "config/cluster.json").read_text())
         references = {entry.get("benchmark_reference") for entry in recipe["shapes"].values()}
         references = {r for r in references if r and (ROOT / r / "suite.json").is_file()}
         self.assertTrue(references)

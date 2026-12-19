@@ -1,4 +1,7 @@
 """Run one qualification window on Spark01 and restore the retained release."""
+if __name__ == "__main__":
+    raise SystemExit("Retired deployment tool. Use docs/site-service.md for the current release.")
+
 import argparse
 import datetime
 import json

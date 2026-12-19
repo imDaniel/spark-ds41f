@@ -1,4 +1,7 @@
 """Qualify the TP4 candidate under a lease and restore the promoted 1126 service."""
+if __name__ == "__main__":
+    raise SystemExit("Retired deployment tool. Use docs/site-service.md for the current release.")
+
 import argparse
 import concurrent.futures
 import contextlib
@@ -171,6 +174,8 @@ def production_probe():
 
 
 def spark(root, config, *args, timeout=3600, capture=False):
+    if "--apply" in args:
+        raise RuntimeError("Retired deployment tool cannot change cluster state")
     return cmd([str(root / "bin/spark"), "--shape", "tp4-ring", "--cluster-config", config, *args],
                cwd=root, timeout=timeout, capture=capture)
 
