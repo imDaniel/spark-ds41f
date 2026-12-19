@@ -1,0 +1,3 @@
+include ../../2026-12-18-1214-attention/vllm/series
+include ../../2026-12-19-muse-callbacks/vllm/series
+include ../../2026-12-19-group-teardown/vllm/series

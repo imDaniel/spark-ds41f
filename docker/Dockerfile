@@ -488,10 +488,17 @@ RUN apt-get update \
       liburing-dev liburing2 pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
+# A profile may pin the original wheel parser for imports outside PYTHONPATH.
+ARG WHEEL_MUSE_SHA256=
 COPY --from=vllm-deletions deleted.txt /tmp/vllm-deleted.txt
 RUN set -eux; \
     installed=$(python3 -c \
       'from pathlib import Path; import vllm; print(Path(vllm.__file__).parent)'); \
+    if [ -n "$WHEEL_MUSE_SHA256" ]; then \
+      echo "$WHEEL_MUSE_SHA256  $installed/parser/muse.py" | sha256sum -c -; \
+      install -m 0644 /opt/spark-ds41f/candidate/vllm/vllm/parser/muse.py "$installed/parser/muse.py"; \
+      rm -f "$installed"/parser/__pycache__/muse.*.pyc; \
+    fi; \
     cp -a --no-clobber "$installed"/. /opt/spark-ds41f/candidate/vllm/vllm/; \
     while read -r relative; do \
       [ -n "$relative" ] || continue; \

@@ -117,6 +117,7 @@ jobs:
       - name: Check the 1214 Attention profiles
         run: |
           bin/spark --cluster-config config/attention-1214.json doctor
+          bin/spark --cluster-config experiments/2026-12-19-1214-image/cluster.json doctor
           for config in experiments/2026-12-18-1214-attention/{cluster,cluster-tuned,qualification/reference,qualification/cluster,qualification/bf16,qualification/parameters,qualification/prefill}.json; do
             bin/spark --cluster-config "$config" doctor
           done
@@ -134,9 +135,9 @@ jobs:
         run: scripts/example_site.py
       - name: Apply the local series and check the recorded patch head and tree
         run: bin/spark build prepare --only "${{ matrix.source }}"
-      - name: Replay the shared 1214 Attention vLLM series
+      - name: Replay the 1214 Attention image including both service fixes
         if: matrix.source == 'vllm'
-        run: bin/spark --cluster-config experiments/2026-12-18-1214-attention/cluster.json build prepare --only vllm
+        run: bin/spark --cluster-config experiments/2026-12-19-1214-image/cluster.json build prepare --only vllm
       - name: Check the 1214 packages and run the pinned CPU contracts
         if: matrix.source == 'vllm'
         run: |

@@ -65,6 +65,42 @@ def run_tests(source, directory, name, selection, expected):
     print(f"{name} passed all {passed} pinned cases", flush=True)
 
 
+def integrated_source(parent):
+    """Check the service tree and the exact 34-patch intermediate without a second fetch."""
+    lock = spark.read_json("experiments/2026-12-19-1214-image/upstreams.lock.json")
+    inputs = spark.build_inputs(lock)
+    if inputs["spark_ds41"] != parent["spark_ds41"]:
+        raise SystemExit("Service package differs from the measured prefill version")
+    source = spark.build_directory(inputs) / "src/vllm"
+    problems = spark.project_problems(source, inputs["vllm"])
+    if problems:
+        raise SystemExit("\n".join(problems))
+    before = parent["vllm"]
+    if (spark.git_output(source, "rev-parse", "HEAD~2") != before["patch_head"]
+            or spark.git_output(source, "rev-parse", "HEAD~2^{tree}") != before["expected_tree"]):
+        raise SystemExit("Unexpected parent of the two service fixes")
+    checks = {
+        "vllm/parser/muse.py": "2026-12-19-muse-callbacks/render.py",
+        "vllm/distributed/parallel_state.py": "2026-12-19-group-teardown/vllm/verify.py",
+    }
+    changed = spark.git_output(source, "diff", "--name-only", "HEAD~2", "HEAD").splitlines()
+    if sorted(changed) != sorted(checks):
+        raise SystemExit("Unexpected changes beyond the parser and shared group fixes")
+    with tempfile.TemporaryDirectory(prefix="attention-parent-") as work:
+        # The original verifiers also check the callback's caller and exercise real Gloo groups.
+        for path in (*checks, "vllm/parser/engine/streaming_parser_engine.py"):
+            target = Path(work) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(subprocess.check_output(["git", "show", f"HEAD~2:{path}"], cwd=source))
+        for module, check in checks.items():
+            rendered = Path(work) / Path(module).name
+            subprocess.run([sys.executable, "-B", str(ROOT / "experiments" / check),
+                            work, "--output", str(rendered)], check=True)
+            if rendered.read_bytes() != (source / module).read_bytes():
+                raise SystemExit(f"Service module differs from verified patch: {module}")
+    return source, inputs["vllm"]
+
+
 def main():
     expected = cases()
     REPORTS.mkdir(parents=True, exist_ok=True)
@@ -80,15 +116,7 @@ def main():
     base = records["reference"]
     if any(r["vllm"] != base["vllm"] for r in records.values()):
         raise SystemExit("The 1214 recipes no longer share one vLLM source")
-    source = spark.build_directory(base) / "src/vllm"
-    problems = spark.project_problems(source, base["vllm"])
-    if problems:
-        raise SystemExit("\n".join(problems))
-    # Verify the optional parser correction without editing the locked checkout.
-    muse = ROOT / "experiments/2026-12-19-muse-callbacks/render.py"
-    subprocess.run([sys.executable, "-B", str(muse), str(source)], check=True)
-    teardown = ROOT / "experiments/2026-12-19-group-teardown/vllm/verify.py"
-    subprocess.run([sys.executable, "-B", str(teardown), str(source)], check=True)
+    source, service_vllm = integrated_source(records["prefill"])
     # The heap-freeze regression builds a real OPT engine on a shared-memory GPU.
     # Verify that the test overlay changes only its memory budget, without executing GPU code.
     original = (source / "tests/v1/worker/test_gpu_worker.py").read_bytes()
@@ -106,7 +134,7 @@ def main():
             if spark.tree_digest(package) != record["expected_tree"]:
                 raise SystemExit(f"{name} export does not match the locked tree")
             if check_release.check_sources(
-                name != "reference", None, inputs, str(source), package / "tests"
+                name != "reference", None, {**inputs, "vllm": service_vllm}, str(source), package / "tests"
             ):
                 raise SystemExit(f"{name} release test classification failed")
             run_tests(source, package, name, PACKAGE, expected["package"])
