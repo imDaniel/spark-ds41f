@@ -1,0 +1,78 @@
+{
+  "notes": "Single-Spark 1M-context (1,048,576 tokens) cold-prefill throughput profile: 16,384-token prefill chunks (halving cold real-text NVMe expert streaming passes from 128 to 64 per 1M prompt) + double-buffered prefill_wave=96 + next-layer cold-hotlist pre-staging, 2.00 GiB GPU KV (1.35x full 1M context including 2x16K in-flight SWA prefill chunks) + 128 GiB leaf-first NVMe KV ring, global_slots=5610, dspark_slots=64.",
+  "extends": {
+    "config": "config/cluster.json",
+    "shape": "tp1"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-18-tilelang-prefill/upstreams.lock.json",
+    "expert_offload": {
+      "global_slots": 5610,
+      "dspark_slots": 64,
+      "half_life": 128,
+      "lookahead_topk": 4,
+      "prefill_protect_rows": 32
+    },
+    "speculative": {
+      "adaptive_verification_row_cost": 0.17,
+      "dead_rows_tau": 0.3
+    },
+    "container": {
+      "image": "spark-ds41f:exp-tilelang-prefill-r13z4",
+      "expected_labels": {
+        "local.spark-ds41f.spark_ds41.tree": "811ee7405e37ba02d2b2ca1d23d22e4ff2a096923d2cba16c243be1757855d6f",
+        "local.spark-ds41f.sparknet.tree": "252987a9963576dc3f83dd6deb49fadb2b75361b",
+        "local.spark-ds41f.tilelang.tree": "8a2a6bc6baa90703ce70297d3ee3de577a9cb37e",
+        "local.spark-ds41f.vllm.tree": "93a72cf82b90f0e4df0abf4dd8ec16af661f3008",
+        "local.spark-ds41f.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217"
+      }
+    },
+    "l2_prefetch": {
+      "grid": 4
+    },
+    "drafts": 7,
+    "scheduler": {
+      "prefill_layer_segments": {
+        "enabled": true,
+        "min_tokens": 4096,
+        "boundaries": [
+          2,
+          5,
+          8,
+          11,
+          14,
+          17,
+          20
+        ],
+        "max_interleave_steps": 1
+      }
+    },
+    "sizing": {
+      "max_model_len": 1048576,
+      "max_num_seqs": 4,
+      "max_num_batched_tokens": 16384,
+      "kv_cache_memory_bytes": 2147483648,
+      "prefix_cache_retention_interval": 1024,
+      "renderer_num_workers": "auto"
+    },
+    "host": {
+      "display_carveout_weights": true
+    },
+    "sink": {
+      "enabled": true,
+      "threshold": 70000.0,
+      "low_threshold": 40000.0,
+      "bos_cos_threshold": 0.7
+    },
+    "kv_offload": {
+      "enabled": true,
+      "backend": "spark_nvme",
+      "capacity_gb": 128,
+      "min_offload_tokens": 1024,
+      "read_qd": 16,
+      "write_qd": 2,
+      "eviction_policy": "leaf_first",
+      "defer_stores_during_expert_io": true
+    }
+  }
+}

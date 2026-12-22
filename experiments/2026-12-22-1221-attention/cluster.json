@@ -1,0 +1,96 @@
+{
+  "extends": {
+    "config": "releases/spark-ds41f-1221/cluster.json",
+    "shape": "tp4-ring"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-22-1221-attention/upstreams.lock.json",
+    "model": "v41-flash-1214-attention",
+    "models": {
+      "v41-flash-1214-attention": {
+        "snapshot": "{home}/.local/share/spark-ds41f/1214/models/1589ebaad349c28fa53ee02584ff0b48c1728522",
+        "notes": "Verified materialized 1214 checkpoint with 48 shards."
+      }
+    },
+    "glp": null,
+    "lite": null,
+    "ultra": false,
+    "kv_offload": false,
+    "container": {
+      "name": "ds41f-1221-attention",
+      "image": "ds41f-1221-attention:f51f98a0ef-50e48c5404",
+      "expected_labels": {
+        "local.spark-ds41f.vllm.tree": "f51f98a0efe4f0268f7cbb1add388ce926c809d3",
+        "local.spark-ds41f.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217",
+        "local.spark-ds41f.tilelang.tree": "8a2a6bc6baa90703ce70297d3ee3de577a9cb37e",
+        "local.spark-ds41f.sparknet.tree": "252987a9963576dc3f83dd6deb49fadb2b75361b",
+        "local.spark-ds41f.spark_ds41.tree": "50e48c540434dcd62464701ede7be9d9dd897f2c6583262e34ced674c9988107"
+      },
+      "docker_run_args": [
+        "--network=host",
+        "--ipc=private",
+        "--gpus=all",
+        "--device=/dev/infiniband:/dev/infiniband:rwm",
+        "--cap-add=IPC_LOCK",
+        "--ulimit=memlock=-1:-1",
+        "--ulimit=stack=67108864:67108864",
+        "--ulimit=core=0",
+        "--security-opt=no-new-privileges",
+        "--security-opt=seccomp={checkout}/config/uring.local.json",
+        "--shm-size=16g",
+        "--memory=112g",
+        "--memory-swap=112g",
+        "--pids-limit=2048",
+        "--cpuset-cpus=0-9,15-19",
+        "--pull=never"
+      ],
+      "mounts": [
+        [
+          "{home}/.local/share/spark-ds41f/1214/models/1589ebaad349c28fa53ee02584ff0b48c1728522",
+          "/models",
+          "ro"
+        ],
+        [
+          "{checkout}/cache/attention-1221",
+          "/cache",
+          "rw"
+        ],
+        [
+          "{home}/.local/share/spark-ds41f/1221/profiles",
+          "/profiles",
+          "ro"
+        ]
+      ]
+    },
+    "host": {
+      "kernel": {
+        "release": "7.0.0-1027-nvidia-64k"
+      },
+      "kernel_policy": "experiments/2026-12-18-1214-attention/qualification/kernel.json"
+    },
+    "deployment": {
+      "launch_enabled": false,
+      "repository": "https://github.com/imDaniel/spark-ds41f.git",
+      "branch": "homelab/main",
+      "path": "{home}/projects/spark-ds41f-1221-attention"
+    },
+    "distributed": {
+      "master_port": "29625"
+    },
+    "environment": {
+      "HF_HUB_OFFLINE": "1",
+      "NCCL_NET": "IB",
+      "VLLM_USE_V2_MODEL_RUNNER": "1"
+    },
+    "ds41_steering": {
+      "schema_version": 1,
+      "operator_version": "attn-writer-project-bf16-rank-order-v1",
+      "profile_path": "/profiles/ressl-1214-attn-v1.safetensors",
+      "profile_sha256": "14c26a5d575bf30ca7a10ffbe455187d4279745352a3038c4b0e220a0bacd8da"
+    }
+  },
+  "serve_options": {
+    "--host": "127.0.0.1"
+  },
+  "notes": "Unpromoted TP4 Attention port on spark-ds41f-1221 (DirectMesh 544 MiB, page-aligned 18K prefill, 8-segment prefill interleaving, drafts=5, max_num_seqs=32, 16.5 GiB GPU KV). GLP, Lite, Ultra/LoRA and NVMe KV offload are disabled so request-scoped Attention steering stays fail-closed."
+}

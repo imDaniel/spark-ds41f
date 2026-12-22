@@ -1,63 +1,6 @@
 # Current state
 
-The fork tracks [spark-ds41f-1214](../manifests/baselines/2026-12-14-spark-ds41f-1214.json).
-The default [recipe](../config/cluster.json) preserves all 16 upstream shapes. Only
-the deployment repository and branch select this fork. The [source lock](../upstreams.lock.json)
-is identical to the upstream release lock. The default model is the native
-DeepSeek-V4.1-Flash-1214 checkpoint. GLP is absent.
-
-The [Attention profiles](../experiments/2026-12-18-1214-attention/README.md)
-apply the fork's patches to this same upstream release. They select 16 TP4
-request slots and a separate 1214 checkpoint inventory and profile. Their
-qualification overlay binds the HTTP listener to loopback. A profile must be
-selected explicitly. The [fixed TP4 image](../experiments/2026-12-19-1214-image/README.md)
-adds Muse callback compatibility and shared group teardown to the selected
-prefill recipe. Both fixes ship in the image. See the [tested variants and results](../experiments/2026-12-18-1214-attention/RESULTS.md)
-and [site operation](site-service.md).
-
-The fork restricts recovery to verified 1214 instances. Previous release
-narratives below describe the recovery choices made at the time.
-
-## Upstream release settings
-
-<!-- BEGIN GENERATED: active-settings -->
-| Setting | Active value |
-| --- | --- |
-| Promoted baseline | `2026-12-14-spark-ds41f-1214` (`spark-ds41f-1214`, frozen in `releases/spark-ds41f-1214/`); default shape `tp4-ring` |
-| Served models | `deepseek-v4.1-flash` (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, revision `8108c1f4`; GLP steering disabled until a matching steering vector is qualified) |
-| Kernel backend | TileLang only (`kernel_backend: tilelang`, vLLM 0493-0496): TileLang 0.1.16+snapshot.b3c346747ec63de0886d906edb2b761e77de68b9 (`272ad5ca`), sparknet 0.6.0 (`515b4438`) one-shot RoCE collectives; every serving kernel is TileLang including the vision tower, CED row selection, RoPE, compressor, KV writers, Engram gate/hash/gather, sparse MLA, WO projection, drafter context-KV, sampling and block verification |
-| Sources | Canonical `vllm-project/vllm` `f07ca063` + `experiments/2026-10-26-spark-ds41f-candidate/candidate-83/vllm/series` (24 patches, patch head `596a7f5a`, tree `4b234236`) + `packages/spark_ds41`, TileLang 0.1.16+snapshot.b3c346747ec63de0886d906edb2b761e77de68b9 (14 patches), sparknet 0.6.0 (2 patches), NCCL 2.32.3 (4 patches, tree `bae6b6ad`); direct checkpoint loader (`--load-format direct`, `VLLM_PLUGINS` empty) |
-| Image | `spark-ds41f:1214` (built as `spark-ds41f:candidate-83-r2`, `sha256:a4d0e6fc7abd`), one digest on all ranks, built by `bin/spark build` |
-| Decode tiles & PDL | block-32 FP8 decode rows on 16-, 32- or 64-row tiles by row count and split-K tiles up to 128 rows for 16-stream steps, programmatic dependent launch (PDL) along the decode chain (vLLM 0520-0525), attention front in one launch (0543-0544), 64-row prefill MoE tiles and panel rasterization past L2 (0043) |
-| Batch invariance | temperature-0 outputs do not depend on the batch: rank-order FP32 reductions with one rounding, compressor projection one TileLang arithmetic at every row count, aligned prefill chunks (`--long-prefill-token-threshold` 16,192 on `tp4-ring`, 6,048 on `tp3-triangle`, 4,048 on `tp3-triangle-4k`), CED replays a prompt's last 128 rows wherever its chunks end (0526-0527), and mixed steps run sparse MLA per request |
-| Hosts | DGX Spark 26.09.2 (dgx-spark-ota-update-meta), kernel `7.0.0-1019-nvidia-64k with kho=off`, driver 580.178.04, `multi-user.target (no desktop)`, `--cpuset-cpus=5-9,15-19`, glibc malloc pinned (`MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=1048576`) |
-| Tensor parallel ranks & transport | `tp4-ring` (4 ranks, `oneshot-ring4`); `tp4-switched` (4 ranks, `oneshot-switched`); `tp5-switched` (5 ranks, `oneshot-switched`); `tp6-switched` (6 ranks, `oneshot-switched`); `tp7-switched` (7 ranks, `oneshot-switched`); `tp8-switched` (8 ranks, `oneshot-switched`); `tp3-triangle` (3 ranks, `oneshot-direct`); `tp3-switched` (3 ranks, `oneshot-switched`); `tp3-triangle-4k` (3 ranks, `oneshot-direct`); `tp2-direct` (2 ranks, `oneshot-direct`); `tp2-switched` (2 ranks, `oneshot-switched`); `tp1` (1 rank, `local`); `pp2-tp2-ring` (4 ranks, `oneshot-pp2-ring4`); `pp2-tp2-switched` (4 ranks, `oneshot-switched`); `pp2-tp3-switched` (6 ranks, `oneshot-switched`); `pp2-tp4-switched` (8 ranks, `oneshot-switched`) |
-| Maximum model length | `tp4-ring`, `tp4-switched`, `tp5-switched`, `tp6-switched`, `tp7-switched`, `tp8-switched`, `tp3-triangle`, `tp3-switched`, `pp2-tp2-ring`, `pp2-tp2-switched`, `pp2-tp3-switched`, `pp2-tp4-switched`: 1,048,576 tokens; `tp3-triangle-4k`, `tp2-direct`, `tp2-switched`, `tp1`: 262,144 tokens |
-| Maximum sequences | `tp4-ring`, `tp4-switched`, `tp5-switched`, `tp6-switched`, `tp7-switched`, `tp8-switched`, `pp2-tp2-ring`, `pp2-tp2-switched`, `pp2-tp3-switched`, `pp2-tp4-switched`: 32; `tp3-triangle`, `tp3-switched`: 16; `tp3-triangle-4k`: 8; `tp2-direct`, `tp2-switched`, `tp1`: 4 |
-| Maximum parallel prefills | 1 (`--max-parallel-prefills 1`) |
-| Batched-token budget | `tp4-ring`, `tp4-switched`, `pp2-tp2-ring`, `pp2-tp2-switched`: 16,384; `tp5-switched`, `tp7-switched`, `tp8-switched`, `pp2-tp4-switched`: 32,768; `tp6-switched`, `pp2-tp3-switched`: 24,576; `tp3-triangle`, `tp3-switched`: 6,144; `tp3-triangle-4k`: 4,096 (`spark-ds41f-1209`); `tp2-direct`, `tp2-switched`, `tp1`: 8,192 |
-| Prefill yield & late admission | prefill yield enabled (`--prefill-yield short`, `--prefill-yield-limit-s 10`, vLLM 0545) so waiting short requests take the next step from a long prefill; late admission at decoder layer 30 (`VLLM_LATE_ADMISSION_LAYER=30`, vLLM 0222, 0226) |
-| Prefill sequence parallelism | from 205 tokens, where the reduce-scatter exceeds the one-shot RoCE all-reduce; CED encoder layers with non-final row skip (vLLM 0014-0018, 0229-0255) |
-| Indexer under sequence parallelism | each rank scores and selects its own rows and all-gathers the top-k positions (patch 0025), ties broken by lowest logical position in TileLang |
-| Explicit KV memory | `tp4-ring`, `tp4-switched`: 16.5 GiB (17,716,740,096 B); `tp5-switched`, `pp2-tp2-ring`, `pp2-tp2-switched`, `pp2-tp3-switched`: 24.0 GiB (25,769,803,776 B); `tp6-switched`: 9.5 GiB (10,200,547,328 B); `tp7-switched`: 16.0 GiB (17,179,869,184 B); `tp8-switched`: 25.5 GiB (27,380,416,512 B); `tp3-triangle`, `tp3-switched`: 4.9062 GiB (5,268,045,824 B); `tp3-triangle-4k`: 2.2 GiB (2,362,232,012 B); `tp2-direct`, `tp2-switched`, `tp1`: 3.0 GiB (3,221,225,472 B); `pp2-tp4-switched`: 36.0 GiB (38,654,705,664 B) per rank; no per-allocation KV zeroing (vLLM 0502-0503) |
-| KV capacity | `tp4-ring`: 18,711,942 startup tokens (17.85x; holds 17 full 1M contexts or 32 x 579,840); `tp3-triangle`: 5,488,353 startup tokens (5.23x; holds 5 full 1M contexts or 16 x 335,360); `tp3-triangle-4k`: holds 8 full 256K contexts ([KV capacity](memory-profiles.md#kv-capacity)) |
-| Expert scale codes | routed experts' UE8M0 weight scales as a per-row base exponent and 4-bit deltas (vLLM 0182-0183), with 2-bit deltas for narrow experts stored in the 4-bit codes' buffer (0563-0564, 0566) |
-| Memory-saver | signed DKMS 0.4.1 (`dgx-spark-memory-saver`) on all nodes; loaded UVM leaf-table packing enabled (`uvm_leaf_packing: Y`) |
-| Page-size profiles | 64 KiB selected (15 shapes); 4 KiB (`tp3-triangle-4k`) retains 2.2 GiB KV and a 262,144-token limit |
-| Output head & display carve-out | exact 12-bit packed BF16 (`VLLM_DS41_PACKED_BF16_LM_HEAD=1`), bit-identical to the checkpoint, with FP32 logits (`VLLM_DS41_HEAD_DTYPE=float32`); kept in regular memory on `tp4-ring`, `tp4..8-switched`, and `tp1` (`SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS=0`) and in the GB10 RM scanout display carve-out via `nvidiactl` on `tp3-*` and `tp2-*` (`=1`) |
-| Reference precision | DeepSeek's `inference/model.py` term for term: FP32 logits, exact FP32 mHC stream projection (three TF32 parts per weight), shared expert SwiGLU in FP32 with one rounding, MoE partials rounded once per rank, and WO-A's input through `act_quant` (E4M3, UE8M0 per 32, vLLM 0177, 0179) |
-| Image input | TileLang vision tower loaded (`--limit-mm-per-prompt '{"image":67}'`, `VLLM_MAX_IMAGE_PIXELS=16777216`, `--mm-processor-cache-gb 0`; [below](#images-per-request)) |
-| DSpark speculative decoding | 5 draft tokens, draft TP = node count, fixed linear step cost budget (`adaptive_verification_row_cost: 0.035` on TP4..8; TP3 calibrated piecewise curve on `tp3-*`; adaptive verification off on `tp2-*`/`tp1`; vLLM 0184, nothing timed at boot), dead verification rows below survival 0.2 (`0504`), block rejection with fresh draws per round (`0228`), sink draft-zero rejection on by default (`0221, 0223`), vocabulary-parallel greedy drafts and shard argmax verification (`0112-0114`) |
-| Collectives | sparknet 0.6.0 one-shot RoCE all-reduce (up to 2 MiB) and all-gather (`oneshot-ring4` on TP4 ring, `oneshot-direct` on TP3/TP2 direct, `oneshot-switched` on TP2..TP8 switched; `tp1` runs local `uni` without RDMA), TP broadcast on one-shot all-gather (`0185`), GPU-clock timeout 10 s (`SPARKNET_ROCE_TIMEOUT_MS=10000`), no fallback (`0142`) |
-| CUDA graphs & warmup | `FULL_AND_PIECEWISE` capture sizes 1-192 on `tp4-ring`/`tp4..8-switched` (1-96 on `tp3-*`) and `PIECEWISE` 1-24 on `tp2-*`/`tp1`; all declared TileLang calls prepared and cache frozen before memory profiling (`--jit-monitor-mode off`) |
-| Engram projection & rows | sharded across ranks (`projection_tp`); one native reader thread reads both tables in layer order from interleaved whole hash columns (`table_memory=disk` on TP1..TP5, `device` on `tp6..tp8-switched`); host hashes prefill tokens a step early except drafted-prefill requests, which the GPU hashes (vLLM 0145-0154, 0180, 0567) |
-| Memory guards | 5 GiB startup (0.25 s), 3 GiB steady (2 s), each killing on its first sample below; hosts set `vm.watermark_boost_factor=0` |
-| Prefix caching & API semantics | 256-token blocks (`--enable-prefix-caching`, `--enable-prompt-tokens-details`, `--enable-per-request-metrics`); thinking enabled by default, top-level `thinking` switch, effort aliases, `response_format`, `tool_choice: none`, assistant prefix, and generation defaults `temperature: 1.0, top_p: 1.0` |
-<!-- END GENERATED: active-settings -->
-
-## Upstream 1209 archive
-
-The prior upstream release was **spark-ds41f-1209** ([1209 recipe](../releases/spark-ds41f-1209/cluster.json), frozen in
+Production is **spark-ds41f-1209** ([config/cluster.json](../config/cluster.json), frozen in
 [releases/spark-ds41f-1209](../releases/spark-ds41f-1209/)), serving DeepSeek-V4.1-Flash-1017 across
 16 configured hardware shapes (`tp4-ring` by default on `dgx1..dgx4`; 15 shapes freshly qualified
 across `dgx1..dgx4` and `spark-0009..spark-0016` — `tp1`, `tp2-direct`, `tp2-switched`,
@@ -94,7 +37,7 @@ prefill `+5.77%..+7.34%` (up to `13,171 tok/s`), `c32` suite `528.11 tok/s` (`1,
 131.84 tok/s`); newly qualified `pp2-tp2-switched` (`631.87 / 674.50 tok/s` `c32`) and
 `pp2-tp3-switched` (`802.3 / 975.8 tok/s` `c32`, `1M` prefill `8,176 tok/s`, `29.21–31.23 GiB` free
 RAM). `spark-ds41f-1126` (frozen in [releases/spark-ds41f-1126](../releases/spark-ds41f-1126/),
-image `spark-ds41f:1126`) is retained only as a historical record.
+image `spark-ds41f:1126`) is the rollback.
 
 Before spark-ds41f-1209, production was **spark-ds41f-1126** ([releases/spark-ds41f-1126](../releases/spark-ds41f-1126/)), serving DeepSeek-V4.1-Flash-1017 across
 16 configured hardware shapes (`tp4-ring` by default on dgx1-dgx4; all six switchless shapes —
@@ -446,6 +389,53 @@ on its build's cost curves (`build-77b3fa3c35f1ce6d`, profiled on the release's 
 r6n boot). `tp3-triangle-4k` (the 4 KiB-page kernel) is not qualified. r6h's archived
 TP3 record (`experiments/2026-10-14-one-recipe/tp3-r6h-production.json`) stays as the
 rollback.
+
+## Active settings
+
+<!-- BEGIN GENERATED: active-settings -->
+| Setting | Active value |
+| --- | --- |
+| Promoted baseline | `2026-12-21-spark-ds41f-1221` (`spark-ds41f-1221`, frozen in `releases/spark-ds41f-1221/`); default shape `tp4-ring` |
+| Served models | `deepseek-v4.1-flash` (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, revision `8108c1f4`), per-request GLP-steered `deepseek-v4.1-flash-weightless` (`msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40`, revision `55159143`, `alpha=0.75`), low-latency `deepseek-v4.1-flash-lite` (`reasoning_effort=low`), and LoRA-adapted `deepseek-v4.1-flash-ultra` (`JordiHugging/DeepSeek-V4.1-Flash-1214-TinyERC2`, revision `51d56419`) |
+| Kernel backend | TileLang only (`kernel_backend: tilelang`, vLLM 0493-0496): TileLang 0.1.16+snapshot.1e7d47837dc5bf181377bfacafa17f873293ffd0 (`8a2a6bc6`), sparknet 0.9.4 (`252987a9`) one-shot RoCE collectives; every serving kernel is TileLang including the vision tower, CED row selection, RoPE, compressor, KV writers, Engram gate/hash/gather, sparse MLA, WO projection, drafter context-KV, sampling and block verification |
+| Sources | Canonical `vllm-project/vllm` `f07ca063` + `experiments/2026-12-18-tilelang-prefill/vllm/series` (44 patches, patch head `1d2eabf5`, tree `93a72cf8`) + `packages/spark_ds41`, TileLang 0.1.16+snapshot.1e7d47837dc5bf181377bfacafa17f873293ffd0 (21 patches), sparknet 0.9.4 (5 patches), NCCL 2.32.3 (4 patches, tree `bae6b6ad`); direct checkpoint loader (`--load-format direct`, `VLLM_PLUGINS` empty) |
+| Image | `spark-ds41f:1221` (built as `spark-ds41f:exp-tilelang-prefill-r13z12`, `sha256:14dee1a10d90`), one digest on all ranks, built by `bin/spark build` |
+| Decode tiles & PDL | block-32 FP8 decode rows on 16-, 32- or 64-row tiles by row count and split-K tiles up to 128 rows for 16-stream steps, programmatic dependent launch (PDL) along the decode chain (vLLM 0520-0525), attention front in one launch (0543-0544), 64-row prefill MoE tiles and panel rasterization past L2 (0043) |
+| Batch invariance | temperature-0 outputs do not depend on the batch: rank-order FP32 reductions with one rounding, compressor projection one TileLang arithmetic at every row count, aligned prefill chunks (`--long-prefill-token-threshold` 18,432 on `tp4-ring`, 15,360 on `tp3-triangle`, 4,096 on `tp3-triangle-4k`), CED replays a prompt's last 128 rows wherever its chunks end (0526-0527), and mixed steps run sparse MLA per request |
+| Hosts | DGX Spark 26.09.2 (dgx-spark-ota-update-meta), kernel `7.0.0-1019-nvidia-64k with kho=off`, driver 580.178.04, `multi-user.target (no desktop)`, `--cpuset-cpus=5-9,15-19`, glibc malloc pinned (`MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=1048576`) |
+| Tensor parallel ranks & transport | `tp4-ring` (4 ranks, `oneshot-ring4`); `tp4-switched` (4 ranks, `oneshot-switched`); `tp5-switched` (5 ranks, `oneshot-switched`); `tp6-switched` (6 ranks, `oneshot-switched`); `tp7-switched` (7 ranks, `oneshot-switched`); `tp8-switched` (8 ranks, `oneshot-switched`); `tp3-triangle` (3 ranks, `oneshot-direct`); `tp3-switched` (3 ranks, `oneshot-switched`); `tp3-triangle-4k` (3 ranks, `oneshot-direct`); `tp2-direct` (2 ranks, `oneshot-direct`); `tp2-switched` (2 ranks, `oneshot-switched`); `tp1` (1 rank, `local`); `pp2-tp2-ring` (4 ranks, `oneshot-pp2-ring4`); `pp2-tp2-switched` (4 ranks, `oneshot-switched`); `pp2-tp3-switched` (6 ranks, `oneshot-switched`); `pp2-tp4-switched` (8 ranks, `oneshot-switched`) |
+| Maximum model length | `tp4-ring`, `tp4-switched`, `tp5-switched`, `tp6-switched`, `tp7-switched`, `tp8-switched`, `tp3-triangle`, `tp3-switched`, `tp2-direct`, `tp2-switched`, `tp1`, `pp2-tp2-ring`, `pp2-tp2-switched`, `pp2-tp3-switched`, `pp2-tp4-switched`: 1,048,576 tokens; `tp3-triangle-4k`: 262,144 tokens |
+| Maximum sequences | `tp4-ring`, `tp4-switched`, `tp5-switched`, `tp6-switched`, `tp7-switched`, `tp8-switched`, `pp2-tp2-ring`, `pp2-tp2-switched`, `pp2-tp3-switched`, `pp2-tp4-switched`: 32; `tp3-triangle`, `tp3-switched`: 16; `tp3-triangle-4k`, `tp2-direct`, `tp2-switched`: 8; `tp1`: 4 |
+| Maximum parallel prefills | 1 (`--max-parallel-prefills 1`) |
+| Batched-token budget | `tp4-ring`: 18,624 (`spark-ds41f-1221`); `tp4-switched`, `pp2-tp2-ring`, `pp2-tp2-switched`: 16,576; `tp5-switched`, `tp7-switched`, `tp8-switched`, `pp2-tp4-switched`: 32,960; `tp6-switched`, `pp2-tp3-switched`: 24,768; `tp3-triangle`, `tp3-switched`: 15,456; `tp3-triangle-4k`: 4,144 (`spark-ds41f-1209`); `tp2-direct`, `tp2-switched`: 16,448; `tp1`: 4,128 (`spark-ds41f-1209`) |
+| Prefill yield & late admission | prefill yield enabled (`--prefill-yield short`, `--prefill-yield-limit-s 10`, vLLM 0545) so waiting short requests take the next step from a long prefill; late admission at decoder layer 30 (`VLLM_LATE_ADMISSION_LAYER=30`, vLLM 0222, 0226) |
+| Prefill sequence parallelism | from 205 tokens, where the reduce-scatter exceeds the one-shot RoCE all-reduce; CED encoder layers with non-final row skip (vLLM 0014-0018, 0229-0255) |
+| Indexer under sequence parallelism | each rank scores and selects its own rows and all-gathers the top-k positions (patch 0025), ties broken by lowest logical position in TileLang |
+| Explicit KV memory | `tp4-ring`, `tp4-switched`: 16.5 GiB (17,716,740,096 B); `tp5-switched`, `pp2-tp2-ring`, `pp2-tp2-switched`, `pp2-tp3-switched`: 24.0 GiB (25,769,803,776 B); `tp6-switched`: 9.5 GiB (10,200,547,328 B); `tp7-switched`: 16.0 GiB (17,179,869,184 B); `tp8-switched`: 25.5 GiB (27,380,416,512 B); `tp3-triangle`: 4.9062 GiB (5,268,045,824 B); `tp3-switched`: 3.75 GiB (4,026,531,840 B); `tp3-triangle-4k`: 2.2 GiB (2,362,232,012 B); `tp2-direct`, `tp2-switched`: 3.0 GiB (3,221,225,472 B); `tp1`: 1.5 GiB (1,610,612,736 B); `pp2-tp4-switched`: 36.0 GiB (38,654,705,664 B) per rank; no per-allocation KV zeroing (vLLM 0502-0503) |
+| KV capacity | `tp4-ring`: 18,579,043 startup tokens (17.72x; holds 17 full 1M contexts or 32 x 575,488); `tp3-triangle`: 4,935,873 startup tokens (4.71x; holds 4 full 1M contexts or 16 x 300,544); `tp3-triangle-4k`: holds 8 full 256K contexts ([KV capacity](memory-profiles.md#kv-capacity)) |
+| Expert scale codes | routed experts' UE8M0 weight scales as a per-row base exponent and 4-bit deltas (vLLM 0182-0183), with 2-bit deltas for narrow experts stored in the 4-bit codes' buffer (0563-0564, 0566) |
+| Memory-saver | signed DKMS 0.4.1 (`dgx-spark-memory-saver`) on all nodes; loaded UVM leaf-table packing enabled (`uvm_leaf_packing: Y`) |
+| Page-size profiles | 64 KiB selected (15 shapes); 4 KiB (`tp3-triangle-4k`) retains 2.2 GiB KV and a 262,144-token limit |
+| Output head & display carve-out | exact 12-bit packed BF16 (`VLLM_DS41_PACKED_BF16_LM_HEAD=1`), bit-identical to the checkpoint, with FP32 logits (`VLLM_DS41_HEAD_DTYPE=float32`); kept in regular memory on `tp4-ring`, `tp4..8-switched`, and `tp1` (`SPARK_DS41F_DISPLAY_CARVEOUT_WEIGHTS=0`) and in the GB10 RM scanout display carve-out via `nvidiactl` on `tp3-*` and `tp2-*` (`=1`) |
+| Reference precision | DeepSeek's `inference/model.py` term for term: FP32 logits, exact FP32 mHC stream projection (three TF32 parts per weight), shared expert SwiGLU in FP32 with one rounding, MoE partials rounded once per rank, and WO-A's input through `act_quant` (E4M3, UE8M0 per 32, vLLM 0177, 0179) |
+| Image input | TileLang vision tower loaded (`--limit-mm-per-prompt '{"image":67}'`, `VLLM_MAX_IMAGE_PIXELS=16777216`, `--mm-processor-cache-gb 0`; [below](#images-per-request)) |
+| DSpark speculative decoding | 5 draft tokens, draft TP = node count, fixed linear step cost budget (`adaptive_verification_row_cost: 0.035` on TP4..8; TP3 calibrated piecewise curve on `tp3-*`; adaptive verification off on `tp2-*`/`tp1`; vLLM 0184, nothing timed at boot), dead verification rows below survival 0.2 (`0504`), block rejection with fresh draws per round (`0228`), sink draft-zero rejection on by default (`0221, 0223`), vocabulary-parallel greedy drafts and shard argmax verification (`0112-0114`) |
+| Collectives | sparknet 0.9.4 one-shot RoCE all-reduce (up to 2 MiB) and all-gather (`oneshot-ring4` on TP4 ring, `oneshot-direct` on TP3/TP2 direct, `oneshot-switched` on TP2..TP8 switched; `tp1` runs local `uni` without RDMA), TP broadcast on one-shot all-gather (`0185`), GPU-clock timeout 10 s (`SPARKNET_ROCE_TIMEOUT_MS=10000`), no fallback (`0142`) |
+| CUDA graphs & warmup | `FULL_AND_PIECEWISE` capture sizes 1-192 on `tp4-ring`/`tp4..8-switched` (1-96 on `tp3-*`) and `PIECEWISE` 1-24 on `tp2-*`/`tp1`; all declared TileLang calls prepared and cache frozen before memory profiling (`--jit-monitor-mode off`) |
+| Engram projection & rows | sharded across ranks (`projection_tp`); one native reader thread reads both tables in layer order from interleaved whole hash columns (`table_memory=disk` on TP1..TP5, `device` on `tp6..tp8-switched`); host hashes prefill tokens a step early except drafted-prefill requests, which the GPU hashes (vLLM 0145-0154, 0180, 0567) |
+| Memory guards | 5 GiB startup (0.25 s), 3 GiB steady (2 s), each killing on its first sample below; hosts set `vm.watermark_boost_factor=0` |
+| Prefix caching & API semantics | 256-token blocks (`--enable-prefix-caching`, `--enable-prompt-tokens-details`, `--enable-per-request-metrics`); thinking enabled by default, top-level `thinking` switch, effort aliases, `response_format`, `tool_choice: none`, assistant prefix, and generation defaults `temperature: 1.0, top_p: 1.0` |
+<!-- END GENERATED: active-settings -->
+
+The historical release comparison of r6f against r6d is in the
+[r6f results](../experiments/2026-10-11-r6f-release-bench/README.md), and r6's
+acceptance benchmark in its
+[promotion record](../experiments/2026-10-05-tilelang-r6/README.md); the TP3
+profile's long-context admission and retrieval evidence (measured on r5o, same
+shape) is in the
+[memory-saver deployment](../experiments/2026-10-02-memory-saver-capacity/README.md).
+Against r5p, the kernels change family; the weights, the TP3 shape and the
+memory guards are unchanged.
 
 ## Images per request
 

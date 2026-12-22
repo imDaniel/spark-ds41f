@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:32:05 +0800
+Subject: [PATCH] Resolve the MoE backend factory for programmatic EngineArgs
+
+Upstream base: f07ca06331e194be6b7ef56504f38a0f258535ee + candidate-83
+Rationale: KernelConfig.moe_backend is a Pydantic Field with a default factory. Copying that class attribute into EngineArgs passes FieldInfo into backend validation.
+Quality impact: Resolve the factory at construction and keep explicit overrides. The selected TP4 backend stays TileLang.
+Tests: test_engine_args_resolves_moe_backend_factory and test_late_piecewise_restrictions_without_compilation with the real OPT config.
+Upstream status: Local compatibility fix for the pinned vLLM tree.
+---
+ tests/test_config.py     | 13 +++++++++++++
+ vllm/engine/arg_utils.py |  2 +-
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/tests/test_config.py b/tests/test_config.py
+index fa410e8..bd5a8e5 100644
+--- a/tests/test_config.py
++++ b/tests/test_config.py
+@@ -1567,6 +1567,19 @@ def test_resolve_cudagraph_mode_uses_loaded_piecewise_provider(
+     assert compilation_config.cudagraph_mode == resolved
+ 
+ 
++@pytest.mark.parametrize("default", ["auto", "tilelang"])
++def test_engine_args_resolves_moe_backend_factory(monkeypatch, default):
++    """The programmatic API must use the string, never the Pydantic Field."""
++    from vllm import envs
++    from vllm.engine.arg_utils import EngineArgs
++
++    monkeypatch.setattr(envs, "VLLM_DEFAULT_MOE_BACKEND", default)
++    model = "facebook/opt-125m"
++    args = EngineArgs(model=model)
++    assert args.moe_backend == KernelConfig().moe_backend == default
++    assert EngineArgs(model=model, moe_backend="triton").moe_backend == "triton"
++
++
+ @pytest.mark.skipif(
+     not current_platform.is_cuda_alike(), reason="Requires CUDA graph support"
+ )
+diff --git a/vllm/engine/arg_utils.py b/vllm/engine/arg_utils.py
+index 805eb21..4065a6d 100644
+--- a/vllm/engine/arg_utils.py
++++ b/vllm/engine/arg_utils.py
+@@ -547,7 +547,7 @@ class EngineArgs:
+         ParallelConfig.enable_batch_sharded_sampling
+     )
+     enable_ep_weight_filter: bool = ParallelConfig.enable_ep_weight_filter
+-    moe_backend: MoEBackend = KernelConfig.moe_backend
++    moe_backend: MoEBackend = get_field(KernelConfig, "moe_backend")
+     linear_backend: LinearBackend = KernelConfig.linear_backend
+     sparse_indexer_topk_backend: SparseIndexerTopkBackend = (
+         KernelConfig.sparse_indexer_topk_backend
+-- 
+2.54.0 (Apple Git-157)
+

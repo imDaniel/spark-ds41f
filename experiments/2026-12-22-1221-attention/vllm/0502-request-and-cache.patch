@@ -1,0 +1,931 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:20:06 +0900
+Subject: [PATCH] Bind Attention requests and prefix keys before output
+ registration
+
+Upstream base: f07ca06331e194be6b7ef56504f38a0f258535ee + 1221 series
+Rationale: Validate top-level and vllm_xargs controls, recheck mutable requests and snapshot the selected dose.
+Quality impact: Keep stock hashes at scale zero. Namespace active KV prefixes by profile and binary32 scale alongside GLP/Lite/LoRA keys.
+Tests: test_1214_steering_cache.py and the package request and identity contracts.
+Upstream status: Downstream TP4 Attention opt-in rebased onto 1221.
+---
+ tests/v1/core/test_1214_steering_cache.py     | 384 ++++++++++++++++++
+ vllm/entrypoints/generate/base/protocol.py    |  24 +-
+ .../openai/chat_completion/protocol.py        |   8 +-
+ .../entrypoints/openai/completion/protocol.py |   8 +-
+ vllm/entrypoints/serve/engine/protocol.py     |  59 ++-
+ vllm/utils/cache_salt.py                      |  27 ++
+ vllm/v1/core/kv_cache_utils.py                |   3 +
+ vllm/v1/engine/__init__.py                    |   4 +
+ vllm/v1/engine/async_llm.py                   |   3 +
+ vllm/v1/engine/core.py                        |   6 +-
+ vllm/v1/engine/core_client.py                 |   5 +
+ vllm/v1/engine/input_processor.py             |  38 ++
+ vllm/v1/engine/llm_engine.py                  |   3 +
+ vllm/v1/request.py                            |  31 ++
+ 14 files changed, 574 insertions(+), 29 deletions(-)
+ create mode 100644 tests/v1/core/test_1214_steering_cache.py
+ create mode 100644 vllm/utils/cache_salt.py
+
+diff --git a/tests/v1/core/test_1214_steering_cache.py b/tests/v1/core/test_1214_steering_cache.py
+new file mode 100644
+index 0000000..25cfce1
+--- /dev/null
++++ b/tests/v1/core/test_1214_steering_cache.py
+@@ -0,0 +1,384 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Request admission, mutable input snapshots and profile-specific prefix hashes."""
++
++from types import SimpleNamespace
++import pytest
++
++from vllm import SamplingParams
++from vllm.exceptions import VLLMValidationError
++from vllm.utils.hashing import sha256, sha256_cbor
++from vllm.v1.core.kv_cache_utils import (
++    get_request_block_hasher,
++    generate_block_hash_extra_keys,
++    init_none_hash,
++)
++
++
++def engine_settings():
++    return SimpleNamespace(
++        lora_config=None,
++        watermark_config=None,
++        aux_output_config=SimpleNamespace(object_key_prefix=None),
++    )
++
++
++@pytest.fixture
++def attention_wire():
++    from unittest.mock import Mock
++
++    from vllm.inputs.engine import tokens_input
++    from vllm.v1.engine import EngineCoreRequest
++    from vllm.v1.engine.input_processor import InputProcessor
++
++    init_none_hash(sha256)
++    profile = SimpleNamespace(profile_id="test-profile", identity="a" * 64)
++    processor = Mock(spec=InputProcessor)
++    processor._steering_profile = profile
++    processor.vllm_config = SimpleNamespace(
++        aux_output_config=engine_settings().aux_output_config,
++        parallel_config=SimpleNamespace(
++            data_parallel_size=1, data_parallel_size_local=1, local_engines_only=True
++        ),
++    )
++    processor.tokenizer = None
++    processor.renderer = Mock()
++    processor.renderer.get_eos_token_id.return_value = None
++    processor.generation_config_fields = {}
++
++    def make_wire(via_frontend, extra=None, salt=None, **kwargs):
++        params = SamplingParams(max_tokens=1, extra_args=extra)
++        tokens = list(range(6))
++        if via_frontend:
++            prompt = tokens_input(tokens, cache_salt=salt)
++            wire = InputProcessor.process_inputs(
++                processor, "request", prompt, params, ("generate",), **kwargs
++            )
++        else:
++            wire = EngineCoreRequest(
++                request_id="request",
++                prompt_token_ids=tokens,
++                mm_features=None,
++                sampling_params=params,
++                pooling_params=None,
++                arrival_time=0.0,
++                lora_request=None,
++                cache_salt=salt,
++                data_parallel_rank=None,
++                **kwargs,
++            )
++        assert wire.cache_salt == salt
++        return wire
++
++    return profile, make_wire
++
++
++@pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
++@pytest.mark.parametrize("via_frontend", [False, True], ids=["prebuilt", "frontend"])
++def test_attention_cache_namespace(hash_fn, via_frontend, attention_wire):
++    from spark_ds41.direct_io import weightless
++    from vllm.exceptions import VLLMValidationError
++    from vllm.v1.engine.core import EngineCore
++
++    profile, make_wire = attention_wire
++    core = SimpleNamespace(
++        mm_receiver_cache=None,
++        prefix_hash_config=None,
++        vllm_config=engine_settings(),
++        _steering_profile=profile,
++        request_block_hasher=get_request_block_hasher(3, hash_fn),
++    )
++
++    def submit(extra=None, salt=None, **kwargs):
++        wire = make_wire(via_frontend, extra, salt, **kwargs)
++        req, _ = EngineCore.preprocess_add_request(core, wire)
++        assert req.cache_salt == salt
++        return req
++
++    args = {"steering_profile": profile.profile_id}
++    stock = submit()
++    active = submit(args)
++    assert stock.block_hashes == submit({**args, "steering_scale": 0}).block_hashes
++    assert active.block_hashes == submit({**args, "steering_scale": 1}).block_hashes
++    assert len(active.block_hashes) == len(stock.block_hashes) == 2
++    assert all(x != y for x, y in zip(active.block_hashes, stock.block_hashes))
++    assert active.block_hashes != submit({**args, "steering_scale": 2}).block_hashes
++
++    key = ("ds41-attention-v1", profile.identity, 0x3F800000)
++
++    def first_keys(req):
++        return generate_block_hash_extra_keys(req, 0, 3, 0)[0]
++
++    assert first_keys(active) == (key,)
++    assert generate_block_hash_extra_keys(active, 3, 6, 0) == (None, 0)
++    # Caller salts keep their own slot, including text matching the internal tag.
++    assert first_keys(submit(salt=key[0])) == (("cache_salt", key[0]),)
++    assert first_keys(submit(args, "caller")) == (("cache_salt", "caller"), key)
++    salted_chains = {
++        tuple(submit(args, salt).block_hashes)
++        for salt in (None, "distinct", "caller", "other")
++    }
++    assert len(salted_chains) == 4
++    glp = submit({weightless.EXTRA_ARGS_KEY: True}, "caller")
++    assert first_keys(glp) == (("cache_salt", "caller"), weightless.BLOCK_HASH_KEY)
++
++    with pytest.raises(VLLMValidationError, match="unknown steering_profile"):
++        submit({"steering_profile": "unknown"})
++    with pytest.raises(VLLMValidationError, match="resumable"):
++        submit(args, resumable=True)
++    with pytest.raises(VLLMValidationError, match="resumable"):
++        submit(args, session_id="session")
++
++
++@pytest.mark.parametrize("via_frontend", [False, True], ids=["prebuilt", "frontend"])
++def test_attention_cache_namespace_validates_wire_salt(via_frontend, attention_wire):
++    profile, make_wire = attention_wire
++    # Assert the frontend boundary alone, before core admission or transport.
++    with pytest.raises(VLLMValidationError, match="cache_salt"):
++        make_wire(via_frontend, {"steering_profile": profile.profile_id}, salt=42)
++
++
++@pytest.mark.parametrize("client_kind", ["inproc", "sync", "async", "dp_async"])
++def test_attention_cache_namespace_rechecks_salt_at_dispatch(
++    client_kind, attention_wire
++):
++    import asyncio
++    from functools import partial
++    from unittest.mock import AsyncMock, Mock
++
++    from vllm.v1.engine.core import EngineCore
++    from vllm.v1.engine.core_client import (
++        AsyncMPClient,
++        DPAsyncMPClient,
++        InprocClient,
++        SyncMPClient,
++    )
++
++    profile, make_wire = attention_wire
++    wire = make_wire(False, {"steering_profile": profile.profile_id}, "original")
++    if client_kind == "inproc":
++        core = SimpleNamespace(
++            mm_receiver_cache=None,
++            prefix_hash_config=None,
++            vllm_config=engine_settings(),
++            _steering_profile=profile,
++            request_block_hasher=None,
++        )
++        core.preprocess_add_request = partial(EngineCore.preprocess_add_request, core)
++        core.add_request = Mock()
++        client = SimpleNamespace(engine_core=core)
++        dispatch = partial(InprocClient.add_request, client)
++        send = core.add_request
++    else:
++        send = Mock() if client_kind == "sync" else AsyncMock()
++        client = SimpleNamespace(
++            is_dp=True,
++            engines_running=False,
++            client_index=1,
++            current_wave=0,
++            _send_input=send,
++            _ensure_stats_update_task=Mock(),
++            _ensure_output_queue_task=Mock(),
++            get_core_engine_for_request=Mock(),
++            first_req_send_socket=SimpleNamespace(send=AsyncMock()),
++        )
++        client.get_core_engine_for_request.return_value = b"core"
++        if client_kind == "sync":
++            dispatch = partial(SyncMPClient.add_request, client)
++        else:
++            cls = AsyncMPClient if client_kind == "async" else DPAsyncMPClient
++
++            def dispatch(req):
++                asyncio.run(cls.add_request_async(client, req))
++
++    # A public prebuilt request can be edited after its constructor returns.
++    wire.cache_salt = 42
++    with pytest.raises(VLLMValidationError, match="cache_salt"):
++        dispatch(wire)
++    send.assert_not_called()
++    if client_kind != "inproc":
++        assert not client.engines_running
++        client._ensure_stats_update_task.assert_not_called()
++        client.get_core_engine_for_request.assert_not_called()
++
++    wire.cache_salt = ""
++    with pytest.raises(VLLMValidationError, match="cache_salt"):
++        dispatch(wire)
++    send.assert_not_called()
++    wire.cache_salt = "valid"
++    dispatch(wire)
++    send.assert_called_once()
++
++
++@pytest.mark.parametrize("async_client", [False, True], ids=["sync", "async"])
++@pytest.mark.parametrize("n", [1, 2])
++def test_attention_cache_namespace_rejects_before_registration(
++    async_client, n, attention_wire
++):
++    import asyncio
++    from functools import partial
++    from unittest.mock import AsyncMock, Mock
++
++    from vllm.v1.engine.async_llm import AsyncLLM
++    from vllm.v1.engine.core_client import AsyncMPClient, SyncMPClient
++    from vllm.v1.engine.input_processor import InputProcessor
++    from vllm.v1.engine.llm_engine import LLMEngine
++    from vllm.v1.engine.output_processor import OutputProcessor
++
++    _, make_wire = attention_wire
++    wire = make_wire(False, None, "caller")
++    params = wire.sampling_params
++    params.n = n
++    params.detokenize = False
++    request_id = wire.request_id
++    output = OutputProcessor(None, collect_stats=False)
++    engine = SimpleNamespace(
++        vllm_config=engine_settings(),
++        input_processor=SimpleNamespace(
++            assign_request_id=InputProcessor.assign_request_id,
++            resolve_watermarking=Mock(return_value=False),
++            apply_watermarking=Mock(),
++        ),
++        output_processor=output,
++        engine_core=SimpleNamespace(),
++    )
++    if async_client:
++        send = AsyncMock()
++        client = SimpleNamespace(
++            _send_input=send, client_index=0, _ensure_output_queue_task=Mock()
++        )
++        engine.engine_core.add_request_async = partial(
++            AsyncMPClient.add_request_async, client
++        )
++        engine.engine_core.abort_requests_async = AsyncMock()
++        engine.vllm_config = SimpleNamespace(
++            cache_config=SimpleNamespace(kv_sharing_fast_prefill=False)
++        )
++        engine.errored = False
++        engine.log_requests = False
++        engine._maybe_prepare_mm_features_for_prefix_cache = partial(
++            AsyncLLM._maybe_prepare_mm_features_for_prefix_cache, engine
++        )
++        engine._run_output_handler = Mock()
++        engine.check_admission = Mock()
++        engine._add_request = partial(AsyncLLM._add_request, engine)
++        engine.abort = partial(AsyncLLM.abort, engine)
++
++        def submit():
++            return asyncio.run(AsyncLLM.add_request(engine, request_id, wire, params))
++
++    else:
++        send = Mock()
++        client = SimpleNamespace(is_dp=False, _send_input=send)
++        engine.engine_core.add_request = partial(SyncMPClient.add_request, client)
++
++        def submit():
++            return LLMEngine.add_request(engine, request_id, wire, params)
++
++    # An already-built Python request can be edited after its constructor.
++    wire.cache_salt = 23
++    with pytest.raises(VLLMValidationError, match="cache_salt"):
++        submit()
++    send.assert_not_called()
++    assert wire.external_req_id is None and wire.request_id == request_id
++    assert not output.has_unfinished_requests()
++    assert not output.parent_requests and not output.external_req_ids
++    if async_client:
++        engine._run_output_handler.assert_not_called()
++        engine.engine_core.abort_requests_async.assert_not_called()
++
++    wire.cache_salt = "corrected"
++    wire.sampling_params.extra_args = {"steering_profile": "missing"}
++    with pytest.raises(VLLMValidationError, match="not enabled"):
++        submit()
++    send.assert_not_called()
++    assert wire.external_req_id is None and wire.request_id == request_id
++    assert not output.has_unfinished_requests()
++    assert not output.parent_requests and not output.external_req_ids
++    wire.sampling_params.extra_args = None
++    submit()
++    assert send.call_count == n
++    assert output.get_num_unfinished_requests() == n
++    assert len(output.external_req_ids[request_id]) == n
++    sent = [call.args[1] for call in send.call_args_list]
++    assert {req.request_id for req in sent} == set(output.external_req_ids[request_id])
++    assert all(req.cache_salt == "corrected" for req in sent)
++
++
++@pytest.mark.parametrize("caching", [False, True])
++@pytest.mark.parametrize(
++    "extra",
++    [None, {}, {"other": 5}, {"steering_profile": "test-profile"}],
++    ids=["stock", "empty", "unrelated", "active"],
++)
++def test_attention_cache_namespace_snapshots_prebuilt(caching, extra, attention_wire):
++    from spark_ds41.steering.request import parse_selection
++    from vllm.v1.engine.core import EngineCore
++
++    profile, make_wire = attention_wire
++    wire = make_wire(False, None if extra is None else dict(extra))
++    params = wire.sampling_params
++    submitted = params.extra_args
++    expected = parse_selection(submitted, profile)
++    core = SimpleNamespace(
++        mm_receiver_cache=None,
++        prefix_hash_config=None,
++        vllm_config=engine_settings(),
++        _steering_profile=profile,
++        request_block_hasher=get_request_block_hasher(3, sha256) if caching else None,
++    )
++    req, _ = EngineCore.preprocess_add_request(core, wire)
++    assert params.extra_args is submitted and submitted == extra
++    assert req.attention_cache_key == expected.cache_key
++    assert len(req.block_hashes) == (2 if caching else 0)
++    # The runner reads req.sampling_params.extra_args when the scheduler sends
++    # the request. Reusing either the caller's dict or its params is harmless.
++    next_selection = {"steering_profile": profile.profile_id, "steering_scale": 2}
++    if submitted is not None:
++        submitted.update(next_selection)
++        assert parse_selection(req.sampling_params.extra_args, profile) == expected
++    params.extra_args = next_selection
++    assert parse_selection(req.sampling_params.extra_args, profile) == expected
++
++
++@pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
++@pytest.mark.parametrize("lookahead", [0, 1])
++def test_precomputed_hashes_cannot_bypass_profile_isolation(
++    hash_fn, lookahead, attention_wire
++):
++    from vllm.v1.request import Request
++
++    profile, make_wire = attention_wire
++    hasher = get_request_block_hasher(3, hash_fn, lookahead)
++    supplied = [b"p" * 32] * ((6 - lookahead) // 3)
++
++    def hashes(extra=None, salt=None, selected=profile, frontend=True):
++        wire = make_wire(False, extra, salt)
++        wire.block_hashes = supplied
++        return Request.from_engine_core_request(
++            wire, hasher, supplied if frontend else None, steering_profile=selected
++        ).block_hashes
++
++    active = {"steering_profile": profile.profile_id}
++    stock = hashes()
++    steered = hashes(active)
++    assert stock == hashes(frontend=False)
++    assert steered == hashes(active, frontend=False)
++    assert stock == hashes({**active, "steering_scale": 0})
++    assert len(stock) == len(steered) == len(supplied)
++    other = SimpleNamespace(profile_id=profile.profile_id, identity="b" * 64)
++    variants = (
++        stock,
++        steered,
++        hashes(active, selected=other),
++        hashes({**active, "steering_scale": 2}),
++        hashes(active, "one"),
++        hashes(active, "two"),
++        hashes(salt="one"),
++        supplied,
++    )
++    for blocks in zip(*variants):
++        assert len(set(blocks)) == len(variants)
++    assert supplied == [b"p" * 32] * ((6 - lookahead) // 3)
++    # With the extension disabled, keep vLLM's original frontend fast path.
++    assert hashes(selected=None) == supplied
+diff --git a/vllm/entrypoints/generate/base/protocol.py b/vllm/entrypoints/generate/base/protocol.py
+index de8815a..0c87eea 100644
+--- a/vllm/entrypoints/generate/base/protocol.py
++++ b/vllm/entrypoints/generate/base/protocol.py
+@@ -19,6 +19,7 @@ from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+ from vllm.exceptions import VLLMValidationError
+ from vllm.renderers.chat_utils import make_tool_call_id
+ from vllm.sampling_params import StructuredOutputsParams
++from vllm.utils.cache_salt import validate_cache_salt as validate_cache_salt
+ 
+ StopParam: TypeAlias = (
+     str | Annotated[list[str], Field(max_length=envs.VLLM_MAX_STOP_STRINGS)] | None
+@@ -45,29 +46,6 @@ MMPayload: TypeAlias = Literal["tensors", "metadata", "none"]
+ PRIORITY_MIN = -(2**31)
+ PRIORITY_MAX = 2**31 - 1
+ 
+-_CACHE_SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
+-_MAX_CACHE_SALT_LENGTH = 128
+-
+-
+-def validate_cache_salt(cache_salt: object) -> None:
+-    """Validate cache salts before they reach downstream cache backends."""
+-    if cache_salt is None:
+-        return
+-    if not isinstance(cache_salt, str) or not cache_salt:
+-        raise VLLMValidationError(
+-            "Parameter 'cache_salt' must be a non-empty string if provided.",
+-            parameter="cache_salt",
+-        )
+-    if len(cache_salt) > _MAX_CACHE_SALT_LENGTH or any(
+-        char in _CACHE_SALT_FORBIDDEN_CHARS for char in cache_salt
+-    ):
+-        raise VLLMValidationError(
+-            "Parameter 'cache_salt' must be at most 128 characters and must "
+-            "not contain '@', '/', '\\\\', or NUL.",
+-            parameter="cache_salt",
+-        )
+-
+-
+ def validate_beam_search_request(data: dict) -> None:
+     """Reject logprob options that beam search does not compute."""
+     if not data.get("use_beam_search"):
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+index 4954059..f1564ae 100644
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -44,7 +44,11 @@ from vllm.entrypoints.generate.base.protocol import (
+     validate_structured_outputs_structural_tag,
+ )
+ from vllm.entrypoints.openai.utils import validate_integer_input
+-from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
++from vllm.entrypoints.serve.engine.protocol import (
++    OpenAIBaseModel,
++    SteeringRequest,
++    UsageInfo,
++)
+ from vllm.exceptions import VLLMValidationError
+ from vllm.logger import init_logger
+ from vllm.logprobs import Logprob
+@@ -276,7 +280,7 @@ class ChatCompletionThinkingParam(OpenAIBaseModel):
+     type: Literal["enabled", "disabled"]
+ 
+ 
+-class ChatCompletionRequest(OpenAIBaseModel):
++class ChatCompletionRequest(SteeringRequest):
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/chat/create
+     messages: list[ChatCompletionMessageParam]
+diff --git a/vllm/entrypoints/openai/completion/protocol.py b/vllm/entrypoints/openai/completion/protocol.py
+index 7fc96dd..060b379 100644
+--- a/vllm/entrypoints/openai/completion/protocol.py
++++ b/vllm/entrypoints/openai/completion/protocol.py
+@@ -28,7 +28,11 @@ from vllm.entrypoints.generate.base.protocol import (
+     validate_structured_outputs_structural_tag,
+ )
+ from vllm.entrypoints.openai.utils import validate_integer_input
+-from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
++from vllm.entrypoints.serve.engine.protocol import (
++    OpenAIBaseModel,
++    SteeringRequest,
++    UsageInfo,
++)
+ from vllm.exceptions import VLLMValidationError
+ from vllm.logprobs import Logprob
+ from vllm.outputs import WeightVersionSpan
+@@ -48,7 +52,7 @@ _INT64_MIN = -(2**63)
+ _INT64_MAX = 2**63 - 1
+ 
+ 
+-class CompletionRequest(OpenAIBaseModel):
++class CompletionRequest(SteeringRequest):
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/completions/create
+     model: str | None = None
+diff --git a/vllm/entrypoints/serve/engine/protocol.py b/vllm/entrypoints/serve/engine/protocol.py
+index 344d799..860bd58 100644
+--- a/vllm/entrypoints/serve/engine/protocol.py
++++ b/vllm/entrypoints/serve/engine/protocol.py
+@@ -4,12 +4,15 @@
+ # Adapted from
+ # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
+ import time
+-from typing import ClassVar
++from typing import Any, ClassVar
+ 
+ from pydantic import (
+     BaseModel,
+     ConfigDict,
+     Field,
++    StrictFloat,
++    StrictInt,
++    StrictStr,
+     model_validator,
+ )
+ 
+@@ -44,6 +47,19 @@ class OpenAIBaseModel(BaseModel):
+     @model_validator(mode="wrap")
+     @classmethod
+     def __log_extra_fields__(cls, data, handler):
++        if isinstance(data, dict) and "steering_profile" not in cls.model_fields:
++            xargs = data.get("vllm_xargs")
++            sources = (data, xargs) if isinstance(xargs, dict) else (data,)
++            if any(
++                source.get(key) is not None
++                for source in sources
++                for key in ("steering_profile", "steering_scale")
++            ):
++                raise ValueError("Steering is not supported by this request type")
++        if isinstance(data, dict) and "vllm_xargs" in cls.model_fields:
++            xargs = data.get("vllm_xargs")
++            if isinstance(xargs, dict) and type(xargs.get("steering_scale")) is bool:
++                raise ValueError("steering_scale must be a number, not a boolean")
+         result = handler(data)
+         if not isinstance(data, dict):
+             return result
+@@ -76,6 +92,47 @@ class OpenAIBaseModel(BaseModel):
+         return result
+ 
+ 
++class SteeringRequest(OpenAIBaseModel):
++    steering_profile: StrictStr | None = Field(
++        default=None, description="Select the immutable profile loaded at startup."
++    )
++    steering_scale: StrictInt | StrictFloat | None = Field(
++        default=None,
++        description="Request strength in [0, 4]; a named profile defaults to 1.",
++    )
++
++    @model_validator(mode="before")
++    @classmethod
++    def _forward_steering_fields(cls, data: Any):
++        if not isinstance(data, dict):
++            return data
++        original = data.get("vllm_xargs")
++        if original is not None and not isinstance(original, dict):
++            return data
++        keys = ("steering_profile", "steering_scale")
++        if not any(key in data or key in (original or {}) for key in keys):
++            return data
++        extra = dict(original or {})
++        for key in keys:
++            value = data.get(key)
++            if value is not None:
++                if extra.get(key) is not None and extra[key] != value:
++                    raise ValueError(f"Conflicting {key} in request and vllm_xargs")
++                extra[key] = value
++            elif extra.get(key) is None:
++                extra.pop(key, None)
++        return {**data, "vllm_xargs": extra or None}
++
++    @model_validator(mode="after")
++    def _reject_unsupported_beam_search(self):
++        if getattr(self, "use_beam_search", False) and any(
++            (getattr(self, "vllm_xargs", None) or {}).get(key) is not None
++            for key in ("steering_profile", "steering_scale")
++        ):
++            raise ValueError("Steering with beam search is not supported")
++        return self
++
++
+ class ErrorInfo(OpenAIBaseModel):
+     message: str
+     type: str
+diff --git a/vllm/utils/cache_salt.py b/vllm/utils/cache_salt.py
+new file mode 100644
+index 0000000..43ee26a
+--- /dev/null
++++ b/vllm/utils/cache_salt.py
+@@ -0,0 +1,27 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Shared validation for HTTP, direct Python requests and transport."""
++
++from vllm.exceptions import VLLMValidationError
++
++_CACHE_SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
++_MAX_CACHE_SALT_LENGTH = 128
++
++
++def validate_cache_salt(cache_salt: object) -> None:
++    """Validate cache salts before they reach downstream cache backends."""
++    if cache_salt is None:
++        return
++    if not isinstance(cache_salt, str) or not cache_salt:
++        raise VLLMValidationError(
++            "Parameter 'cache_salt' must be a non-empty string if provided.",
++            parameter="cache_salt",
++        )
++    if len(cache_salt) > _MAX_CACHE_SALT_LENGTH or any(
++        char in _CACHE_SALT_FORBIDDEN_CHARS for char in cache_salt
++    ):
++        raise VLLMValidationError(
++            "Parameter 'cache_salt' must be at most 128 characters and must "
++            "not contain '@', '/', '\\\\', or NUL.",
++            parameter="cache_salt",
++        )
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 632301e..9521042 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -715,6 +715,9 @@ def generate_block_hash_extra_keys(
+             steering_keys.append(lite.BLOCK_HASH_KEY)
+         if lora_endpoint.is_marked(request.sampling_params):
+             steering_keys.append(lora_endpoint.BLOCK_HASH_KEY)
++        attention = getattr(request, "attention_cache_key", None)
++        if attention is not None:
++            steering_keys.append(attention)
+     extra_keys: list[Any] = (
+         lora_extra_keys
+         + mm_extra_keys
+diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
+index 7dadf97..7df576f 100644
+--- a/vllm/v1/engine/__init__.py
++++ b/vllm/v1/engine/__init__.py
+@@ -17,6 +17,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
+ from vllm.outputs import RequestError
+ from vllm.pooling_params import PoolingParams
+ from vllm.sampling_params import SamplingParams
++from vllm.utils.cache_salt import validate_cache_salt
+ from vllm.v1.kv_hints import KvHintsEnvelope
+ from vllm.v1.metrics.stats import (
+     PrefillStats,
+@@ -266,6 +267,9 @@ class EngineCoreRequest(
+     block_hashes: list[bytes] | None = None
+     idle_burst_size: int = 0
+ 
++    def __post_init__(self) -> None:
++        validate_cache_salt(self.cache_salt)
++
+     @property
+     def params(self) -> SamplingParams | PoolingParams:
+         """Return the processed params (sampling or pooling)."""
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index 1cc91d1..499e847 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -505,6 +505,9 @@ class AsyncLLM(EngineClient):
+             )
+ 
+             request = prompt
++            InputProcessor.validate_prebuilt(
++                request, getattr(self.input_processor, "_steering_profile", None)
++            )
+             if request_id != request.request_id:
+                 logger.warning_once(
+                     "AsyncLLM.add_request() was passed a request_id parameter that "
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 4eacd95..4c9b49f 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -171,6 +171,9 @@ class EngineCore:
+         load_general_plugins()
+ 
+         self.vllm_config = vllm_config
++        from spark_ds41.steering.config import load_configured_profile
++
++        self._steering_profile = load_configured_profile(vllm_config)
+         if not vllm_config.parallel_config.data_parallel_rank_local:
+             logger.info(
+                 "Initializing a V1 LLM engine (v%s) with config: %s",
+@@ -1493,7 +1496,8 @@ class EngineCore:
+             prepare_object_request(self.vllm_config, request)
+         frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)
+         req = Request.from_engine_core_request(
+-            request, self.request_block_hasher, frontend_hashes
++            request, self.request_block_hasher, frontend_hashes,
++            steering_profile=getattr(self, "_steering_profile", None),
+         )
+         if req.use_structured_output:
+             # Note on thread safety: no race condition.
+diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
+index b177fec..af795c5 100644
+--- a/vllm/v1/engine/core_client.py
++++ b/vllm/v1/engine/core_client.py
+@@ -35,6 +35,7 @@ from vllm.renderers import BaseRenderer
+ from vllm.tasks import SupportedTask
+ from vllm.tracing import instrument
+ from vllm.utils.async_utils import in_loop
++from vllm.utils.cache_salt import validate_cache_salt
+ from vllm.utils.network_utils import (
+     close_sockets,
+     get_open_zmq_inproc_path,
+@@ -443,6 +444,7 @@ class InprocClient(EngineCoreClient):
+         return self.engine_core.get_supported_tasks()
+ 
+     def add_request(self, request: EngineCoreRequest) -> None:
++        validate_cache_salt(request.cache_salt)
+         req, request_wave = self.engine_core.preprocess_add_request(request)
+         self.engine_core.add_request(req, request_wave)
+ 
+@@ -1125,6 +1127,7 @@ class SyncMPClient(MPClient):
+         return self.call_utility("get_supported_tasks")
+ 
+     def add_request(self, request: EngineCoreRequest) -> None:
++        validate_cache_salt(request.cache_salt)
+         if self.is_dp:
+             self.engines_running = True
+         self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
+@@ -1433,6 +1436,7 @@ class AsyncMPClient(MPClient):
+             coalescer.end_render(will_submit=will_submit)
+ 
+     async def add_request_async(self, request: EngineCoreRequest) -> None:
++        validate_cache_salt(request.cache_salt)
+         request.client_index = self.client_index
+         coalescer = getattr(self, "_idle_burst_coalescer", None)
+         if coalescer is not None and await coalescer.submit(
+@@ -1756,6 +1760,7 @@ class DPAsyncMPClient(AsyncMPClient):
+         )
+ 
+     async def add_request_async(self, request: EngineCoreRequest) -> None:
++        validate_cache_salt(request.cache_salt)
+         self._ensure_stats_update_task()
+ 
+         request.current_wave = self.current_wave
+diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
+index 6304fd0..671171f 100644
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import copy
+ import time
+ from collections.abc import Callable, Mapping
+ from typing import Any, Literal
+@@ -31,6 +32,7 @@ from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
+ from vllm.tokenizers import TokenizerLike
+ from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
+ from vllm.utils.async_utils import make_async
++from vllm.utils.cache_salt import validate_cache_salt
+ from vllm.utils.diffusion import validate_diffusion_sampling_params
+ from vllm.utils.jsontree import json_iter_leaves
+ from vllm.v1.engine import EngineCoreRequest
+@@ -61,6 +63,9 @@ class InputProcessor:
+         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
+     ) -> None:
+         self.vllm_config = vllm_config
++        from spark_ds41.steering.config import load_configured_profile
++
++        self._steering_profile = load_configured_profile(vllm_config)
+         self.model_config = model_config = vllm_config.model_config
+         self.cache_config = vllm_config.cache_config
+         self.lora_config = vllm_config.lora_config
+@@ -372,11 +377,30 @@ class InputProcessor:
+                 exc_info=True,
+             )
+ 
++    @staticmethod
++    def validate_prebuilt(request: EngineCoreRequest, profile) -> None:
++        """Check client-edited controls before watermarking or output registration."""
++        validate_cache_salt(request.cache_salt)
++        params = request.sampling_params
++        extra = params.extra_args if params is not None else None
++        if extra and ("steering_profile" in extra or "steering_scale" in extra):
++            from spark_ds41.steering.config import admit
++
++            params = copy.copy(params)
++            admit(
++                params, profile,
++                resumable=request.resumable, session_id=request.session_id,
++            )
++            request.sampling_params = params
++
+     @staticmethod
+     def assign_request_id(request: EngineCoreRequest):
+         """Replace the externally supplied request ID with an internal request ID
+         that adds 8 random characters in order to ensure uniqueness.
+         """
++        # A direct caller can edit a prebuilt request after construction.
++        # Fail before assigning IDs or registering parent/child outputs.
++        validate_cache_salt(request.cache_salt)
+         if request.external_req_id is not None:
+             raise ValueError(
+                 "The external_req_id field should not be set on EngineCoreRequests"
+@@ -592,6 +616,20 @@ class InputProcessor:
+                     )
+                 )
+ 
++        if sampling_params is not None and sampling_params.extra_args:
++            extra = sampling_params.extra_args
++            if "steering_profile" in extra or "steering_scale" in extra:
++                from spark_ds41.steering.config import admit
++
++                # SamplingParams.clone() can return the original under skip_clone.
++                sampling_params = copy.copy(sampling_params)
++                admit(
++                    sampling_params,
++                    self._steering_profile,
++                    resumable=resumable,
++                    session_id=session_id,
++                )
++
+         return EngineCoreRequest(
+             request_id=request_id,
+             prompt_token_ids=prompt_token_ids,
+diff --git a/vllm/v1/engine/llm_engine.py b/vllm/v1/engine/llm_engine.py
+index 9fa0399..65df011 100644
+--- a/vllm/v1/engine/llm_engine.py
++++ b/vllm/v1/engine/llm_engine.py
+@@ -267,6 +267,9 @@ class LLMEngine:
+             )
+ 
+             request = prompt
++            InputProcessor.validate_prebuilt(
++                request, getattr(self.input_processor, "_steering_profile", None)
++            )
+             if request_id != request.request_id:
+                 logger.warning_once(
+                     "LLMEngine.add_request() was passed a request_id parameter that "
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+index 4c4ad1a..81779a6 100644
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import copy
+ import enum
+ import time
+ from collections import deque
+@@ -16,6 +17,7 @@ from vllm.pooling_params import PoolingParams
+ from vllm.sampling_params import SamplingParams
+ from vllm.utils import length_from_prompt_token_ids_or_embeds
+ from vllm.utils.gc_utils import gc_untrack
++from vllm.utils.cache_salt import validate_cache_salt
+ from vllm.v1.engine import (
+     EngineCoreEvent,
+     EngineCoreEventType,
+@@ -29,6 +31,7 @@ from vllm.v1.token_buffer import TokenBuffer
+ from vllm.v1.utils import ConstantList
+ 
+ if TYPE_CHECKING:
++    from spark_ds41.steering.profile import SteeringProfile
+     from vllm.lora.request import LoRARequest
+     from vllm.v1.core.kv_cache_utils import BlockHash
+ 
+@@ -84,7 +87,32 @@ class Request:
+         abort_immediately: bool = False,
+         kv_hints: KvHintsEnvelope | None = None,
+         block_hashes: list["BlockHash"] | None = None,
++        *,
++        steering_profile: "SteeringProfile | None" = None,
+     ) -> None:
++        validate_cache_salt(cache_salt)
++        self.attention_cache_key: tuple[str, str, int] | None = None
++        extra = sampling_params.extra_args if sampling_params is not None else None
++        selected = extra is not None and (
++            "steering_profile" in extra or "steering_scale" in extra
++        )
++        if sampling_params is not None and (steering_profile is not None or selected):
++            # Snapshot even stock requests. A reused SamplingParams must not
++            # change the row selection after the first KV block was keyed.
++            sampling_params = copy.copy(sampling_params)
++            if selected:
++                from spark_ds41.steering.config import admit
++
++                selection = admit(
++                    sampling_params, steering_profile,
++                    resumable=resumable, session_id=session_id,
++                )
++                self.attention_cache_key = selection.cache_key
++            elif extra is not None:
++                sampling_params.extra_args = dict(extra)
++            # Canonical frontends can supply hashes that do not include a
++            # profile identity. Only trust engine-side hashes in this mode.
++            block_hashes = None
+         self.request_id = request_id
+         self.client_index = client_index
+         self.priority = priority
+@@ -275,6 +303,8 @@ class Request:
+         request: EngineCoreRequest,
+         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
+         block_hashes: list["BlockHash"] | None = None,
++        *,
++        steering_profile: "SteeringProfile | None" = None,
+     ) -> "Request":
+         return cls(
+             request_id=request.request_id,
+@@ -298,6 +328,7 @@ class Request:
+             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
+             abort_immediately=request.abort_immediately,
+             block_hashes=block_hashes,
++            steering_profile=steering_profile,
+         )
+ 
+     def append_output_token_ids(
+-- 
+2.54.0 (Apple Git-157)
+

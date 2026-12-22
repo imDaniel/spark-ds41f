@@ -319,45 +319,90 @@ def _fast_load_workers(
 
 
 @dataclass(frozen=True)
-class _GroupedGemmSource:
-    """Rebuild FP4 buffer types in the process that lowers the GEMM (#1395)."""
+class _RebuildKernelSource:
+    """Rebuild PrimFuncs that carry custom TVM dtypes (such as unpacked FP4) in
+    the spawned compile worker so TVM pickle/JSON round-trip cannot clobber
+    their bitwidth (#1395)."""
 
+    module: str
+    attr: str
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
     digest: bytes
 
     @staticmethod
-    def fingerprint(func: Any) -> bytes:
+    def fingerprint_script(script: str) -> bytes:
         # Match the TIR input to TileLang's disk cache key.
         from hashlib import sha256
 
-        return sha256(func.script(show_meta=True).encode()).digest()
+        return sha256(script.encode()).digest()
+
+    @classmethod
+    def fingerprint(cls, func: Any) -> bytes:
+        return cls.fingerprint_script(func.script(show_meta=True))
 
     def rebuild(self, target: Any) -> Any:
         from copy import copy
+        import importlib
 
-        from spark_ds41.tilelang.moe import _grouped_fp8_fp4_gemm
-
-        impl = copy(_grouped_fp8_fp4_gemm)
+        mod = importlib.import_module(self.module)
+        impl = copy(getattr(mod, self.attr))
         impl.target = target
         func = impl.get_tir(*self.args, **self.kwargs)
         if self.fingerprint(func) != self.digest:
-            raise RuntimeError("grouped GEMM TIR changed in the compile worker")
+            raise RuntimeError(
+                f"{self.module}.{self.attr} TIR changed in the compile worker"
+            )
         return func
 
 
-def _process_task(task: Any, call: TileLangCall) -> Any:
-    # Keep the parent's original PrimFunc for load_published_entry. Only the
-    # grouped FP4 GEMM needs a different wire representation under spawn.
+def _resolve_jit_import(impl: Any) -> tuple[str, str] | None:
+    import importlib
     import sys
 
+    fn = getattr(impl, "func", None)
+    orig = getattr(fn, "orig_func", fn)
+    mod_name = getattr(orig, "__module__", None)
+    attr_name = getattr(orig, "__name__", None)
+    if not mod_name or mod_name == "__main__" or not attr_name:
+        return None
+    mod = sys.modules.get(mod_name)
+    if mod is None:
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            return None
+    if getattr(mod, attr_name, None) is impl:
+        return (mod_name, attr_name)
+    for name, value in vars(mod).items():
+        if value is impl:
+            return (mod_name, name)
+    return None
+
+
+def _process_task(task: Any, call: TileLangCall) -> Any:
+    # Keep the parent's original PrimFunc for load_published_entry. Rebuild any
+    # PrimFunc containing TVM custom[...] dtypes (e.g. float4_e2m1_unpacked) in
+    # the spawned worker because TVM pickle drops custom dtype bitwidths (#1395).
+    script_fn = getattr(task.func, "script", None)
+    if not callable(script_fn):
+        return task
+    script = script_fn(show_meta=True)
+    if "custom[" not in script:
+        return task
     impl, args, kwargs = call
-    moe = sys.modules.get("spark_ds41.tilelang.moe")
-    if impl is not getattr(moe, "_grouped_fp8_fp4_gemm", None):
+    ref = _resolve_jit_import(impl)
+    if ref is None:
         return task
     kw = dict(kwargs)
     kw.update(kw.pop("__tune_params", {}))
-    source = _GroupedGemmSource(args, kw, _GroupedGemmSource.fingerprint(task.func))
+    source = _RebuildKernelSource(
+        module=ref[0],
+        attr=ref[1],
+        args=args,
+        kwargs=kw,
+        digest=_RebuildKernelSource.fingerprint_script(script),
+    )
     return replace(task, func=source)
 
 
@@ -372,7 +417,7 @@ def _prepare_compile_in_process(item: tuple[Any, Any]) -> str:
     from tilelang.jit import _compile_in_process
 
     config, task = item
-    if isinstance(task.func, _GroupedGemmSource):
+    if isinstance(task.func, _RebuildKernelSource):
         task = replace(task, func=task.func.rebuild(config.target))
     return _compile_in_process(config, task)
 
@@ -582,7 +627,11 @@ def _prepare_misses_in_processes(
                             logger.warning(
                                 "TileLang process compilation failed for %s "
                                 "(key=%s target=%s call=%d/%d workers=%d)",
-                                getattr(impl, "__name__", type(impl).__name__),
+                                getattr(
+                                    getattr(impl, "func", None),
+                                    "__name__",
+                                    getattr(impl, "__name__", type(impl).__name__),
+                                ),
                                 task.key,
                                 bc.target,
                                 offset + waiters[0] + 1,
@@ -1069,3 +1118,81 @@ def bind_declared(registry: JitWarmupRegistry) -> None:
             bind()
     finally:
         _BOUND_CACHE = None
+
+
+def purge_compile_state(registry: JitWarmupRegistry | None = None) -> int:
+    """Release post-bind TileLang/TVM IR and source strings kept only for
+    compilation or debugging, clear in-memory compile caches, and return freed
+    host heap pages to the OS.
+
+    Safe after ``freeze`` and ``bind_declared``: every bound ``JITKernel`` has
+    already finalized its runtime ``torch_function`` closure and loaded its
+    shared library executable, so ``prim_func``, ``ir_module``, and source
+    strings are no longer read on the serving path.
+    """
+    stripped = 0
+    seen_kernels: set[int] = set()
+
+    def _strip_kernel(kernel: Any) -> None:
+        nonlocal stripped
+        if kernel is None or id(kernel) in seen_kernels:
+            return
+        seen_kernels.add(id(kernel))
+        if getattr(kernel, "torch_function", None) is None:
+            return
+        adapter = getattr(kernel, "adapter", None)
+        if adapter is not None:
+            for attr in (
+                "ir_module",
+                "wrapped_source",
+                "kernel_global_source",
+                "host_kernel_source",
+                "device_kernel_source",
+            ):
+                if getattr(adapter, attr, None) is not None:
+                    setattr(adapter, attr, None)
+        if getattr(kernel, "prim_func", None) is not None:
+            kernel.prim_func = None
+        stripped += 1
+
+    try:
+        import tilelang.cache as tl_cache
+
+        for map_name in ("_dispatch_map", "_ascend_dispatch_map", "_pto_dispatch_map"):
+            dispatch_map = getattr(tl_cache, map_name, None)
+            if not isinstance(dispatch_map, dict):
+                continue
+            for kc in dispatch_map.values():
+                lock = getattr(kc, "_lock", None)
+                mem = getattr(kc, "_memory_cache", None)
+                if not isinstance(mem, dict):
+                    continue
+                if lock is not None:
+                    with lock:
+                        kernels = list(mem.values())
+                else:
+                    kernels = list(mem.values())
+                for kernel in kernels:
+                    _strip_kernel(kernel)
+    except Exception:
+        pass
+
+    if registry is not None and hasattr(registry, "registrations"):
+        seen_impls: set[int] = set()
+        for entry in declared_calls(registry):
+            fn = entry[0]
+            impl = getattr(fn, "__wrapped__", fn)
+            for candidate in (fn, impl):
+                if id(candidate) in seen_impls:
+                    continue
+                seen_impls.add(id(candidate))
+                kcache = getattr(candidate, "_kernel_cache", None)
+                if isinstance(kcache, dict):
+                    for kernel in list(kcache.values()):
+                        _strip_kernel(kernel)
+                cf_cache = getattr(candidate, "_call_form_cache", None)
+                if isinstance(cf_cache, dict):
+                    cf_cache.clear()
+
+    release_host_memory()
+    return stripped

@@ -86,6 +86,49 @@ def ced_prefix_extend_enabled(vllm_config: Any = None) -> bool:
     return False
 
 
+_DRAFT_QUANTIZATION_KEYS = frozenset({"enabled", "lm_head", "markov_head"})
+
+
+def draft_quantization_enabled(vllm_config: Any = None) -> bool:
+    """Return whether DSpark drafter head screening quantization (MXFP4 ``lm_head``
+    + MXFP8 ``markov_w2`` with Dual-Exact Top-16 ``packed_bf16`` rescoring) is
+    enabled. Defaults to ``True`` when omitted from ``additional_config``."""
+    add_cfg = get_additional_config(vllm_config)
+    if "draft_quantization" not in add_cfg or add_cfg["draft_quantization"] is None:
+        return True
+    raw = add_cfg["draft_quantization"]
+    if isinstance(raw, bool):
+        return raw
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            "additional_config['draft_quantization'] must be a boolean or mapping, "
+            f"got {type(raw).__name__}"
+        )
+    unknown = sorted(set(raw) - _DRAFT_QUANTIZATION_KEYS)
+    if unknown:
+        raise ValueError(
+            "draft_quantization has unsupported keys: " + ", ".join(unknown)
+        )
+    enabled = (
+        True
+        if raw.get("enabled") is None
+        else _require_strict_bool(raw["enabled"], "draft_quantization.enabled")
+    )
+    if "lm_head" in raw and raw["lm_head"] is not None and raw["lm_head"] != "mxfp4":
+        raise ValueError(
+            f"draft_quantization.lm_head must be 'mxfp4', got {raw['lm_head']!r}"
+        )
+    if (
+        "markov_head" in raw
+        and raw["markov_head"] is not None
+        and raw["markov_head"] != "mxfp8"
+    ):
+        raise ValueError(
+            f"draft_quantization.markov_head must be 'mxfp8', got {raw['markov_head']!r}"
+        )
+    return enabled
+
+
 def get_dead_rows_tau(vllm_config: Any = None) -> float:
     """Return ``dead_rows_tau`` from ``additional_config``, or legacy env fallback."""
     add_cfg = get_additional_config(vllm_config)
@@ -189,12 +232,116 @@ def get_late_admission_layer(vllm_config: Any = None) -> int:
 
 
 @dataclass(frozen=True, slots=True)
+class PrefillLayerSegmentsConfig:
+    enabled: bool = False
+    min_tokens: int = 4096
+    boundaries: tuple[int, ...] = (2, 8, 14, 20)
+    max_interleave_steps: int = 4
+
+
+_PREFILL_LAYER_SEGMENTS_KEYS = frozenset(
+    {"enabled", "min_tokens", "boundaries", "max_interleave_steps"}
+)
+
+
+def _require_strict_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean, got {value!r}")
+    return value
+
+
+def _require_strict_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def get_prefill_layer_segments_config(
+    vllm_config: Any = None,
+) -> PrefillLayerSegmentsConfig:
+    """Resolve and strictly validate ``additional_config['scheduler']['prefill_layer_segments']``."""
+    sched_cfg = get_additional_config(vllm_config).get("scheduler")
+    if sched_cfg is None:
+        return PrefillLayerSegmentsConfig()
+    if not isinstance(sched_cfg, Mapping):
+        raise ValueError(
+            f"additional_config['scheduler'] must be a mapping, got {type(sched_cfg).__name__}"
+        )
+    raw = sched_cfg.get("prefill_layer_segments")
+    if raw is None:
+        return PrefillLayerSegmentsConfig()
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            "scheduler.prefill_layer_segments must be a mapping, "
+            f"got {type(raw).__name__}"
+        )
+    unknown = sorted(set(raw) - _PREFILL_LAYER_SEGMENTS_KEYS)
+    if unknown:
+        raise ValueError(
+            "scheduler.prefill_layer_segments has unsupported keys: "
+            + ", ".join(unknown)
+        )
+    defaults = PrefillLayerSegmentsConfig()
+    enabled = (
+        defaults.enabled
+        if raw.get("enabled") is None
+        else _require_strict_bool(
+            raw["enabled"], "scheduler.prefill_layer_segments.enabled"
+        )
+    )
+    min_tokens = (
+        defaults.min_tokens
+        if raw.get("min_tokens") is None
+        else _require_strict_positive_int(
+            raw["min_tokens"], "scheduler.prefill_layer_segments.min_tokens"
+        )
+    )
+    if raw.get("boundaries") is None:
+        boundaries = defaults.boundaries
+    else:
+        raw_boundaries = raw["boundaries"]
+        if not isinstance(raw_boundaries, (list, tuple)) or len(raw_boundaries) == 0:
+            raise ValueError(
+                "scheduler.prefill_layer_segments.boundaries must be a non-empty "
+                f"sequence of strictly increasing positive integers, got {raw_boundaries!r}"
+            )
+        parsed: list[int] = []
+        for idx, item in enumerate(raw_boundaries):
+            val = _require_strict_positive_int(
+                item, f"scheduler.prefill_layer_segments.boundaries[{idx}]"
+            )
+            if parsed and val <= parsed[-1]:
+                raise ValueError(
+                    "scheduler.prefill_layer_segments.boundaries must be strictly "
+                    f"increasing positive integers, got {raw_boundaries!r}"
+                )
+            parsed.append(val)
+        boundaries = tuple(parsed)
+    max_interleave_steps = (
+        defaults.max_interleave_steps
+        if raw.get("max_interleave_steps") is None
+        else _require_strict_positive_int(
+            raw["max_interleave_steps"],
+            "scheduler.prefill_layer_segments.max_interleave_steps",
+        )
+    )
+    return PrefillLayerSegmentsConfig(
+        enabled=enabled,
+        min_tokens=min_tokens,
+        boundaries=boundaries,
+        max_interleave_steps=max_interleave_steps,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class SinkFeatureConfig:
     enabled: bool | None = None
     rejection: bool | None = None
     column: int | None = None
     threshold: float | None = None
     max_retries: int | None = None
+    low_threshold: float | None = None
+    bos_cos_threshold: float | None = None
 
 
 def get_sink_feature_config(vllm_config: Any = None) -> SinkFeatureConfig:
@@ -227,12 +374,140 @@ def get_sink_feature_config(vllm_config: Any = None) -> SinkFeatureConfig:
         if "max_retries" in sink_cfg and sink_cfg["max_retries"] is not None
         else None
     )
+    low_threshold = (
+        float(sink_cfg["low_threshold"])
+        if "low_threshold" in sink_cfg and sink_cfg["low_threshold"] is not None
+        else None
+    )
+    bos_cos_threshold = (
+        float(sink_cfg["bos_cos_threshold"])
+        if "bos_cos_threshold" in sink_cfg
+        and sink_cfg["bos_cos_threshold"] is not None
+        else None
+    )
     return SinkFeatureConfig(
         enabled=enabled,
         rejection=rejection,
         column=column,
         threshold=threshold,
         max_retries=max_retries,
+        low_threshold=low_threshold,
+        bos_cos_threshold=bos_cos_threshold,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SparseKVPoolConfig:
+    enabled: bool = False
+    l20_gpu_slots: int = 8192
+    enc_gpu_slots: int = 12288
+    nvme_capacity_gb: float = 48.0
+    ring_dir: str = "/cache/ds41_kv_nvme"
+    read_qd: int = 64
+    write_qd: int = 2
+    verify_crc: bool = True
+    swa_block_size: int = 64
+
+
+_SPARSE_KV_POOL_KEYS = frozenset(
+    {
+        "enabled",
+        "l20_gpu_slots",
+        "enc_gpu_slots",
+        "nvme_capacity_gb",
+        "ring_dir",
+        "read_qd",
+        "write_qd",
+        "verify_crc",
+        "swa_block_size",
+    }
+)
+
+
+def get_sparse_kv_pool_config(vllm_config: Any = None) -> SparseKVPoolConfig:
+    """Resolve and strictly validate ``additional_config['sparse_kv_pool']``."""
+    raw = get_additional_config(vllm_config).get("sparse_kv_pool")
+    if raw is None or raw is False:
+        return SparseKVPoolConfig()
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            f"additional_config['sparse_kv_pool'] must be a mapping, got {type(raw).__name__}"
+        )
+    unknown = sorted(set(raw) - _SPARSE_KV_POOL_KEYS)
+    if unknown:
+        raise ValueError(
+            "sparse_kv_pool has unsupported keys: " + ", ".join(unknown)
+        )
+    defaults = SparseKVPoolConfig()
+    enabled = (
+        True
+        if raw.get("enabled") is None
+        else _require_strict_bool(raw["enabled"], "sparse_kv_pool.enabled")
+    )
+    if not enabled:
+        return SparseKVPoolConfig(enabled=False)
+    l20_slots = (
+        defaults.l20_gpu_slots
+        if raw.get("l20_gpu_slots") is None
+        else _require_strict_positive_int(
+            raw["l20_gpu_slots"], "sparse_kv_pool.l20_gpu_slots"
+        )
+    )
+    enc_slots = (
+        defaults.enc_gpu_slots
+        if raw.get("enc_gpu_slots") is None
+        else _require_strict_positive_int(
+            raw["enc_gpu_slots"], "sparse_kv_pool.enc_gpu_slots"
+        )
+    )
+    cap_raw = raw.get("nvme_capacity_gb")
+    if cap_raw is None:
+        cap_gb = defaults.nvme_capacity_gb
+    else:
+        if isinstance(cap_raw, bool) or not isinstance(cap_raw, (int, float)) or float(cap_raw) <= 0:
+            raise ValueError(
+                f"sparse_kv_pool.nvme_capacity_gb must be positive, got {cap_raw!r}"
+            )
+        cap_gb = float(cap_raw)
+    ring_dir = (
+        defaults.ring_dir
+        if raw.get("ring_dir") is None
+        else str(raw["ring_dir"]).strip()
+    )
+    if not ring_dir:
+        raise ValueError("sparse_kv_pool.ring_dir must be non-empty")
+    read_qd = (
+        defaults.read_qd
+        if raw.get("read_qd") is None
+        else _require_strict_positive_int(raw["read_qd"], "sparse_kv_pool.read_qd")
+    )
+    write_qd = (
+        defaults.write_qd
+        if raw.get("write_qd") is None
+        else _require_strict_positive_int(raw["write_qd"], "sparse_kv_pool.write_qd")
+    )
+    verify_crc = (
+        defaults.verify_crc
+        if raw.get("verify_crc") is None
+        else _require_strict_bool(raw["verify_crc"], "sparse_kv_pool.verify_crc")
+    )
+    swa_bs = (
+        defaults.swa_block_size
+        if raw.get("swa_block_size") is None
+        else _require_strict_positive_int(
+            raw["swa_block_size"], "sparse_kv_pool.swa_block_size"
+        )
+    )
+    return SparseKVPoolConfig(
+        enabled=True,
+        l20_gpu_slots=l20_slots,
+        enc_gpu_slots=enc_slots,
+        nvme_capacity_gb=cap_gb,
+        ring_dir=ring_dir,
+        read_qd=read_qd,
+        write_qd=write_qd,
+        verify_crc=verify_crc,
+        swa_block_size=swa_bs,
     )
 
 
@@ -423,8 +698,9 @@ def configure_cluster_features(vllm_config: Any) -> None:
     add_cfg = dict(raw) if isinstance(raw, Mapping) else {}
     _ACTIVE_ADDITIONAL_CONFIG = add_cfg
 
-    # 1. Scheduler (idle burst coalescing + late admission seam for EngineCore/GPUModelRunner)
+    # 1. Scheduler (idle burst coalescing + late admission seam + prefill layer segments)
     sched = get_scheduler_features(vllm_config)
+    get_prefill_layer_segments_config(vllm_config)
     if sched.late_admission_layer is not None:
         os.environ["VLLM_LATE_ADMISSION_LAYER"] = str(sched.late_admission_layer)
     from spark_ds41.scheduler import burst as burst_mod
@@ -456,10 +732,24 @@ def configure_cluster_features(vllm_config: Any) -> None:
     if ced_mod is not None:
         ced_mod.configure_from_vllm_config(vllm_config)
 
-    # 7. L2 weight prefetch
+    # 7. L2 weight prefetch & sparse KV pool validation
     l2pf_mod = sys.modules.get("spark_ds41.model.l2_prefetch")
     if l2pf_mod is not None:
         l2pf_mod.configure_from_vllm_config(vllm_config)
+    get_sparse_kv_pool_config(vllm_config)
+
+    # 8. Draft head quantization & Lite model selector policy
+    draft_quantization_enabled(vllm_config)
+    from spark_ds41 import lite as lite_mod
+
+    lite_mod.configure_from_vllm_config(vllm_config)
+
+
+def get_lite_feature_config(vllm_config: Any = None):
+    """Resolve ``additional_config['lite']`` into ``LiteFeatureConfig``."""
+    from spark_ds41.lite import get_lite_config
+
+    return get_lite_config(vllm_config)
 
 
 def provenance_fingerprint(vllm_config: Any = None) -> str:
@@ -469,7 +759,16 @@ def provenance_fingerprint(vllm_config: Any = None) -> str:
         return ""
     relevant = {
         k: add_cfg[k]
-        for k in ("ced", "dead_rows_tau", "l2_prefetch", "expert_offload", "sink")
+        for k in (
+            "ced",
+            "dead_rows_tau",
+            "draft_quantization",
+            "l2_prefetch",
+            "expert_offload",
+            "sink",
+            "sparse_kv_pool",
+            "lite",
+        )
         if k in add_cfg
     }
     if not relevant:
@@ -479,19 +778,25 @@ def provenance_fingerprint(vllm_config: Any = None) -> str:
 
 __all__ = [
     "ExpertOffloadConfig",
+    "PrefillLayerSegmentsConfig",
     "SchedulerFeatureConfig",
     "SinkFeatureConfig",
+    "SparseKVPoolConfig",
     "ced_prefix_extend_enabled",
     "configure_cluster_features",
     "configure_expert_offload",
+    "draft_quantization_enabled",
     "get_additional_config",
     "get_dead_rows_tau",
     "get_display_carveout_weights",
     "get_expert_offload_config",
     "get_late_admission_layer",
     "get_pp_sparknet_p2p",
+    "get_prefill_layer_segments_config",
     "get_roce_aux_efficiency_cores",
     "get_scheduler_features",
     "get_sink_feature_config",
+    "get_sparse_kv_pool_config",
+    "get_lite_feature_config",
     "provenance_fingerprint",
 ]

@@ -1,5 +1,7 @@
 """Release-test selection and the in-image runner's report parsing."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -7,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -144,6 +147,22 @@ class BundleTest(unittest.TestCase):
         self.assertEqual(candidate["env"]["DS41F_SNAPSHOT"], f"/hub/{profile['snapshot']}")
         self.assertIn("deepseek_models", runner.pytest.__code__.co_consts)
 
+    def test_reference_passes_reads_multi_row_receipts_and_validates_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            reference = Path(directory) / "previous.jsonl"
+            reference.write_text("\n".join([
+                json.dumps({"file": "a.py", "passed": 2, "passed_ids": ["a.py::x", "a.py::y"]}),
+                json.dumps({"file": "b.py", "passed": 1, "passed_ids": ["b.py::z"]}),
+            ]) + "\n")
+            self.assertEqual(release_tests.reference_passes(str(reference)),
+                             ["a.py::x", "a.py::y", "b.py::z"])
+            reference.write_text(json.dumps({"file": "a.py", "passed": 2, "passed_ids": ["a.py::x"]}) + "\n")
+            with self.assertRaisesRegex(ValueError, "incomplete passed_ids"):
+                release_tests.reference_passes(str(reference))
+            reference.write_text("")
+            with self.assertRaisesRegex(ValueError, "no passing tests"):
+                release_tests.reference_passes(str(reference))
+
 
 class DeepseekModelsTest(unittest.TestCase):
     def snapshot(self, root: Path) -> Path:
@@ -188,6 +207,7 @@ class DeepseekModelsTest(unittest.TestCase):
         self.assertIn("DSpark", refusal("ValidationError: DeepSeek V4.1 has no classic-MTP draft: ..."))
         self.assertIn("TileLang", refusal("ValidationError: Value error, DeepSeek V4.1 requires the tilelang MoE backend"))
         self.assertIn("FP8", refusal("ValidationError: Value error, torch.float32 is not supported for quantization method deepseek_v4_fp8."))
+        self.assertIn("FP8", refusal("ValidationError: Value error, torch.float32 is not supported for quantization method deepseek_v41_fp8."))
         self.assertIn("multimodal budget", refusal("ValueError: Chunked MM input disabled but max_tokens_per_mm_item (1024) is larger than max_num_batched_tokens (512)."))
         self.assertIn("tokenizer", refusal(
             "ValueError: DeepseekV4VLMultiModalProcessor requires a tokenizer and cannot be "
@@ -226,6 +246,20 @@ class DeepseekModelsTest(unittest.TestCase):
                 os.environ.pop("DS41F_SNAPSHOT")
                 self.assertIsNone(deepseek_models.find_snapshot())
 
+    def test_alloc_env_snapshot_and_restore(self):
+        saved_outer = deepseek_models._snapshot_alloc_env()
+        try:
+            os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+            os.environ["PYTORCH_ALLOC_CONF"] = "max_split_size_mb:20"
+            snap = deepseek_models._snapshot_alloc_env()
+            os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+            os.environ.pop("PYTORCH_ALLOC_CONF", None)
+            deepseek_models._restore_alloc_env(snap)
+            self.assertNotIn("PYTORCH_CUDA_ALLOC_CONF", os.environ)
+            self.assertEqual(os.environ.get("PYTORCH_ALLOC_CONF"), "max_split_size_mb:20")
+        finally:
+            deepseek_models._restore_alloc_env(saved_outer)
+
 
 class OfflineSkipTest(unittest.TestCase):
     def test_only_missing_resources_skip(self):
@@ -263,8 +297,150 @@ class RunnerReportTest(unittest.TestCase):
         summary = runner.summarize("tests/test_a.py", found["tests/test_a.py"], 1.5)
         self.assertEqual((summary["status"], summary["passed"], summary["failed"]), ("fail", 1, 1))
         self.assertEqual(summary["failures"][0]["message"], "AssertionError: no")
-        self.assertEqual(runner.summarize("tests/test_b.py", found["tests/test_b.py"], 0)["status"], "ok")
+        skipped = runner.summarize("tests/test_b.py", found["tests/test_b.py"], 0)
+        self.assertEqual(skipped["status"], "all skipped")
+        self.assertEqual(skipped["skips"], [{"id": "tests/test_b.py::test_skip", "reason": "needs 2 GPUs"}])
         self.assertEqual(found["tests/test_c.py"][0]["outcome"], "error")
+
+    def run_gate(self, files, xml, code=0, retry=False, reference=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for path in files:
+                path = path.removeprefix(runner.PKG_PREFIX)
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).touch()
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"files": files}))
+            if reference is not None:
+                prior = root / "previous.jsonl"
+                prior.write_text(json.dumps(reference) + "\n")
+                release_tests.bundle(str(manifest), "image:tag", str(root / "bundle"), "gate", str(prior))
+                manifest = root / "bundle/manifest.json"
+            report = root / "report.xml"
+            report.write_text(f"<testsuite>{xml}</testsuite>")
+            runs = [("timeout", report, 10, "")] if retry else []
+            runs.append((code, report, 1, ""))
+            output = io.StringIO()
+            with mock.patch.object(runner, "BASETEMP", str(root / "tmp")), \
+                    mock.patch.object(runner, "root_for_group", return_value=root), \
+                    mock.patch.object(runner, "pytest", side_effect=runs), contextlib.redirect_stdout(output):
+                status = runner.main(str(manifest), str(root))
+            rows = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()]
+            return status, rows, output.getvalue().splitlines()
+
+    def test_passing_file_cannot_hide_an_empty_or_skipped_file(self):
+        passed = '<testcase file="a.py" name="test_ok"/>'
+        skipped = '<testcase file="b.py" name="test_skip"><skipped message="offline"/></testcase>'
+        for extra, reason in (("", "no tests"), (skipped, "all skipped")):
+            with self.subTest(reason=reason):
+                status, rows, lines = self.run_gate(["a.py", "b.py"], passed + extra)
+                self.assertEqual(status, 1)
+                self.assertEqual(rows[1]["status"], reason)
+                self.assertIn(f"ERROR b.py - {reason}", lines)
+
+    def test_no_tests_and_empty_manifest_fail(self):
+        for files in ([], ["a.py"]):
+            with self.subTest(files=files):
+                status, _, lines = self.run_gate(files, "", code=5)
+                self.assertEqual(status, 1)
+                self.assertEqual(lines[-1], "no tests ran")
+
+    def test_retry_keeps_skip_reason_and_fails_file(self):
+        xml = '<testcase file="a.py" name="test_one"><skipped>missing module</skipped></testcase>'
+        status, rows, lines = self.run_gate(["packages/spark_ds41/a.py"], xml, retry=True)
+        self.assertEqual(status, 1)
+        self.assertIn("ERROR packages/spark_ds41/a.py - all skipped", lines)
+        self.assertEqual(rows[0]["skips"], [
+            {"id": "packages/spark_ds41/a.py::test_one", "reason": "missing module"}])
+
+    def test_reports_only_previous_passes_that_now_skip(self):
+        xml = """<testcase file="a.py" classname="a.A" name="test_x[1]"/>
+                 <testcase file="a.py" classname="a.B" name="test_x[1]"/>
+                 <testcase file="a.py" name="test_old"><skipped message="offline"/></testcase>"""
+        status, rows, _ = self.run_gate(["a.py"], xml)
+        self.assertEqual(status, 0)
+        current = xml.replace('classname="a.B" name="test_x[1]"/>',
+                              'classname="a.B" name="test_x[1]"><skipped message="no GPU"/></testcase>')
+        status, rows, lines = self.run_gate(["a.py"], current, reference=rows[0])
+        self.assertEqual(status, 0)
+        self.assertEqual(rows[0]["passed_ids"], ["a.py::A::test_x[1]"])
+        self.assertEqual(rows[0]["skipped"], 2)
+        marker = next(line for line in lines if line.startswith("RELEASE_TEST_NEW_SKIPS "))
+        self.assertEqual(json.loads(marker.removeprefix("RELEASE_TEST_NEW_SKIPS ")),
+                         [{"id": "a.py::B::test_x[1]", "reason": "no GPU"}])
+
+    @unittest.skipUnless(os.name == "posix", "lab module imports POSIX-only modules")
+    def test_suite_verdict_reads_new_skips_and_ignores_bad_marker(self):
+        from spark_ds41f import lab
+        verdict = lab.suite_verdict([
+            "RELEASE_TEST_NEW_SKIPS " + json.dumps([{"id": "a.py::B::test_x[1]", "reason": "no GPU"}]),
+            "1 passed",
+        ])
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["new_skips"], [{"id": "a.py::B::test_x[1]", "reason": "no GPU"}])
+        malformed = lab.suite_verdict(["RELEASE_TEST_NEW_SKIPS not-json", "1 passed"])
+        self.assertTrue(malformed["passed"])
+        self.assertNotIn("new_skips", malformed)
+
+    def test_windows_report_paths_use_manifest_separators(self):
+        xml = r'<testcase file="tests\test_a.py" classname="tests.test_a" name="test_ok"/>'
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "r.xml"
+            report.write_text(f"<testsuite>{xml}</testsuite>")
+            found = runner.outcomes(report)
+        self.assertEqual(list(found), ["tests/test_a.py"])
+        self.assertEqual(found["tests/test_a.py"][0]["id"], "tests/test_a.py::test_ok")
+
+    def test_inherited_tests_are_attributed_to_the_selected_file(self):
+        xml = """<testcase classname="test_selected.TestBase" name="test_inherited" file="base_mod.py"/>
+                 <testcase classname="test_selected.TestSelected" name="test_inherited" file="base_mod.py"/>"""
+        status, rows, _ = self.run_gate(["test_selected.py"], xml)
+        self.assertEqual(status, 0)
+        self.assertEqual(rows[0]["status"], "ok")
+        self.assertEqual(rows[0]["passed_ids"], [
+            "test_selected.py::TestBase::test_inherited",
+            "test_selected.py::TestSelected::test_inherited"])
+
+    def test_inherited_failure_is_attributed_to_the_selected_file(self):
+        xml = """<testcase classname="test_selected.TestBase" name="test_inherited" file="base_mod.py">
+                   <failure message="AssertionError: inherited failure">trace</failure></testcase>"""
+        status, rows, lines = self.run_gate(["test_selected.py"], xml)
+        self.assertEqual(status, 1)
+        self.assertEqual(rows[0]["status"], "fail")
+        self.assertEqual(rows[0]["failures"], [{
+            "id": "test_selected.py::TestBase::test_inherited",
+            "outcome": "failed", "message": "AssertionError: inherited failure"}])
+        self.assertIn("FAILED test_selected.py::TestBase::test_inherited - "
+                      "AssertionError: inherited failure", lines)
+
+    def test_nested_classnames_use_the_collected_module_under_a_prefix(self):
+        xml = """<testcase classname="tests.test_nested.TestOuter.TestInner"
+                   name="test_deep" file="base_mod.py"/>"""
+        status, rows, _ = self.run_gate(["packages/spark_ds41/tests/test_nested.py"], xml)
+        self.assertEqual(status, 0)
+        self.assertEqual(rows[0]["file"], "packages/spark_ds41/tests/test_nested.py")
+        self.assertEqual(rows[0]["passed_ids"], [
+            "packages/spark_ds41/tests/test_nested.py::TestOuter::TestInner::test_deep"])
+
+    def test_legacy_counts_are_not_test_ids(self):
+        with self.assertRaisesRegex(ValueError, "passed_ids"):
+            self.run_gate(["a.py"], "", reference={"file": "a.py", "passed": 1})
+
+    def test_collection_skip_keeps_reason_and_identifies_affected_reference_tests(self):
+        cases = [
+            ("could not import dependency", "could not import dependency"),
+            ('''('C:\\\\work\\\\test_module.py', 2, "Skipped: could not import 'missing_dep': No module named 'missing_dep'")''',
+             "Skipped: could not import 'missing_dep': No module named 'missing_dep'"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                xml = f"""<testcase classname="" file="a.py" name="a">
+                    <skipped message="collection skipped">{text}</skipped></testcase>"""
+                status, rows, _ = self.run_gate(["a.py"], xml, code=5)
+                self.assertEqual(status, 1)
+                self.assertEqual(rows[0]["skips"], [{"id": "a.py", "reason": expected}])
+                self.assertEqual(runner.newly_skipped(rows, ["a.py::test_x", "b.py::test_y"]), [
+                    {"id": "a.py::test_x", "reason": expected, "collection": True}])
 
 
 if __name__ == "__main__":

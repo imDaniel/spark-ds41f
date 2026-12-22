@@ -31,7 +31,7 @@ import tilelang.language as T
 import torch
 
 from vllm.distributed.device_communicators.pynccl import ring4_relay
-from spark_ds41.tilelang import prepare
+from spark_ds41.tilelang import pdl, prepare
 
 _VEC = 8  # BF16 per thread: one 16-byte access
 MAX_RANK_ORDER_WORLD = 8
@@ -64,6 +64,7 @@ def rank_order_sum_kernel(world: int, threads: int = 256):
     @T.macro
     def sum_rows(sources, out):
         with T.Kernel(T.ceildiv(m, threads), threads=threads) as bx:
+            pdl.chain()
             row = bx * threads + T.get_thread_binding()
             xs = T.alloc_local((_VEC,), T.bfloat16)
             total = T.alloc_local((_VEC,), T.float32)
@@ -205,6 +206,7 @@ def rank_order_strided_kernel(
     @T.macro
     def sum_elements(sources, output):
         with T.Kernel(T.ceildiv(count, 256), threads=256) as block:
+            pdl.chain()
             logical = T.cast(block, T.int64) * 256 + T.get_thread_binding()
             if logical < count:
                 remaining = T.alloc_var(T.int64, init=T.cast(logical, T.int64))
@@ -410,6 +412,7 @@ def rank_rows_kernel():
             bx,
         ):
             T.import_source(_RANK_ROWS_HEADER)
+            pdl.chain()
             p = bx * threads + T.get_thread_binding()
             if p < world * packs:
                 T.call_extern(
@@ -456,6 +459,7 @@ def rank_rows_bytes_kernel(unit: int = 1):
     ):
         with T.Kernel(T.ceildiv(output_units, 256), threads=256) as block:
             T.import_source(_TAIL_DIV)
+            pdl.chain()
             index = block * 256 + T.get_thread_binding()
             if index < output_units:
                 n = T.cast(index, T.uint32)
@@ -621,6 +625,73 @@ def rank_order_sum(
     return out
 
 
+_RING4_RELAY_CACHE: dict[tuple, torch.Tensor] = {}
+
+
+def _ring4_relay_buf(template: torch.Tensor, tag: int) -> torch.Tensor:
+    """Per-(device, stream, tag) reusable CUDA relay buffer for ring4_relay."""
+    if not template.is_cuda:
+        return torch.empty_like(template)
+    nbytes = template.numel() * template.element_size()
+    stream_id = torch.cuda.current_stream(template.device).cuda_stream
+    key = (template.device, stream_id, tag)
+    buf = _RING4_RELAY_CACHE.get(key)
+    if buf is None or buf.numel() < nbytes:
+        buf = torch.empty(max(nbytes, 1), dtype=torch.uint8, device=template.device)
+        _RING4_RELAY_CACHE[key] = buf
+    return buf[:nbytes].view(template.dtype).view(template.shape)
+
+
+def exchange_many_into_ring4(
+    comm,
+    pairs,
+    rank: int,
+    world: int,
+    *,
+    phase1_event: torch.cuda.Event | None = None,
+    stream: torch.cuda.Stream | None = None,
+) -> None:
+    """Grouped 2-phase ring4_relay for one or more (chunks, parts) pairs.
+
+    Phase 1 delivers parts[prv] and parts[nxt] plus relay halves; if phase1_event
+    is provided, it is recorded on ``stream`` right after Phase 1 so the caller
+    can consume parts[nxt]/parts[prv] while Phase 2 relays parts[opp].
+    """
+    assert world == 4
+    nxt, prv, opp = (rank + 1) % 4, (rank + 3) % 4, (rank + 2) % 4
+    staged = []
+    for idx, (chunks, parts) in enumerate(pairs):
+        half = -(-chunks.shape[1] // 2)
+        opp_a = chunks[opp, :half]
+        opp_b = chunks[opp, half:]
+        relay_a = _ring4_relay_buf(opp_a, idx * 2)
+        relay_b = _ring4_relay_buf(opp_b, idx * 2 + 1)
+        staged.append((chunks, parts, opp_a, opp_b, relay_a, relay_b, half))
+    comm.group_start()
+    for chunks, parts, opp_a, opp_b, relay_a, relay_b, _half in staged:
+        _send(comm, chunks[nxt], nxt)
+        _send(comm, opp_a, nxt)
+        _send(comm, chunks[prv], prv)
+        _send(comm, opp_b, prv)
+        _recv(comm, parts[prv], prv)
+        _recv(comm, relay_a, prv)
+        _recv(comm, parts[nxt], nxt)
+        _recv(comm, relay_b, nxt)
+    comm.group_end()
+    if phase1_event is not None:
+        if stream is not None:
+            phase1_event.record(stream)
+        else:
+            phase1_event.record()
+    comm.group_start()
+    for _chunks, parts, _opp_a, _opp_b, relay_a, relay_b, half in staged:
+        _send(comm, relay_a, nxt)
+        _send(comm, relay_b, prv)
+        _recv(comm, parts[opp][:half], prv)
+        _recv(comm, parts[opp][half:], nxt)
+    comm.group_end()
+
+
 def exchange_into(
     comm, chunks: torch.Tensor, parts: torch.Tensor, rank: int, world: int
 ) -> None:
@@ -676,18 +747,39 @@ def exchange_rank_order(
 @dataclass(frozen=True)
 class RankOrderParts:
     """This rank's rows of a sum over ranks, not yet added: ``packed[r]`` is rank
-    ``r``'s partial, ``(world, L, ...)`` contiguous. A consumer that reads every
-    part can add them itself (TileLang mHC's ``post_pre``); ``sum()`` gives the
+    ``r``'s partial, ``(world, L, ...)`` contiguous, or ``(bands, world, L, band_H)``
+    when column-banded across ``bands`` bands. A consumer that reads every part
+    can add them itself (TileLang mHC's ``post_pre``); ``sum()`` gives the
     rank-order reduce-scatter's result, the same bits."""
 
     packed: torch.Tensor
+    addend: torch.Tensor | None = None
+    ready_bands: int = 0
+    finish_tail: object | None = None
+
+    def finish(self) -> None:
+        """Await any deferred tail band exchange before reading the full tensor."""
+        if self.finish_tail is not None:
+            self.finish_tail()
+
+    @property
+    def bands(self) -> int:
+        return int(self.packed.shape[0]) if self.packed.ndim == 4 else 1
 
     @property
     def world(self) -> int:
-        return int(self.packed.shape[0])
+        return (
+            int(self.packed.shape[1])
+            if self.packed.ndim == 4
+            else int(self.packed.shape[0])
+        )
 
     @property
     def shape(self) -> torch.Size:
+        if self.packed.ndim == 4:
+            return torch.Size(
+                (self.packed.shape[2], self.packed.shape[0] * self.packed.shape[3])
+            )
         return self.packed.shape[1:]
 
     @property
@@ -699,7 +791,28 @@ class RankOrderParts:
         return self.packed.dtype
 
     def sum(self, out: torch.Tensor | None = None) -> torch.Tensor:
-        return rank_order_sum(list(self.packed.unbind(0)), out)
+        self.finish()
+        if self.packed.ndim == 4:
+            bands, world, rows, band_h = self.packed.shape
+            reduced_bands = rank_order_sum([self.packed[:, r] for r in range(world)])
+            reduced = (
+                reduced_bands.permute(1, 0, 2)
+                .reshape(rows, bands * band_h)
+                .contiguous()
+            )
+            if self.addend is not None:
+                reduced = reduced + self.addend
+            if out is not None and out.data_ptr() != reduced.data_ptr():
+                out.copy_(reduced)
+                return out
+            return reduced
+        reduced = rank_order_sum(list(self.packed.unbind(0)), out)
+        if self.addend is not None:
+            reduced = reduced + self.addend
+            if out is not None and out.data_ptr() != reduced.data_ptr():
+                out.copy_(reduced)
+                return out
+        return reduced
 
 
 def reduce_scatter_rank_order(

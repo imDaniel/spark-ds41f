@@ -255,18 +255,21 @@ def test_structural_dsml_active_by_default() -> None:
 
 @pytest.mark.parametrize("case_name", sorted(CASES))
 def test_structural_closer_matrix_case(tokenizer, case_name: str) -> None:
+    from vllm.exceptions import GenerationError
+
     text = CASES[case_name]
     ns = _run_nonstream(tokenizer, text)
     for chunk in (1, 3, 7, 10**6):
+        if case_name in TRUNCATION:
+            with pytest.raises(GenerationError, match="incomplete DSML parameter"):
+                _run_stream(tokenizer, text, chunk)
+            continue
         st = _run_stream(tokenizer, text, chunk)
         for call in st["calls"]:
-            if case_name in TRUNCATION:
-                continue
             assert call["json_ok"], f"G1 {case_name} chunk={chunk}: {call['args']!r}"
-        if case_name not in TRUNCATION:
-            assert _calls_of(st) == _calls_of(ns), (
-                f"G2 {case_name} chunk={chunk}: stream {_calls_of(st)} != nonstream {_calls_of(ns)}"
-            )
+        assert _calls_of(st) == _calls_of(ns), (
+            f"G2 {case_name} chunk={chunk}: stream {_calls_of(st)} != nonstream {_calls_of(ns)}"
+        )
     if case_name in FIXED:
         assert _calls_of(ns) == FIXED[case_name]
     if case_name in ("N_omit_param_close_then_invoke_end", "N2_omit_param_close_then_invoke_end_eos"):
@@ -377,6 +380,7 @@ def test_kill_switch_restores_previous_parser_and_fails_fixed(
 import json, sys
 sys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})
 import tests.conftest  # noqa: F401
+from vllm.exceptions import GenerationError
 from vllm.tokenizers import get_tokenizer
 from tests.parser.test_deepseek_v41_structural_closers import (
     CASES, UNCHANGED, FIXED, _run_nonstream, _run_stream, _calls_of,
@@ -384,10 +388,15 @@ from tests.parser.test_deepseek_v41_structural_closers import (
 tok = get_tokenizer({tokenizer_path!r}, tokenizer_mode="deepseek_v41")
 out = {{}}
 for k in sorted(UNCHANGED | set(FIXED)):
-    out[k] = {{
-        "ns": _run_nonstream(tok, CASES[k]),
-        "s1": _run_stream(tok, CASES[k], 1),
-    }}
+    ns = _run_nonstream(tok, CASES[k])
+    if k in FIXED:
+        try:
+            s1 = _run_stream(tok, CASES[k], 1)
+        except GenerationError as exc:
+            s1 = {{"generation_error": str(exc)}}
+    else:
+        s1 = _run_stream(tok, CASES[k], 1)
+    out[k] = {{"ns": ns, "s1": s1}}
 print(json.dumps(out))
 """
     env = dict(os.environ, VLLM_DSV41_STRUCTURAL_DSML="0")
@@ -398,10 +407,16 @@ print(json.dumps(out))
         capture_output=True,
         text=True,
     )
+    from vllm.exceptions import GenerationError
+
     kill = json.loads(proc.stdout)
     for k in UNCHANGED:
         assert kill[k]["ns"] == _run_nonstream(tokenizer, CASES[k])
-        assert kill[k]["s1"] == _run_stream(tokenizer, CASES[k], 1)
+        if k in TRUNCATION:
+            with pytest.raises(GenerationError, match="incomplete DSML parameter"):
+                _run_stream(tokenizer, CASES[k], 1)
+        else:
+            assert kill[k]["s1"] == _run_stream(tokenizer, CASES[k], 1)
     for k, expected in FIXED.items():
         assert _calls_of(kill[k]["ns"]) != expected, f"instrument check failed on {k}"
 

@@ -10,7 +10,7 @@ import source_labels
 
 # Review both values with the new upstream release and its lock before deployment.
 CURRENT_MODEL = "v41-flash-1214"
-CURRENT_RELEASE = "2026-12-14-spark-ds41f-1214"
+CURRENT_RELEASE = "2026-12-21-spark-ds41f-1221"
 RETIRED_RELEASE = re.compile(r"(?<![A-Za-z0-9])1126(?![A-Za-z0-9])", re.IGNORECASE)
 
 

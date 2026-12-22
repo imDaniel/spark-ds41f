@@ -128,6 +128,12 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
             )
             self.vision = vit(config, use_data_parallel=self.use_data_parallel)
             self.aligner = aligner(config, use_data_parallel=self.use_data_parallel)
+            from spark_ds41.cluster_features import get_expert_offload_config
+
+            if get_expert_offload_config(vllm_config).enabled:
+                for _vis_mod in (self.vision, self.aligner):
+                    for _vis_param in _vis_mod.parameters():
+                        _vis_param._direct_offload_arena = True
             self.image_start = nn.Parameter(
                 torch.empty(config.hidden_size, dtype=torch.float32)
             )
@@ -179,17 +185,22 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
             patches = patches.to(self.aligner.w1.weight.dtype)
         vit_grid = image_input.vit_grid.tolist()
 
+        import contextlib
+
+        offloader = getattr(self, "_vision_offload", None)
+        ctx = offloader.materialize() if offloader is not None else contextlib.nullcontext()
         image_embeds_list: list[torch.Tensor]
-        if self.use_data_parallel and get_tensor_model_parallel_world_size() > 1:
-            # Data-parallel ViT: shard images across TP ranks and all-gather
-            # the per-image embeddings (weights are replicated on every rank).
-            image_embeds_list = self._run_dp_sharded_vision_tower(
-                self.vision, self.aligner, patches, vit_grid
-            )
-        else:
-            image_embeds_list = self._encode_images(
-                self.vision, self.aligner, patches, vit_grid
-            )
+        with ctx:
+            if self.use_data_parallel and get_tensor_model_parallel_world_size() > 1:
+                # Data-parallel ViT: shard images across TP ranks and all-gather
+                # the per-image embeddings (weights are replicated on every rank).
+                image_embeds_list = self._run_dp_sharded_vision_tower(
+                    self.vision, self.aligner, patches, vit_grid
+                )
+            else:
+                image_embeds_list = self._encode_images(
+                    self.vision, self.aligner, patches, vit_grid
+                )
 
         embeds: list[torch.Tensor] = []
         span_offset = 0
@@ -204,6 +215,12 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
                 )
             )
             span_offset += span_len
+        if patches.is_cuda and not torch.cuda.is_current_stream_capturing():
+            # Drain vision-encoder work on the stream before GPUModelRunner calls
+            # model_state.prepare_inputs() and queues Disk Engram's step() clock
+            # (#1419: 20+-image turns exceed Engram's 60 s ids_timeout_s if queued
+            # ahead of uncompleted ViT GPU work). Zero cost on text-only steps.
+            torch.cuda.current_stream(patches.device).synchronize()
         return tuple(embeds)
 
     # The span's delimiter rows, in the order _build_image_span indexes them.
@@ -258,9 +275,102 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
         by CED's TileLang row copy, a span at a time. The mask is host data (the
         runner's pinned mask), so the slots are found without a device sync
         (torch's index_put of the flattened spans before)."""
+        lm = self.get_language_model()
+        text_only_step = (
+            (multimodal_embeddings is None or len(multimodal_embeddings) == 0)
+            and (
+                is_multimodal is None
+                or (not is_multimodal.is_cuda and not bool(is_multimodal.any()))
+            )
+        )
+
+        def _embed_text(text_ids: torch.Tensor) -> torch.Tensor:
+            if (
+                text_only_step
+                and text_ids.ndim == 1
+                and text_ids.is_cuda
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                inner = getattr(lm, "model", None)
+                embed_mod = getattr(inner, "embed_tokens", None)
+                sp_min = int(getattr(inner, "prefill_sp_min_rows", 0))
+                rows = int(text_ids.shape[0])
+                from vllm.distributed import (
+                    get_pp_group,
+                    get_tensor_model_parallel_rank,
+                    get_tensor_model_parallel_world_size,
+                )
+
+                tp_world = int(get_tensor_model_parallel_world_size())
+                tp_size = int(getattr(embed_mod, "tp_size", 1))
+                can_sp = (
+                    bool(inner.will_use_sp_prefill(rows))
+                    if callable(getattr(inner, "will_use_sp_prefill", None))
+                    else (
+                        tp_world > 1
+                        and sp_min > 0
+                        and rows >= sp_min
+                        and getattr(inner, "start_layer", 0) == 0
+                        and get_pp_group().is_first_rank
+                    )
+                )
+                if embed_mod is not None and can_sp:
+                    padded = -(-rows // tp_world) * tp_world
+                    local = padded // tp_world
+                    rank = int(get_tensor_model_parallel_rank())
+                    start = rank * local
+                    real = max(0, min(local, rows - start))
+                    if tp_size == 1:
+                        # Replicated embed_tokens: compute only this rank's
+                        # local SP slice (zero RoCE traffic, 0-ULP bit-exact).
+                        hidden_dim = int(
+                            getattr(
+                                embed_mod,
+                                "packed_bf16_in_features",
+                                embed_mod.weight.shape[1],
+                            )
+                        )
+                        dtype = (
+                            torch.bfloat16
+                            if hasattr(embed_mod, "packed_bf16_exponent_base")
+                            else embed_mod.weight.dtype
+                        )
+                        buf = torch.empty(
+                            (rows, hidden_dim),
+                            dtype=dtype,
+                            device=text_ids.device,
+                        )
+                        if real > 0:
+                            buf[start : start + real].copy_(
+                                embed_mod(text_ids[start : start + real])
+                            )
+                        return buf
+                    if callable(getattr(embed_mod, "forward_reduce_scatter", None)):
+                        # Text-only SP prefill immediately slices inputs_embeds
+                        # to this rank's local quarter: reduce-scatter directly
+                        # and skip the wasted full-sequence AllGather.
+                        from spark_ds41.model import sp_prefill
+
+                        local_emb = sp_prefill.reduce_scatter_embedding(
+                            embed_mod, text_ids, padded
+                        )
+                        if local_emb is None:
+                            local_emb = embed_mod.forward_reduce_scatter(
+                                text_ids, padded
+                            )
+                        buf = torch.empty(
+                            (rows, local_emb.shape[-1]),
+                            dtype=local_emb.dtype,
+                            device=local_emb.device,
+                        )
+                        if real > 0:
+                            buf[start : start + real].copy_(local_emb[:real])
+                        return buf
+            return lm.embed_input_ids(text_ids)
+
         inputs_embeds = self._embed_text_input_ids(
             input_ids,
-            self.get_language_model().embed_input_ids,
+            _embed_text,
             is_multimodal=is_multimodal,
         )
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
@@ -319,10 +429,34 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
         """The attention-sink detector's residual column per stream."""
         return self.language_model.get_sink_residual_columns()
 
+    def get_sink_bos_hidden(self) -> torch.Tensor | None:
+        """Unit-normalized post-final-RMSNorm position-0 BOS vector."""
+        get_bos = getattr(self.language_model, "get_sink_bos_hidden", None)
+        return get_bos() if callable(get_bos) else None
+
     def get_graph_output_buffers(
         self,
     ) -> tuple[torch.Tensor, list[torch.Tensor]] | None:
         return self.language_model.get_graph_output_buffers()
+
+    def set_prefill_layer_segment(
+        self,
+        req_id: str | None,
+        segment: tuple[int, int] | None,
+        *,
+        is_final: bool = True,
+    ) -> None:
+        self.language_model.set_prefill_layer_segment(
+            req_id, segment, is_final=is_final
+        )
+
+    def clear_paused_prefill(
+        self, req_ids: Iterable[str] | None = None
+    ) -> bool:
+        return self.language_model.clear_paused_prefill(req_ids)
+
+    def has_paused_prefill(self) -> bool:
+        return self.language_model.has_paused_prefill()
 
     @staticmethod
     def get_model_state_cls():
@@ -392,3 +526,36 @@ class DeepseekV41ForCausalLM(UpstreamDeepseekV41ForCausalLM):
                 for name in ("image_start", "image_end", "image_newline")
             ]
         )
+        self._maybe_offload_vision_tower()
+
+    def _maybe_offload_vision_tower(self) -> None:
+        from pathlib import Path
+        from vllm.distributed import get_tensor_model_parallel_rank
+        from spark_ds41.cluster_features import get_expert_offload_config
+        from spark_ds41.expert_slots.cache import GlobalExpertSlotPool
+        from spark_ds41.expert_slots.vision_offload import VisionTowerOffloader
+
+        pool = GlobalExpertSlotPool.get_active_pool()
+        eo = get_expert_offload_config()
+        if pool is None and not eo.enabled:
+            return
+        tp_size = get_tensor_model_parallel_world_size()
+        tp_rank = get_tensor_model_parallel_rank() if tp_size > 1 else 0
+        if pool is not None and getattr(pool, "cache_dir", None) is not None:
+            cache_dir = Path(pool.cache_dir)
+            ckpt_key = f"{getattr(pool, 'model_tag', '')}:{getattr(pool, 'revision', '')}"
+        elif eo.cache_dir:
+            cache_dir = Path(eo.cache_dir)
+            ckpt_key = str(getattr(self.config, "_name_or_path", ""))
+        else:
+            return
+        offloader = VisionTowerOffloader(
+            self.vision,
+            self.aligner,
+            cache_dir=cache_dir,
+            tp_size=tp_size,
+            tp_rank=tp_rank,
+            checkpoint_key=ckpt_key,
+        )
+        offloader.offload_to_disk()
+        self._vision_offload = offloader

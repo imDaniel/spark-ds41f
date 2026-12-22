@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -33,7 +34,17 @@ def main(tuned, manifest, *, prefill=False):
 
 def check_sources(tuned, manifest, inputs, vllm, package):
     """Classify the same test set for a full build or a verified CPU export."""
-    config = release.load_config(ROOT / "config/release-tests.json")
+    base_tag = inputs.get("spark_ds41", {}).get("base_tag")
+    if base_tag:
+        raw = subprocess.check_output(
+            ["git", "show", f"{base_tag}:config/release-tests.json"], cwd=ROOT
+        )
+        with tempfile.TemporaryDirectory() as cfg_tmp:
+            cfg_path = Path(cfg_tmp) / "release-tests.json"
+            cfg_path.write_bytes(raw)
+            config = release.load_config(cfg_path)
+    else:
+        config = release.load_config(ROOT / "config/release-tests.json")
     downstream = json.loads((EXPERIMENT / "release-tests.json").read_text())
     for path, reason in downstream["retired"].items():
         relative = Path(path).relative_to("packages/spark_ds41/tests")

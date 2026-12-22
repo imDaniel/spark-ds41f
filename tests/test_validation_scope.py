@@ -24,7 +24,7 @@ class ScopeTest(unittest.TestCase):
     def test_live(self):
         for name in (
             "upstreams.lock.json", "bin/spark", "spark_ds41f/build.py", "docker/Dockerfile",
-            "config/attention-1214.json", "config/release-tests.json",
+            "config/attention-1214.json", "config/attention-1221.json", "config/release-tests.json",
             "packages/spark_ds41/spark_ds41/model/model.py",
             "experiments/2026-12-18-1214-attention/spark_ds41/tuned-series",
             "experiments/2026-12-18-1214-attention/spark_ds41/prefill/series",
@@ -32,11 +32,14 @@ class ScopeTest(unittest.TestCase):
             "experiments/2026-12-19-1214-image/cluster.json",
             "experiments/2026-12-19-1214-image/upstreams.lock.json",
             "experiments/2026-12-19-1214-image/source.json",
+            "experiments/2026-12-22-1221-attention/cluster.json",
+            "experiments/2026-12-22-1221-attention/upstreams.lock.json",
+            "experiments/2026-12-22-1221-attention/source.json",
             "experiments/2026-12-19-group-teardown/vllm/verify.py",
             "experiments/2026-12-19-muse-callbacks/render.py",
             "experiments/2026-12-19-muse-callbacks/vllm/0500-muse-token-spans.patch",
             "experiments/2026-10-03-balanced-policy/adaptive.json",
-            "patches/vllm/series", "tests/test_attention_1214_ci.py",
+            "patches/vllm/series", "tests/test_attention_1214_ci.py", "tests/test_attention_1221.py",
             "scripts/check_attention_1214.py", ".github/workflows/validate.yml",
         ):
             with self.subTest(name=name):

@@ -20,7 +20,8 @@ takes precedence over the inherited contribution-flow guidance below and in
 
 Continue development on the original project's evolving codebase. Read the
 current baseline from `config/cluster.json` and `upstreams.lock.json`. The
-1214 Attention port uses the separate `config/attention-1214.json` profile.
+1221 Attention port uses the separate `config/attention-1221.json` profile
+(retaining `config/attention-1214.json` for historical reference).
 Pin exact revisions per experiment. Select and validate a new baseline when
 integrating upstream updates and preserve earlier experiment records.
 

@@ -57,7 +57,7 @@ static void system_error(failure_t *failure, const char *operation) {
 #include "_row_plan.h"
 
 #define READER_CAPSULE "vllm.engram_rows.reader"
-#define ABI_VERSION 5
+#define ABI_VERSION 7
 
 /* Control block: 32-bit words in mapped host memory, one 64-byte line per writer. */
 #define CTRL_IDS_SEQ 0      /* the GPU stream: the step whose row IDs are on the host */
@@ -130,8 +130,9 @@ typedef struct {
     uint64_t step_plan_ns; /* debug (timeline): the served step's planning time, worker only */
     /* Serving: started (sources fixed) and closing are set once; pending (steps
      * queued or being read) is guarded by the queue's mutex, the rest by mutex. */
-    bool started, closing;
+    bool started, closing, counted_active;
     unsigned pending;
+    uint32_t timeout_pause_depth; /* atomic: > 0 suspends wait_for_gpu's timeout clock */
     pthread_mutex_t mutex;
     uint64_t ids_timeout_ns, delay_ns;
     failure_t failure; /* the first failure; no step is read after it */
@@ -275,42 +276,454 @@ static unsigned ple_prepare_wave(reader_t *reader, unsigned free_count, size_t *
     return prepared;
 }
 
-static void ple_uring_run(reader_t *reader) {
+/* Batched single-ring execution on the reader's primary ring (used for decode
+ * and small steps < PLE_PAR_MIN_JOBS, or as fallback if helper rings fail). */
+static void ple_uring_run_single(reader_t *reader) {
     unsigned outstanding = 0;
     size_t next = 0;
+    const unsigned batch_wait = reader->plan.job_count >= 64 ? 32u : 1u;
     for (unsigned i = 0; i < reader->slots_count; i++) reader->free_slots[i] = i;
-    ple_flush(reader, ple_prepare_wave(reader, reader->slots_count, &next), &outstanding);
-    while (outstanding) {
-        struct io_uring_cqe *cqe = NULL;
-        /* wait/peek do not submit pending SQEs when draining a failed submit. */
-        int result = io_uring_wait_cqe(&reader->ring, &cqe);
-        if (result < 0) {
-            if (result != -EINTR && result != -EAGAIN) {
-                ple_error(reader, "io_uring completion wait", -result);
-                reader->poisoned = true;
+    unsigned prepared = ple_prepare_wave(reader, reader->slots_count, &next);
+    while (outstanding + prepared > 0) {
+        if (reader->poisoned || reader->plan.failure.message[0]) {
+            /* Do not submit new SQEs after an error; drain remaining outstanding CQEs. */
+            prepared = 0;
+            if (!outstanding) break;
+            struct io_uring_cqe *cqe = NULL;
+            int r = io_uring_wait_cqe(&reader->ring, &cqe);
+            if (r < 0) {
+                if (r != -EINTR && r != -EAGAIN) {
+                    ple_error(reader, "io_uring completion wait", -r);
+                    reader->poisoned = true;
+                }
+                continue;
             }
-            continue;
+        } else {
+            unsigned inflight = outstanding + prepared;
+            unsigned wait_n = batch_wait < inflight ? batch_wait : inflight;
+            if (wait_n < 1u) wait_n = 1u;
+            if (prepared > 0 || wait_n > 1u) {
+                reader->plan.submit_calls++;
+                int r = io_uring_submit_and_wait(&reader->ring, wait_n);
+                if (r < 0) {
+                    if (r == -EINTR || r == -EAGAIN) continue;
+                    ple_error(reader, "io_uring submit", -r);
+                    reader->poisoned = true;
+                    prepared = 0;
+                    continue;
+                }
+                outstanding += (unsigned)r;
+                if ((unsigned)r <= prepared) prepared -= (unsigned)r;
+                else prepared = 0;
+                /* If short submit left SQEs pending, flush them before waiting again. */
+                if (prepared > 0) {
+                    ple_flush(reader, prepared, &outstanding);
+                    prepared = 0;
+                }
+            } else {
+                struct io_uring_cqe *cqe = NULL;
+                int r = io_uring_wait_cqe(&reader->ring, &cqe);
+                if (r < 0) {
+                    if (r != -EINTR && r != -EAGAIN) {
+                        ple_error(reader, "io_uring completion wait", -r);
+                        reader->poisoned = true;
+                    }
+                    continue;
+                }
+            }
         }
         unsigned seen = 0, free_count = 0, continued = 0, head;
+        struct io_uring_cqe *cqe = NULL;
         io_uring_for_each_cqe(&reader->ring, head, cqe) {
             unsigned slot = (unsigned)io_uring_cqe_get_data64(cqe);
             int status = cqe->res;
             seen++;
-            outstanding--;
-            if (ple_complete(reader, slot, status, &continued)) reader->free_slots[free_count++] = slot;
+            if (outstanding) outstanding--;
+            if (ple_complete(reader, slot, status, &continued))
+                reader->free_slots[free_count++] = slot;
             if (!outstanding) break;
         }
         io_uring_cq_advance(&reader->ring, seen);
-        /* Do not prepare refill SQEs until every collected completion has been
-         * checked. An I/O error therefore leaves no speculative refill entries. */
-        unsigned prepared = continued;
-        if (!reader->plan.failure.message[0] && !reader->poisoned && next < reader->plan.job_count)
+        prepared += continued;
+        if (!reader->plan.failure.message[0] && !reader->poisoned &&
+            next < reader->plan.job_count) {
             prepared += ple_prepare_wave(reader, free_count, &next);
-        ple_flush(reader, prepared, &outstanding);
+        }
     }
     if (reader->poisoned) {
         io_uring_queue_exit(&reader->ring);
         reader->ring_ready = false;
+    }
+}
+
+/* --- Parallel multi-ring io_uring pool for multi-stream decode & prefill ------
+ * On Gen5 x4 NVMe, one CPU core saturates around ~660-770K random 4 KiB IOPS
+ * (130-150 ms per 16K cold prefill layer), whereas 4 threads with per-thread
+ * SINGLE_ISSUER|DEFER_TASKRUN rings reach ~1.5M IOPS (~65 ms/layer, 2.3x).
+ * Initialized lazily on the first step with >= PLE_PAR_MIN_JOBS so c1 decode
+ * and tiny unit tests spawn zero extra threads and allocate zero buffers. */
+#define PLE_PAR_LANES 4u
+#define PLE_PAR_HELPERS (PLE_PAR_LANES - 1u)
+#define PLE_PAR_QD 256u
+#define PLE_PAR_MIN_JOBS 64u
+
+typedef struct {
+    struct io_uring ring;
+    bool ring_ready;
+    bool failed_init;
+    char *buffers;
+    slot_t slots[PLE_PAR_QD];
+    struct iovec iovecs[PLE_PAR_QD];
+    unsigned free_slots[PLE_PAR_QD];
+    /* Per-step slice state (written by coordinator before wakeup, read by lane). */
+    reader_t *reader;
+    size_t job_begin;
+    size_t job_end;
+    /* Per-step thread-local results (merged after barrier). */
+    uint64_t read_calls;
+    uint64_t read_bytes;
+    uint64_t submit_calls;
+    bool has_staged_misses;
+    failure_t failure;
+} ple_lane_t;
+
+static struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t start_cv;
+    pthread_cond_t done_cv;
+    bool initialized;
+    bool usable;
+    uint64_t generation;
+    unsigned active_helpers;
+    unsigned done_helpers;
+    ple_lane_t lanes[PLE_PAR_LANES]; /* 0 = worker thread, 1..3 = helper threads */
+    pthread_t helper_threads[PLE_PAR_HELPERS];
+} ple_par = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+
+static void pin_worker_to_max_l2_cpus(void);
+
+static bool ple_lane_init(ple_lane_t *lane) {
+    if (lane->ring_ready) return true;
+    if (lane->failed_init) return false;
+    if (posix_memalign((void **)&lane->buffers, PLE_BLOCK,
+                       (size_t)PLE_PAR_QD * PLE_READ_MAX) != 0) {
+        lane->failed_init = true;
+        return false;
+    }
+    for (unsigned i = 0; i < PLE_PAR_QD; i++) {
+        lane->slots[i].buffer = lane->buffers + (size_t)i * PLE_READ_MAX;
+        lane->iovecs[i].iov_base = lane->slots[i].buffer;
+        lane->iovecs[i].iov_len = PLE_READ_MAX;
+    }
+    static const unsigned flag_candidates[] = {
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN,
+#endif
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_COOP_TASKRUN)
+        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN,
+#endif
+        0u,
+    };
+    int err = -EINVAL;
+    for (size_t fi = 0; fi < sizeof(flag_candidates) / sizeof(flag_candidates[0]); fi++) {
+        struct io_uring_params params;
+        memset(&params, 0, sizeof(params));
+        params.flags = flag_candidates[fi];
+        err = io_uring_queue_init_params(PLE_PAR_QD, &lane->ring, &params);
+        if (err == 0) break;
+    }
+    if (err < 0) {
+        free(lane->buffers);
+        lane->buffers = NULL;
+        lane->failed_init = true;
+        return false;
+    }
+    if (io_uring_register_buffers(&lane->ring, lane->iovecs, PLE_PAR_QD) < 0) {
+        io_uring_queue_exit(&lane->ring);
+        free(lane->buffers);
+        lane->buffers = NULL;
+        lane->failed_init = true;
+        return false;
+    }
+    lane->ring_ready = true;
+    return true;
+}
+
+static bool ple_lane_prep(ple_lane_t *lane, unsigned slot, bool fixed_files) {
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&lane->ring);
+    if (!sqe) {
+        if (!lane->failure.message[0])
+            snprintf(lane->failure.message, sizeof(lane->failure.message),
+                     "io_uring SQ capacity: %s", strerror(ENOSPC));
+        return false;
+    }
+    slot_t *s = &lane->slots[slot];
+    ple_job_t *job = &lane->reader->plan.jobs[s->job];
+    int fd_or_idx = fixed_files ? (int)job->file : lane->reader->plan.files[job->file].fd;
+    io_uring_prep_read_fixed(sqe, fd_or_idx, s->buffer + s->done,
+                             job->length - s->done, job->offset + s->done, (int)slot);
+    if (fixed_files) sqe->flags |= IOSQE_FIXED_FILE;
+    io_uring_sqe_set_data64(sqe, slot);
+    return true;
+}
+
+static void ple_lane_stash_job(ple_lane_t *lane, size_t index) {
+    ple_plan_t *plan = &lane->reader->plan;
+    ple_job_t *job = &plan->jobs[index];
+    const char *buffer = job->saved_buffer;
+    if (!buffer) return;
+    if (!plan->packed) {
+        for (size_t i = job->begin; i < job->end; i++) {
+            ple_fragment_t *fragment = &plan->fragments[i];
+            uint32_t m = fragment->miss_idx;
+            if (m == PLE_NO_MISS) continue;
+            char *dst = (fragment->scale
+                             ? plan->miss_scales + (size_t)m * 8u
+                             : plan->miss_weights + (size_t)m * 256u) +
+                        fragment->in_row;
+            memcpy(dst, buffer + (fragment->offset - job->offset), fragment->length);
+            lane->has_staged_misses = true;
+        }
+    } else {
+        for (size_t i = job->begin; i < job->end; i++) {
+            ple_fragment_t *fragment = &plan->fragments[i];
+            uint32_t m = fragment->miss_idx;
+            if (m == PLE_NO_MISS) continue;
+            const char *src = buffer + (fragment->offset - job->offset);
+            ple_scatter_packed_row_part(fragment->in_row, fragment->length, src,
+                                        plan->miss_weights + (size_t)m * 256u,
+                                        plan->miss_scales + (size_t)m * 8u);
+            lane->has_staged_misses = true;
+        }
+    }
+    job->saved_buffer = NULL;
+}
+
+static void ple_lane_run(ple_lane_t *lane) {
+    reader_t *reader = lane->reader;
+    lane->read_calls = 0;
+    lane->read_bytes = 0;
+    lane->submit_calls = 0;
+    lane->has_staged_misses = false;
+    lane->failure.message[0] = 0;
+    if (lane->job_begin >= lane->job_end) return;
+    if (!ple_lane_init(lane)) {
+        snprintf(lane->failure.message, sizeof(lane->failure.message),
+                 "parallel Engram io_uring lane initialization failed");
+        return;
+    }
+
+    /* Register reader fds only on large prefill bursts (>= 512 jobs/lane) so
+     * multi-stream decode bursts avoid per-step io_uring_unregister_files RCU
+     * synchronization while reader close never observes lingering helper refs. */
+    bool fixed_files = false;
+    int stack_fds[64];
+    int *fds = stack_fds;
+    size_t nf = reader->plan.file_count;
+    if (nf > 0 && (lane->job_end - lane->job_begin) >= 512u) {
+        if (nf > 64) fds = malloc(nf * sizeof(int));
+        if (fds) {
+            for (size_t i = 0; i < nf; i++) fds[i] = reader->plan.files[i].fd;
+            if (io_uring_register_files(&lane->ring, fds, (unsigned)nf) == 0) {
+                fixed_files = true;
+            }
+            if (fds != stack_fds) free(fds);
+        }
+    }
+
+    const bool can_stash = reader->plan.miss_count > 0 && !reader->plan.miss_src_weights;
+    size_t next = lane->job_begin;
+    const size_t end = lane->job_end;
+    unsigned outstanding = 0;
+    unsigned prepared = 0;
+    for (unsigned i = 0; i < PLE_PAR_QD; i++) lane->free_slots[i] = i;
+
+    size_t rem = end - next;
+    unsigned init_n = rem < PLE_PAR_QD ? (unsigned)rem : PLE_PAR_QD;
+    for (unsigned i = 0; i < init_n; i++) {
+        unsigned slot = lane->free_slots[i];
+        lane->slots[slot].job = next++;
+        lane->slots[slot].done = 0;
+        if (!ple_lane_prep(lane, slot, fixed_files)) break;
+        prepared++;
+    }
+
+    while (outstanding + prepared > 0) {
+        if (lane->failure.message[0]) {
+            prepared = 0;
+            if (!outstanding) break;
+            struct io_uring_cqe *cqe = NULL;
+            int r = io_uring_wait_cqe(&lane->ring, &cqe);
+            if (r < 0) {
+                if (r != -EINTR && r != -EAGAIN) break;
+                continue;
+            }
+        } else {
+            unsigned inflight = outstanding + prepared;
+            unsigned cap = (end - lane->job_begin) >= 256u ? 32u : 8u;
+            unsigned wait_n = inflight < cap ? inflight : cap;
+            lane->submit_calls++;
+            int r = io_uring_submit_and_wait(&lane->ring, wait_n);
+            if (r < 0) {
+                if (r == -EINTR || r == -EAGAIN) continue;
+                snprintf(lane->failure.message, sizeof(lane->failure.message),
+                         "io_uring submit: %s", strerror(-r));
+                prepared = 0;
+                continue;
+            }
+            outstanding += (unsigned)r;
+            if ((unsigned)r <= prepared) prepared -= (unsigned)r;
+            else prepared = 0;
+            while (prepared > 0) {
+                lane->submit_calls++;
+                int rs = io_uring_submit(&lane->ring);
+                if (rs == -EINTR) continue;
+                if (rs <= 0) {
+                    snprintf(lane->failure.message, sizeof(lane->failure.message),
+                             "io_uring submit: %s", strerror(rs < 0 ? -rs : EIO));
+                    prepared = 0;
+                    break;
+                }
+                outstanding += (unsigned)rs;
+                prepared -= (unsigned)rs;
+            }
+        }
+        unsigned seen = 0, free_count = 0, continued = 0, head;
+        struct io_uring_cqe *cqe = NULL;
+        io_uring_for_each_cqe(&lane->ring, head, cqe) {
+            unsigned slot = (unsigned)io_uring_cqe_get_data64(cqe);
+            int status = cqe->res;
+            seen++;
+            if (outstanding) outstanding--;
+            slot_t *s = &lane->slots[slot];
+            ple_job_t *job = &reader->plan.jobs[s->job];
+            lane->read_calls++;
+            if (status == -EAGAIN || status == -EINTR) {
+                if (ple_lane_prep(lane, slot, fixed_files)) continued++;
+                else lane->free_slots[free_count++] = slot;
+            } else if (status < 0) {
+                if (!lane->failure.message[0])
+                    snprintf(lane->failure.message, sizeof(lane->failure.message),
+                             "io_uring READ_FIXED: %s", strerror(-status));
+                lane->free_slots[free_count++] = slot;
+            } else {
+                lane->read_bytes += (unsigned)status;
+                s->done += (unsigned)status;
+                if (s->done >= job->expected) {
+                    ple_scatter(reader, s->job, s->buffer);
+                    lane->free_slots[free_count++] = slot;
+                } else if (status == 0) {
+                    if (!lane->failure.message[0])
+                        snprintf(lane->failure.message, sizeof(lane->failure.message),
+                                 "short Engram row read at offset %lld: the file ended %u bytes early; "
+                                 "the checkpoint changed or was truncated",
+                                 (long long)job->offset, job->expected - s->done);
+                    lane->free_slots[free_count++] = slot;
+                } else {
+                    if (ple_lane_prep(lane, slot, fixed_files)) continued++;
+                    else lane->free_slots[free_count++] = slot;
+                }
+            }
+            if (!outstanding) break;
+        }
+        io_uring_cq_advance(&lane->ring, seen);
+        prepared += continued;
+        if (!lane->failure.message[0] && next < end) {
+            size_t left = end - next;
+            unsigned take = left < free_count ? (unsigned)left : free_count;
+            for (unsigned i = 0; i < take; i++) {
+                unsigned slot = lane->free_slots[i];
+                if (can_stash) ple_lane_stash_job(lane, lane->slots[slot].job);
+                lane->slots[slot].job = next++;
+                lane->slots[slot].done = 0;
+                if (!ple_lane_prep(lane, slot, fixed_files)) break;
+                prepared++;
+            }
+        }
+    }
+
+    if (fixed_files) {
+        (void)io_uring_unregister_files(&lane->ring);
+    }
+}
+
+static void *ple_helper_main(void *arg) {
+    unsigned idx = (unsigned)(uintptr_t)arg;
+    prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
+    pin_worker_to_max_l2_cpus();
+    ple_lane_t *lane = &ple_par.lanes[idx];
+    uint64_t seen_gen = 0;
+    pthread_mutex_lock(&ple_par.mutex);
+    for (;;) {
+        while (ple_par.generation == seen_gen) {
+            pthread_cond_wait(&ple_par.start_cv, &ple_par.mutex);
+        }
+        seen_gen = ple_par.generation;
+        pthread_mutex_unlock(&ple_par.mutex);
+        ple_lane_run(lane);
+        pthread_mutex_lock(&ple_par.mutex);
+        ple_par.done_helpers++;
+        if (ple_par.done_helpers == ple_par.active_helpers) {
+            pthread_cond_signal(&ple_par.done_cv);
+        }
+    }
+    return NULL;
+}
+
+static bool ple_par_ensure_started(void) {
+    if (ple_par.initialized) return ple_par.usable;
+    ple_par.initialized = true;
+    pthread_cond_init(&ple_par.start_cv, NULL);
+    pthread_cond_init(&ple_par.done_cv, NULL);
+    if (!ple_lane_init(&ple_par.lanes[0])) {
+        ple_par.usable = false;
+        return false;
+    }
+    for (unsigned i = 0; i < PLE_PAR_HELPERS; i++) {
+        if (pthread_create(&ple_par.helper_threads[i], NULL, ple_helper_main,
+                           (void *)(uintptr_t)(i + 1u)) != 0) {
+            ple_par.usable = false;
+            return false;
+        }
+    }
+    ple_par.usable = true;
+    return true;
+}
+
+static void ple_uring_run(reader_t *reader) {
+    if (reader->plan.job_count < PLE_PAR_MIN_JOBS || !ple_par_ensure_started()) {
+        ple_uring_run_single(reader);
+        return;
+    }
+    size_t total = reader->plan.job_count;
+    pthread_mutex_lock(&ple_par.mutex);
+    for (unsigned i = 0; i < PLE_PAR_LANES; i++) {
+        ple_par.lanes[i].reader = reader;
+        ple_par.lanes[i].job_begin = (total * (size_t)i) / PLE_PAR_LANES;
+        ple_par.lanes[i].job_end = (total * (size_t)(i + 1u)) / PLE_PAR_LANES;
+    }
+    ple_par.active_helpers = PLE_PAR_HELPERS;
+    ple_par.done_helpers = 0;
+    ple_par.generation++;
+    pthread_cond_broadcast(&ple_par.start_cv);
+    pthread_mutex_unlock(&ple_par.mutex);
+
+    ple_lane_run(&ple_par.lanes[0]);
+
+    pthread_mutex_lock(&ple_par.mutex);
+    while (ple_par.done_helpers < ple_par.active_helpers) {
+        pthread_cond_wait(&ple_par.done_cv, &ple_par.mutex);
+    }
+    pthread_mutex_unlock(&ple_par.mutex);
+
+    for (unsigned i = 0; i < PLE_PAR_LANES; i++) {
+        reader->plan.read_calls += ple_par.lanes[i].read_calls;
+        reader->plan.read_bytes += ple_par.lanes[i].read_bytes;
+        reader->plan.submit_calls += ple_par.lanes[i].submit_calls;
+        if (ple_par.lanes[i].has_staged_misses) reader->plan.has_staged_misses = true;
+        if (ple_par.lanes[i].failure.message[0] && !reader->plan.failure.message[0]) {
+            reader->plan.failure = ple_par.lanes[i].failure;
+        }
     }
 }
 
@@ -335,11 +748,15 @@ static int ple_register_files(ple_plan_t *plan, void *owner) {
     return error;
 }
 
-/* Read the rows of ``count`` lookups whose IDs are ``ids`` into ``dst_weights`` and
- * ``dst_scales``; an ID outside this rank's shard (or -1, or UNKNOWN_ID) leaves its slot
- * untouched. */
+/* Read the rows of ``count`` lookups whose IDs are ``ids`` into compacted
+ * ``dst_weights`` and ``dst_scales`` (indexed by owned slot); an ID outside this
+ * rank's shard (or -1, or UNKNOWN_ID) leaves its slot untouched. */
+static volatile uint32_t g_engram_demand_io = 0u;
+static volatile uint32_t g_engram_active_readers = 0u;
+
 static failure_t read_rows_into(reader_t *reader, const char *ids, uint32_t count,
-                                char *dst_weights, char *dst_scales, bool dst_is_cached) {
+                                bool ids_compact, char *dst_weights, char *dst_scales,
+                                bool dst_is_cached) {
     reader->plan.failure.message[0] = 0;
     reader->plan.lookups = count;
     reader->plan.requested_bytes = reader->plan.read_bytes = reader->plan.read_calls = 0;
@@ -352,10 +769,15 @@ static failure_t read_rows_into(reader_t *reader, const char *ids, uint32_t coun
     reader->active_weights = dst_weights;
     reader->active_scales = dst_scales;
     uint64_t planning = now_ns();
-    bool planned = ple_plan(&reader->plan, ids, count, dst_weights, dst_scales, dst_is_cached);
+    bool planned = ple_plan(&reader->plan, ids, count, ids_compact, dst_weights, dst_scales,
+                            dst_is_cached);
     uint64_t plan_elapsed = now_ns() - planning;
     reader->step_plan_ns += plan_elapsed ? plan_elapsed : 1;
-    if (planned && reader->plan.job_count) ple_uring_run(reader);
+    if (planned && reader->plan.job_count) {
+        __atomic_add_fetch(&g_engram_demand_io, 1u, __ATOMIC_ACQ_REL);
+        ple_uring_run(reader);
+        __atomic_sub_fetch(&g_engram_demand_io, 1u, __ATOMIC_ACQ_REL);
+    }
     pthread_mutex_lock(&reader->mutex);
     reader->total_read_calls += reader->plan.read_calls;
     reader->total_unique_blocks += reader->plan.unique_blocks;
@@ -364,17 +786,21 @@ static failure_t read_rows_into(reader_t *reader, const char *ids, uint32_t coun
     return reader->plan.failure;
 }
 
-static failure_t read_rows(reader_t *reader, const char *ids, uint32_t count) {
-    return read_rows_into(reader, ids, count, reader->weights, reader->scales, false);
+static failure_t read_rows(reader_t *reader, const char *ids, uint32_t count, bool ids_compact) {
+    return read_rows_into(reader, ids, count, ids_compact, reader->weights, reader->scales, false);
 }
 
 /* --- worker ------------------------------------------------------------------ */
 
 /* Wait until the GPU has written ``target`` (or later) into control word ``word``: spin
- * for 200 us (a step the GPU is already on answers within it), then poll every 10 us. */
+ * for 200 us (a step the GPU is already on answers within it), then poll every 10 us.
+ * Elapsed time while ``timeout_pause_depth > 0`` (e.g. host or vision input preparation)
+ * does not count against ``ids_timeout_ns``. */
 static bool wait_for_gpu(reader_t *reader, int word, uint32_t target, failure_t *failure,
                          const char *what, const char *hint) {
     uint64_t start = now_ns();
+    uint64_t last = start;
+    uint64_t active_ns = 0;
     for (;;) {
         if (reached(__atomic_load_n(&reader->control[word], __ATOMIC_ACQUIRE), target))
             return true;
@@ -383,12 +809,17 @@ static bool wait_for_gpu(reader_t *reader, int word, uint32_t target, failure_t 
                      target);
             return false;
         }
-        if (now_ns() - start > reader->ids_timeout_ns) {
+        uint64_t now = now_ns();
+        if (__atomic_load_n(&reader->timeout_pause_depth, __ATOMIC_ACQUIRE) == 0 && now > last) {
+            active_ns += now - last;
+        }
+        last = now;
+        if (active_ns > reader->ids_timeout_ns) {
             snprintf(failure->message, sizeof(failure->message), "%s %u did not come within %.1f s: %s", what,
                      target, (double)reader->ids_timeout_ns * 1e-9, hint);
             return false;
         }
-        if (now_ns() - start > 200000) {
+        if (now - start > 200000) {
             struct timespec pause = {0, 10000};
             nanosleep(&pause, NULL);
         } else {
@@ -417,20 +848,34 @@ static bool read_early(reader_t *reader, step_t step, failure_t *failure, double
      * when the control block's 0 has reached it already). */
     uint32_t previous = step.sequence == 1 ? 0xFFFFFFFFu : step.sequence - 1;
     bool early_match = false;
-    if (reader->prefetched_count > 0 && reader->prefetched_count <= step.count &&
-        reader->prefetched_early &&
-        memcmp(reader->prefetched_early, step.early,
-               (size_t)reader->prefetched_count * sizeof(*step.early)) == 0) {
+    uint32_t match_limit = 0;
+    if (reader->prefetched_count > 0 && reader->prefetched_early && step.early) {
         early_match = true;
-        for (uint32_t i = reader->prefetched_count; i < step.count; i++) {
+        bool in_tail_pad = false;
+        unsigned col_cursor = 0;
+        size_t slot = 0;
+        for (uint32_t i = 0; i < step.count; i++) {
+            unsigned c = col_cursor;
+            if (++col_cursor == PLE_COLUMNS) col_cursor = 0;
+            if (reader->plan.col_to_slot[c] < 0) continue;
+            if (!in_tail_pad && i < reader->prefetched_count &&
+                reader->prefetched_early[slot] == step.early[i]) {
+                slot++;
+                match_limit = i + 1u;
+                continue;
+            }
+            in_tail_pad = true;
             if (step.early[i] != -1) {
                 early_match = false;
                 break;
             }
         }
+        if (match_limit == 0) {
+            early_match = false;
+        }
     }
     if (early_match) {
-        uint32_t copy_count = reader->prefetched_count;
+        uint32_t copy_count = match_limit;
         reader->prefetched_count = 0;
         pthread_mutex_lock(&reader->mutex);
         reader->early_prefetched_steps++;
@@ -447,18 +892,30 @@ static bool read_early(reader_t *reader, step_t step, failure_t *failure, double
             *consumed_wait = (double)(now_ns() - wait_start) * 1e-9;
         }
         uint64_t copy_start = now_ns();
+        unsigned col_cursor = 0;
+        size_t slot = 0;
         for (uint32_t i = 0; i < copy_count; i++) {
+            unsigned c = col_cursor;
+            if (++col_cursor == PLE_COLUMNS) col_cursor = 0;
+            int8_t col_slot = reader->plan.col_to_slot[c];
             int64_t id = step.early[i];
+            if (col_slot < 0) {
+                if (id != UNKNOWN_ID) (*early_count)++;
+                continue;
+            }
+            size_t dst_slot = slot++;
             if (id == UNKNOWN_ID) continue;
             (*early_count)++;
-            if (id < reader->plan.tp_start || id >= reader->plan.tp_end ||
-                !((reader->plan.columns >> (i % PLE_COLUMNS)) & 1u))
+            if (id < reader->plan.tp_start || id >= reader->plan.tp_end)
                 continue;
             if (reader->plan.cache_sets) reader->plan.cache_hits++;
-            memcpy(reader->weights + (size_t)i * 256u,
-                   reader->early_weights + (size_t)i * 256u, 256u);
-            memcpy(reader->scales + (size_t)i * 8u,
-                   reader->early_scales + (size_t)i * 8u, 8u);
+            memcpy(reader->weights + dst_slot * 256u,
+                   reader->early_weights + dst_slot * 256u, 256u);
+            memcpy(reader->scales + dst_slot * 8u,
+                   reader->early_scales + dst_slot * 8u, 8u);
+        }
+        for (uint32_t i = copy_count; i < step.count; i++) {
+            if (step.early[i] != UNKNOWN_ID) (*early_count)++;
         }
         *early_read = (double)(now_ns() - copy_start) * 1e-9;
         return true;
@@ -469,7 +926,7 @@ static bool read_early(reader_t *reader, step_t step, failure_t *failure, double
         uint64_t read_start = now_ns();
         pause_for_delay(reader);
         control_store(reader, CTRL_PHASE, PHASE_READING);
-        *failure = read_rows(reader, (const char *)step.early, step.count);
+        *failure = read_rows(reader, (const char *)step.early, step.count, false);
         *early_read = (double)(now_ns() - read_start) * 1e-9;
         for (uint32_t i = 0; i < step.count; i++) *early_count += step.early[i] != UNKNOWN_ID;
         return !failure->message[0];
@@ -478,7 +935,7 @@ static bool read_early(reader_t *reader, step_t step, failure_t *failure, double
     uint64_t read_start = now_ns();
     pause_for_delay(reader);
     control_store(reader, CTRL_PHASE, PHASE_READING);
-    *failure = read_rows_into(reader, (const char *)step.early, step.count,
+    *failure = read_rows_into(reader, (const char *)step.early, step.count, false,
                               reader->early_weights, reader->early_scales, true);
     uint64_t read_done = now_ns();
     if (failure->message[0]) {
@@ -498,26 +955,42 @@ static bool read_early(reader_t *reader, step_t step, failure_t *failure, double
     uint64_t consumed_at = now_ns();
     *consumed_wait = (double)(consumed_at - wait_start) * 1e-9;
 
+    unsigned col_cursor = 0;
+    size_t slot = 0;
     for (uint32_t i = 0; i < step.count; i++) {
+        unsigned c = col_cursor;
+        if (++col_cursor == PLE_COLUMNS) col_cursor = 0;
+        int8_t col_slot = reader->plan.col_to_slot[c];
         int64_t id = step.early[i];
+        if (col_slot < 0) {
+            if (id != UNKNOWN_ID) (*early_count)++;
+            continue;
+        }
+        size_t dst_slot = slot++;
         if (id == UNKNOWN_ID) continue;
         (*early_count)++;
-        if (id < reader->plan.tp_start || id >= reader->plan.tp_end ||
-            !((reader->plan.columns >> (i % PLE_COLUMNS)) & 1u))
+        if (id < reader->plan.tp_start || id >= reader->plan.tp_end)
             continue;
-        memcpy(reader->weights + (size_t)i * 256u,
-               reader->early_weights + (size_t)i * 256u, 256u);
-        memcpy(reader->scales + (size_t)i * 8u,
-               reader->early_scales + (size_t)i * 8u, 8u);
+        memcpy(reader->weights + dst_slot * 256u,
+               reader->early_weights + dst_slot * 256u, 256u);
+        memcpy(reader->scales + dst_slot * 8u,
+               reader->early_scales + dst_slot * 8u, 8u);
     }
     *early_read = (double)((read_done - read_start) + (now_ns() - consumed_at)) * 1e-9;
     return true;
 }
 
-/* The GPU's IDs: check the early ones (debug) and keep only those the host did not know. */
-static bool late_ids(reader_t *reader, step_t step, failure_t *failure) {
+/* The GPU's IDs: check the early ones (debug) and compact owned lookups the host did
+ * not know into reader->late (-1 elsewhere). */
+static bool late_ids(reader_t *reader, step_t step, uint32_t *late_owned_count, failure_t *failure) {
     const int64_t *gpu = (const int64_t *)reader->ids;
+    unsigned col_cursor = 0;
+    uint32_t owned = 0;
     for (uint32_t i = 0; i < step.count; i++) {
+        unsigned c = col_cursor;
+        if (++col_cursor == PLE_COLUMNS) col_cursor = 0;
+        int8_t col_slot = reader->plan.col_to_slot[c];
+        if (!reader->check_early && col_slot < 0) continue;
         int64_t id;
         memcpy(&id, gpu + i, sizeof(id));
         if (step.early && step.early[i] != UNKNOWN_ID) {
@@ -527,27 +1000,72 @@ static bool late_ids(reader_t *reader, step_t step, failure_t *failure) {
                          i, (long long)step.early[i], (long long)id);
                 return false;
             }
-            reader->late[i] = -1;
-        } else {
-            reader->late[i] = id;
+            if (col_slot >= 0) reader->late[owned++] = -1;
+        } else if (col_slot >= 0) {
+            reader->late[owned++] = id;
         }
     }
+    *late_owned_count = owned;
     return true;
 }
 
 static uint64_t drop_plan_page_cache(reader_t *reader) {
-    if (!reader->drop_page_cache) {
+    if (!reader->drop_page_cache || reader->plan.job_count == 0) {
         reader->plan.job_count = 0;
         return 0;
     }
     uint64_t bytes = 0;
+    if (reader->plan.job_count <= 4096) {
+        for (size_t i = 0; i < reader->plan.job_count; i++) {
+            ple_job_t *job = &reader->plan.jobs[i];
+            int fd = reader->plan.files[job->file].fd;
+            if (posix_fadvise(fd, job->offset, job->length, POSIX_FADV_DONTNEED) == 0) {
+                bytes += job->length;
+            }
+        }
+        reader->plan.job_count = 0;
+        return bytes;
+    }
+    /* Large prefill burst: issue one coalesced POSIX_FADV_DONTNEED per touched
+     * file instead of ~100K per-job syscalls (saves ~20 ms/layer on O_DIRECT). */
+    size_t nf = reader->plan.file_count;
+    int64_t min_stack[64], max_stack[64];
+    uint64_t sum_stack[64];
+    int64_t *min_off = nf <= 64 ? min_stack : malloc(nf * sizeof(int64_t));
+    int64_t *max_end = nf <= 64 ? max_stack : malloc(nf * sizeof(int64_t));
+    uint64_t *file_sum = nf <= 64 ? sum_stack : malloc(nf * sizeof(uint64_t));
+    if (!min_off || !max_end || !file_sum) {
+        if (min_off != min_stack) free(min_off);
+        if (max_end != max_stack) free(max_end);
+        if (file_sum != sum_stack) free(file_sum);
+        reader->plan.job_count = 0;
+        return 0;
+    }
+    for (size_t f = 0; f < nf; f++) {
+        min_off[f] = INT64_MAX;
+        max_end[f] = 0;
+        file_sum[f] = 0;
+    }
     for (size_t i = 0; i < reader->plan.job_count; i++) {
         ple_job_t *job = &reader->plan.jobs[i];
-        int fd = reader->plan.files[job->file].fd;
-        if (posix_fadvise(fd, job->offset, job->length, POSIX_FADV_DONTNEED) == 0) {
-            bytes += job->length;
+        size_t f = job->file;
+        if (f < nf) {
+            if (job->offset < min_off[f]) min_off[f] = job->offset;
+            int64_t end = job->offset + (int64_t)job->length;
+            if (end > max_end[f]) max_end[f] = end;
+            file_sum[f] += job->length;
         }
     }
+    for (size_t f = 0; f < nf; f++) {
+        if (file_sum[f] == 0) continue;
+        int fd = reader->plan.files[f].fd;
+        if (posix_fadvise(fd, min_off[f], max_end[f] - min_off[f], POSIX_FADV_DONTNEED) == 0) {
+            bytes += file_sum[f];
+        }
+    }
+    if (min_off != min_stack) free(min_off);
+    if (max_end != max_stack) free(max_end);
+    if (file_sum != sum_stack) free(file_sum);
     reader->plan.job_count = 0;
     return bytes;
 }
@@ -558,13 +1076,19 @@ static void serve(reader_t *reader, step_t step) {
         reader->prefetched_count = 0;
         if (step.early && reader->plan.cache_sets && reader->prefetched_early) {
             reader->plan.is_prefetch = true;
-            failure = read_rows_into(reader, (const char *)step.early, step.count,
+            failure = read_rows_into(reader, (const char *)step.early, step.count, false,
                                      reader->early_weights, reader->early_scales, true);
             reader->plan.is_prefetch = false;
             if (!failure.message[0] && !reader->poisoned) {
                 ple_cache_commit(&reader->plan);
-                memcpy(reader->prefetched_early, step.early,
-                       (size_t)step.count * sizeof(*step.early));
+                unsigned col_cursor = 0;
+                size_t slot = 0;
+                for (uint32_t i = 0; i < step.count; i++) {
+                    unsigned c = col_cursor;
+                    if (++col_cursor == PLE_COLUMNS) col_cursor = 0;
+                    if (reader->plan.col_to_slot[c] < 0) continue;
+                    reader->prefetched_early[slot++] = step.early[i];
+                }
                 reader->prefetched_count = step.count;
             }
             (void)drop_plan_page_cache(reader);
@@ -602,10 +1126,11 @@ static void serve(reader_t *reader, step_t step) {
                           "the GPU is blocked before the step's Engram staging");
         ids_at = now_ns();
         if (ok && !step.early) pause_for_delay(reader);
-        if (ok) ok = late_ids(reader, step, &failure);
+        uint32_t late_owned_count = 0;
+        if (ok) ok = late_ids(reader, step, &late_owned_count, &failure);
         if (ok && step.has_unknown) {
             control_store(reader, CTRL_PHASE, PHASE_READING);
-            failure = read_rows(reader, (const char *)reader->late, step.count);
+            failure = read_rows(reader, (const char *)reader->late, late_owned_count, true);
         }
         read_at = now_ns();
     }
@@ -616,7 +1141,12 @@ static void serve(reader_t *reader, step_t step) {
         control_store(reader, CTRL_PHASE, PHASE_FAILED);
         return;
     }
-    /* The rows are in place before the GPU can see the step. */
+    /* The rows are in place before the GPU can see the step.
+     * On ARM64, drain write-combining (Normal Non-Cacheable) staging buffers
+     * before publishing CTRL_ROWS_SEQ in cacheable mapped control memory. */
+#if defined(__aarch64__)
+    __asm__ __volatile__("dmb sy" ::: "memory");
+#endif
     __atomic_store_n(&reader->control[CTRL_ROWS_SEQ], step.sequence, __ATOMIC_RELEASE);
     control_store(reader, CTRL_PHASE, PHASE_IDLE);
     uint64_t published_at = now_ns();
@@ -797,6 +1327,10 @@ static void release(reader_t *reader) {
     __atomic_store_n(&reader->closing, true, __ATOMIC_RELAXED);
     while (reader->pending) pthread_cond_wait(&queue.idle, &queue.mutex);
     pthread_mutex_unlock(&queue.mutex);
+    if (reader->counted_active) {
+        reader->counted_active = false;
+        __atomic_sub_fetch(&g_engram_active_readers, 1u, __ATOMIC_ACQ_REL);
+    }
     if (reader->ring_ready) io_uring_queue_exit(&reader->ring);
     free(reader->iovecs);
     free(reader->late);
@@ -878,10 +1412,11 @@ static PyObject *py_reader(PyObject *self, PyObject *args) {
         release(reader);
         return PyErr_NoMemory();
     }
-    reader->late = malloc((size_t)max_lookups * sizeof(*reader->late));
-    reader->early_weights = malloc((size_t)max_lookups * 256);
-    reader->early_scales = malloc((size_t)max_lookups * 8);
-    reader->prefetched_early = malloc((size_t)max_lookups * sizeof(*reader->prefetched_early));
+    size_t max_owned = reader->plan.max_owned_lookups;
+    reader->late = malloc(max_owned * sizeof(*reader->late));
+    reader->early_weights = malloc(max_owned * 256u);
+    reader->early_scales = malloc(max_owned * 8u);
+    reader->prefetched_early = malloc(max_owned * sizeof(*reader->prefetched_early));
     if (!reader->late || !reader->early_weights || !reader->early_scales || !reader->prefetched_early) {
         release(reader);
         return PyErr_NoMemory();
@@ -895,6 +1430,10 @@ static PyObject *py_reader(PyObject *self, PyObject *args) {
     }
     for (unsigned i = 0; i < reader->slots_count; i++)
         reader->slots[i].buffer = reader->buffers + (size_t)i * PLE_READ_MAX;
+#ifdef IORING_SETUP_COOP_TASKRUN
+    error = io_uring_queue_init(reader->slots_count, &reader->ring, IORING_SETUP_COOP_TASKRUN);
+    if (error < 0)
+#endif
     error = io_uring_queue_init(reader->slots_count, &reader->ring, 0);
     if (error < 0) {
         release(reader);
@@ -947,6 +1486,10 @@ static PyObject *py_add(PyObject *self, PyObject *args) {
         reader->plan.failure.message[0] = 0;
         error = ple_add_source(&reader->plan, 0, path, offset, scale != 0, ple_register_files, reader);
         failure = reader->plan.failure;
+        if (!error && !failure.message[0] && !reader->counted_active) {
+            reader->counted_active = true;
+            __atomic_add_fetch(&g_engram_active_readers, 1u, __ATOMIC_ACQ_REL);
+        }
     }
     pthread_mutex_unlock(&reader->mutex);
     Py_END_ALLOW_THREADS
@@ -1007,6 +1550,10 @@ static PyObject *py_add_packed(PyObject *self, PyObject *args) {
                                       has_delta ? col_delta : NULL,
                                       ple_register_files, reader);
         failure = reader->plan.failure;
+        if (!error && !failure.message[0] && !reader->counted_active) {
+            reader->counted_active = true;
+            __atomic_add_fetch(&g_engram_active_readers, 1u, __ATOMIC_ACQ_REL);
+        }
     }
     pthread_mutex_unlock(&reader->mutex);
     Py_END_ALLOW_THREADS
@@ -1472,6 +2019,55 @@ static PyObject *py_timeline(PyObject *self, PyObject *capsule) {
     return result;
 }
 
+static PyObject *py_demand_io_flag_ptr(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    return PyLong_FromUnsignedLongLong((unsigned long long)(uintptr_t)&g_engram_demand_io);
+}
+
+static PyObject *py_active_readers_flag_ptr(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    return PyLong_FromUnsignedLongLong((unsigned long long)(uintptr_t)&g_engram_active_readers);
+}
+
+static PyObject *py_has_active_demand_io(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    return PyBool_FromLong(__atomic_load_n(&g_engram_demand_io, __ATOMIC_ACQUIRE) != 0u);
+}
+
+static PyObject *py_active_reader_count(PyObject *self, PyObject *args) {
+    (void)self;
+    (void)args;
+    return PyLong_FromUnsignedLong(
+        (unsigned long)__atomic_load_n(&g_engram_active_readers, __ATOMIC_ACQUIRE)
+    );
+}
+
+/* pause_timeout(reader): suspend wait_for_gpu's timeout clock (nestable). */
+static PyObject *py_pause_timeout(PyObject *self, PyObject *capsule) {
+    (void)self;
+    reader_t *reader = get_reader(capsule);
+    if (!reader) return NULL;
+    __atomic_add_fetch(&reader->timeout_pause_depth, 1u, __ATOMIC_ACQ_REL);
+    Py_RETURN_NONE;
+}
+
+/* resume_timeout(reader): resume wait_for_gpu's timeout clock after pause_timeout. */
+static PyObject *py_resume_timeout(PyObject *self, PyObject *capsule) {
+    (void)self;
+    reader_t *reader = get_reader(capsule);
+    if (!reader) return NULL;
+    uint32_t cur = __atomic_load_n(&reader->timeout_pause_depth, __ATOMIC_ACQUIRE);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(&reader->timeout_pause_depth, &cur, cur - 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
     {"reader", py_reader, METH_VARARGS, NULL},
     {"add", py_add, METH_VARARGS, NULL},
@@ -1480,8 +2076,14 @@ static PyMethodDef methods[] = {
     {"has_unknown", py_has_unknown, METH_O, NULL},
     {"submit", py_submit, METH_VARARGS, NULL},
     {"prefetch", py_prefetch, METH_VARARGS, NULL},
+    {"pause_timeout", py_pause_timeout, METH_O, NULL},
+    {"resume_timeout", py_resume_timeout, METH_O, NULL},
     {"status", py_status, METH_O, NULL},
     {"timeline", py_timeline, METH_O, NULL},
+    {"demand_io_flag_ptr", py_demand_io_flag_ptr, METH_NOARGS, NULL},
+    {"active_readers_flag_ptr", py_active_readers_flag_ptr, METH_NOARGS, NULL},
+    {"has_active_demand_io", py_has_active_demand_io, METH_NOARGS, NULL},
+    {"active_reader_count", py_active_reader_count, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL},
 };
 

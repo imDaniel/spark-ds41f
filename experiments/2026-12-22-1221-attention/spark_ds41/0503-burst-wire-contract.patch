@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:00:27 +0800
+Subject: [PATCH] Exercise burst coalescing with real EngineCoreRequest inputs
+
+Upstream base: christopherowen/spark-ds41f 759419e964f76b9df154a9828ebe1dd3760687a4, packages/spark_ds41
+Rationale: A partial mock omitted the required cache_salt field and failed before the real dispatch boundary.
+Quality impact: Tests only. Retain all timing assertions, real validation and the admission checks.
+Tests: test_idle_burst_coalesce.py and the vLLM cache namespace suite.
+Upstream status: Downstream contract for the request cache port.
+---
+ tests/v1/core/test_idle_burst_coalesce.py | 30 +++++++++++++++++------
+ 1 file changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/tests/v1/core/test_idle_burst_coalesce.py b/tests/v1/core/test_idle_burst_coalesce.py
+index 8be5378..20fe41d 100644
+--- a/tests/v1/core/test_idle_burst_coalesce.py
++++ b/tests/v1/core/test_idle_burst_coalesce.py
+@@ -8,6 +8,8 @@ import threading
+ import time
+ from types import SimpleNamespace
+ 
++from vllm.v1.engine import EngineCoreRequest
++
+ from spark_ds41.scheduler.burst import (
+     IdleBurstCoalescer,
+     drain_idle_burst_queue,
+@@ -16,6 +18,22 @@ from spark_ds41.scheduler.burst import (
+ )
+ 
+ 
++def _wire_request(request_id: str) -> EngineCoreRequest:
++    """Use the real request schema, including cache-salt validation at dispatch."""
++    return EngineCoreRequest(
++        request_id=request_id,
++        client_index=0,
++        prompt_token_ids=None,
++        mm_features=None,
++        sampling_params=None,
++        pooling_params=None,
++        arrival_time=time.time(),
++        lora_request=None,
++        cache_salt=None,
++        data_parallel_rank=None,
++    )
++
++
+ def test_idle_burst_disabled_by_default(monkeypatch):
+     monkeypatch.delenv("VLLM_IDLE_BURST_COALESCE_MS", raising=False)
+     monkeypatch.delenv("VLLM_IDLE_BURST_QUIET_MS", raising=False)
+@@ -55,7 +73,7 @@ def test_async_mp_client_single_request_bypasses_burst_buffer(monkeypatch):
+         cli = FakeClient()
+         cli.begin_idle_burst_render()
+         cli.end_idle_burst_render(will_submit=True)
+-        req = SimpleNamespace(request_id="r0", client_index=0, prompt_token_ids=None)
++        req = _wire_request("r0")
+         t0 = time.monotonic()
+         await cli.add_request_async(req)
+         elapsed_ms = (time.monotonic() - t0) * 1000.0
+@@ -92,9 +110,7 @@ def test_async_mp_client_coalesces_concurrent_burst_and_flushes_together(monkeyp
+         async def submit(idx: int, delay_s: float):
+             await asyncio.sleep(delay_s)
+             cli.end_idle_burst_render(will_submit=True)
+-            req = SimpleNamespace(
+-                request_id=f"r{idx}", client_index=0, prompt_token_ids=None
+-            )
++            req = _wire_request(f"r{idx}")
+             await cli.add_request_async(req)
+ 
+         await asyncio.gather(
+@@ -136,7 +152,7 @@ def test_async_mp_client_error_in_sibling_render_flushes_waiting_request(monkeyp
+ 
+         async def req0():
+             cli.end_idle_burst_render(will_submit=True)
+-            req = SimpleNamespace(request_id="r0", client_index=0, prompt_token_ids=None)
++            req = _wire_request("r0")
+             await cli.add_request_async(req)
+ 
+         async def req1_fails():
+@@ -280,9 +296,7 @@ def test_idle_burst_quiet_hold_catches_staggered_http_arrivals(monkeypatch):
+             if tracked:
+                 cli.end_idle_burst_render(will_submit=True)
+             has_unfinished = True
+-            req = SimpleNamespace(
+-                request_id=f"r{idx}", client_index=0, prompt_token_ids=None
+-            )
++            req = _wire_request(f"r{idx}")
+             await cli.add_request_async(req)
+ 
+         # Simulate c=16 staggered arrivals 0.3 ms apart (req0 finishes rendering
+-- 
+2.54.0 (Apple Git-157)
+

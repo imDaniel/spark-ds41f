@@ -1,0 +1,29 @@
+{
+  "notes": "Lite model selector candidate on tp4-ring over 2026-12-18-tilelang-prefill (r13j): serves deepseek-v4.1-flash-lite alongside bit-exact deepseek-v4.1-flash and deepseek-v4.1-flash-weightless.",
+  "extends": {
+    "config": "experiments/2026-12-18-tilelang-prefill/tp4.json"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-20-lite-model-selector/upstreams.lock.json",
+    "container": {
+      "image": "spark-ds41f:exp-lite-model-selector-r1",
+      "expected_labels": {
+        "local.spark-ds41f.spark_ds41.tree": "52cdb5433360d3c73891611b2534dd114f3f1d000a28fce19bd2c3022c2d656f",
+        "local.spark-ds41f.vllm.tree": "93a72cf82b90f0e4df0abf4dd8ec16af661f3008"
+      }
+    },
+    "lite": {
+      "enabled": true,
+      "served_model_name": "deepseek-v4.1-flash-lite",
+      "reasoning_effort": "low",
+      "thinking_token_budget": 512,
+      "generation_defaults": {
+        "temperature": 0.0
+      },
+      "moe": true,
+      "relax_acceptance": true,
+      "dead_rows_tau": true,
+      "gcouple_scale": true
+    }
+  }
+}

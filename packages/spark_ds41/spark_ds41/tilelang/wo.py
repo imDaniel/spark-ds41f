@@ -29,8 +29,26 @@ rows, and then projects each peer rank's WO-B shard on the ``L`` local rows into
 the rank-order FP32 sum identical to the full-row path.
 """
 
+import contextlib
+from contextvars import ContextVar
+
 import torch
 from torch import nn
+
+_DEFERRED_WOB_SLOT: ContextVar[list | None] = ContextVar(
+    "spark_ds41_deferred_wob_slot", default=None
+)
+
+
+@contextlib.contextmanager
+def defer_sp_full_wob_half():
+    """Allow ``project_sp_full_heads`` to defer Half B of WO-B for AB_FFN overlap."""
+    slot: list = []
+    token = _DEFERRED_WOB_SLOT.set(slot)
+    try:
+        yield slot
+    finally:
+        _DEFERRED_WOB_SLOT.reset(token)
 
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -39,19 +57,35 @@ from vllm.distributed import (
 from vllm.v1.worker.workspace import current_preallocated_workspace
 
 from spark_ds41.model import l2_prefetch
-from . import prepare
+from . import pdl, prepare
 from .gemm import (
+    DECODE_TILE_ROWS,
+    SF_BLOCK,
     SPLIT_FP8,
     TILE_CONTIGUOUS_FP8,
     TILE_WEIGHT_K,
+    TILE_WEIGHT_N,
+    WIDE_DECODE,
+    decode_tile_rows,
+    fp8_decode_config,
     fp8_prefill_config,
-    fp8w_bf16_gemm_cast,
-    fp8w_bf16_gemm_partials,
     mxfp8_gemm,
+    mxfp8_gemm_decode_roce,
+    mxfp8_grouped_cast,
+    mxfp8_grouped_cast_decode,
+    mxfp8_grouped_cast_tall,
+    mxfp8_grouped_partials,
+    pack_scale_words,
     pack_weight_tiles,
     scale_words,
+    splitk_reduce,
     splitk_reduce_cast,
     unpack_weight_tiles,
+)
+from .roce_direct import (
+    DIRECT_ROCE_MAX_ROWS,
+    direct_spec_from_handle,
+    tp_direct_handle,
 )
 from .linear import (
     _activation_specs,
@@ -61,65 +95,73 @@ from .linear import (
     _declare_block32,
     _launch,
     _scratch,
+    _warm_casts,
+    cast_mxfp8,
 )
 
-# WO-A's W8A16 GEMM sums K in _WO_A_SHARDS shards at every row count, each from zero,
-# added in shard order, so a row's bits do not depend on the path. A bucket either
-# splits the shards over CTAs (FP32 partials, then splitk_reduce: the SMs a narrow grid
-# leaves idle at decode) or adds them inside the kernel (no partials to write and read
-# back). Path and tile per bucket keep bit-identity across all rows:
-# - 1..16 rows stay split with block_K=256 (fewer K-loop barriers while overlapping
-#   1-CTA 200 ns L2 prefetch);
-# - 17..128 rows retain the baseline 64-col, two-stage split tiles (avoiding
-#   in-kernel shard accumulation overhead at M=36..96 on live tp4-ring);
-# - >128 keeps 96x64x64 in-kernel prefill.
+# WO-A's native MXFP8 GEMM sums K in _WO_A_SHARDS shards at every row count, each
+# from zero, added in shard order, so decode and prefill rows are bit-identical
+# across all batch sizes and tiles:
+# - 1..32 rows use split-K block_M=32, block_K=256 (13.4 us vs 25.3 us W8A16);
+# - 33..128 rows use in-kernel shard accumulation with block_K=128 (16..28 us);
+# - >128 rows use warp-specialized prefill 128x64x128 (2.58 ms at 4048x8G).
 _WO_A_SHARDS = 4
 _WO_A_TILES = {
     16: dict(split=True, block_M=16, block_K=256),
-    32: dict(split=True, block_M=32),
-    64: dict(split=True, block_M=64),
-    96: dict(split=True, block_M=96),
-    128: dict(split=True, block_M=128),
-    None: dict(split=False, block_M=96),
+    32: dict(split=True, block_M=32, block_K=256),
+    64: dict(split=False, block_M=64, block_K=128),
+    96: dict(split=False, block_M=96, block_K=128),
+    128: dict(split=False, block_M=128, block_K=128),
+    None: dict(split=False, block_M=128, block_K=128),
 }
-_WO_A_COMMON = dict(block_N=64, num_stages=2)
+_WO_A_COMMON = dict(block_N=64, num_stages=2, threads=128)
 
 
-def _wo_a_tile(bucket: int | None, groups: int, k: int) -> dict:
-    """Resolve the bit-exact WO-A tile for ``(bucket, groups, k)``.
-
-    Every path sums ``k`` in ``_WO_A_SHARDS`` shards in shard order, so all
-    buckets and group counts remain bit-identical across ``block_K`` and
-    split vs. in-kernel shard accumulation:
-    - ``groups == 1`` (TP8 / narrow ranks): 16 N-tiles need split-K occupancy;
-      only bucket 32 widens ``block_K`` to 128 (bucket 16 keeps 256).
-    - ``groups == 2`` (TP4): bucket 16 keeps split-K ``block_K=256``; buckets
-      32 (``block_K=256, num_stages=2``), 64 (``block_K=128, num_stages=3``),
-      and 96 (``block_K=128, num_stages=2``) run in-kernel shard accumulation;
-      bucket 128 keeps split-K ``block_K=128``.
-    - ``groups >= 3`` (TP3/TP2/TP1): ``>= 48`` N-tiles saturate all SMs at
-      buckets 96/128 without split-K partials, so buckets 96/128 run in-kernel
-      shard accumulation with ``block_K=128``; bucket 32 uses split-K
-      ``block_K=256`` and bucket 64 uses split-K ``block_K=128``.
-    - Prefill (``bucket is None``, ``rows > 128``) keeps 96x64x64 for 2 CTAs/SM.
-    """
+def _wo_a_tile(
+    bucket: int | None, groups: int, n_per_group: int, k: int, tile_contiguous: bool
+) -> dict:
+    """Resolve the bit-exact MXFP8 WO-A tile for ``(bucket, groups, n_per_group, k)``."""
     tile = dict(_WO_A_TILES[bucket])
-    if bucket == 32:
-        if groups >= 2 and k % (256 * _WO_A_SHARDS) == 0:
-            tile["block_K"] = 256
-            if groups == 2:
-                tile["split"] = False
-        elif k % (128 * _WO_A_SHARDS) == 0:
-            tile["block_K"] = 128
-    elif bucket in (64, 96, 128) and groups >= 2:
-        if k % (128 * _WO_A_SHARDS) == 0:
-            tile["block_K"] = 128
-        if groups == 2 and bucket in (64, 96):
-            tile["split"] = False
-            if bucket == 64 and tile.get("block_K") == 128:
-                tile["num_stages"] = 3
-        elif bucket in (96, 128) and groups >= 3:
-            tile["split"] = False
+    if bucket == 16 and groups > 0 and tile_contiguous and k % (256 * _WO_A_SHARDS) == 0:
+        return dict(
+            split=False,
+            block_M=16,
+            block_N=32,
+            block_K=256,
+            num_stages=5,
+            threads=128,
+            fast_epilogue=True,
+        )
+    if bucket == 32 and groups > 0 and tile_contiguous and k % (256 * _WO_A_SHARDS) == 0:
+        return dict(
+            split=False,
+            block_M=32,
+            block_N=32,
+            block_K=256,
+            num_stages=4,
+            threads=128,
+            fast_epilogue=True,
+        )
+    if bucket is None and n_per_group % 128 == 0 and k % (128 * _WO_A_SHARDS) == 0:
+        return dict(
+            split=False,
+            block_M=128,
+            block_N=128,
+            block_K=128,
+            num_stages=2,
+            threads=256,
+            swizzle_panel=8,
+            prod_regs=32,
+            cons_regs=224,
+            fast_epilogue=True,
+        )
+    if tile["block_K"] == 256 and k % (256 * _WO_A_SHARDS) != 0:
+        tile["block_K"] = 128
+    if bucket in (64, 96, 128) and groups == 1:
+        if tile_contiguous:
+            tile["fast_epilogue"] = True
+        else:
+            tile["split"] = True
     return tile
 
 
@@ -128,9 +170,15 @@ class _Weight:
 
     def __init__(self, layer: nn.Module, groups: int):
         self.weight = layer.weight.detach()
+        if getattr(layer.weight, "_direct_arena_backed", False):
+            self.weight._direct_arena_backed = True
+        if getattr(layer.weight, "_tilelang_weight_packed", False):
+            self.weight._tilelang_weight_packed = True
         self.weight_scale_inv = layer.weight_scale_inv.detach()
         self.groups = groups
         _block32_scale_words(self)
+        if getattr(self.weight, "_tilelang_weight_packed", False):
+            layer.weight._tilelang_weight_packed = True
 
     def declare_kernels(self) -> None:
         """Declare the GEMMs; the caller hands them MXFP8 activations, so there is
@@ -139,6 +187,59 @@ class _Weight:
         # Verification steps stay on decode tiles to 128 rows: one 96-row tile to 96
         # and one 128-row tile for 97..128 rows (WIDE_DECODE).
         self.tilelang_decode_rows = 128
+        self.tilelang_decode_roce: dict[tuple, object] = {}
+        handle = tp_direct_handle()
+        n, k = self.weight.shape
+        if handle is not None and n > 0 and k > 0 and self.groups == 1:
+            spec = direct_spec_from_handle(handle)
+            wide = WIDE_DECODE.get((n, k), {})
+            heights = sorted({*DECODE_TILE_ROWS, *wide.values()})
+            tile_kw = (
+                {"tile_contiguous": True} if (n, k) in TILE_CONTIGUOUS_FP8 else {}
+            )
+            roce_calls = {
+                block_M: prepare.call(
+                    mxfp8_gemm_decode_roce,
+                    n,
+                    k,
+                    spec,
+                    **fp8_decode_config(n, k, block_M, 1),
+                    padded_rows=True,
+                    **tile_kw,
+                )
+                for block_M in heights
+            }
+
+            def bind_roce() -> None:
+                for block_M, call in roce_calls.items():
+                    self.tilelang_decode_roce[(spec, block_M)] = prepare.launch(call)
+
+            prepare.declare(lambda: list(roce_calls.values()), bind=bind_roce)
+
+    def _roce_decode_kernel(self, handle, rows: int):
+        n, k = self.weight.shape
+        block_M = decode_tile_rows(rows, self.tilelang_wide)
+        spec = direct_spec_from_handle(handle)
+        cache = getattr(self, "tilelang_decode_roce", None)
+        if cache is None:
+            cache = {}
+            self.tilelang_decode_roce = cache
+        key = (spec, block_M)
+        kernel = cache.get(key)
+        if kernel is None:
+            tile_kw = (
+                {"tile_contiguous": True} if (n, k) in TILE_CONTIGUOUS_FP8 else {}
+            )
+            kernel = mxfp8_gemm_decode_roce(
+                n,
+                k,
+                spec,
+                **fp8_decode_config(n, k, block_M, 1),
+                padded_rows=True,
+                **tile_kw,
+            )
+            cache[key] = kernel
+        return kernel
 
 
 class _PeerWeight:
@@ -173,18 +274,57 @@ class _PeerWeight:
         self.tilelang_prefill = tilelang_prefill
 
 
-class _GroupedBF16:
-    """WO-A for the W8A16 GEMM: the FP8 weight, its UE8M0 exponents (also what the L2
-    prefetch reads beside it, as ``tilelang_weight_sf``) and one kernel per row tile."""
+class _GroupedMXFP8:
+    """WO-A for native MXFP8 x MXFP8 GEMM: the FP8 weight, its packed uint32 UE8M0
+    scale words (also what the L2 prefetch reads beside it, as ``tilelang_weight_sf``)
+    and one kernel per row bucket."""
 
-    def __init__(self, layer: nn.Module, groups: int):
+    def __init__(
+        self, layer: nn.Module, groups: int, *, pack_tiles: bool = True
+    ):
+        arena_backed = bool(getattr(layer.weight, "_direct_arena_backed", False))
         self.weight = layer.weight.detach()
-        self.tilelang_weight_sf = layer.weight_scale_inv.detach().view(torch.uint8)
+        raw_sf = layer.weight_scale_inv.detach().view(torch.uint8)
+        self.raw_weight_sf = raw_sf
+        self.tilelang_weight_sf = (
+            pack_scale_words(raw_sf) if groups and self.weight.shape[0] else raw_sf
+        )
         self.columns = self.weight.shape[0]
         self.groups = groups
         k = self.weight.shape[1]
+        n_per_group = self.columns // groups if groups else 0
+        self.tilelang_weight_packed = False
+        self.tilelang_weight = self.weight
+        if (
+            pack_tiles
+            and groups > 0
+            and self.columns > 0
+            and self.columns % TILE_WEIGHT_N == 0
+            and k % (256 * _WO_A_SHARDS) == 0
+        ):
+            if getattr(layer.weight, "_tilelang_weight_packed", False):
+                self.tilelang_weight = self.weight.data.view(
+                    self.columns * (k // TILE_WEIGHT_K), TILE_WEIGHT_K
+                )
+                self.tilelang_weight_packed = True
+            else:
+                packed = pack_weight_tiles(self.weight)
+                if arena_backed and self.weight.is_contiguous():
+                    # Pack in place inside model._direct_weight_arena rather than
+                    # pinning an unpacked duplicate for the lifetime of the arena.
+                    self.weight.data.copy_(packed.view(self.columns, k))
+                    layer.weight._tilelang_weight_packed = True
+                    self.tilelang_weight = self.weight.data.view(packed.shape)
+                    del packed
+                else:
+                    self.weight.data = packed.view(self.columns, k)
+                    self.tilelang_weight = packed
+                self.tilelang_weight_packed = True
         self._tiles = {
-            bucket: _wo_a_tile(bucket, groups, k) for bucket in _WO_A_TILES
+            bucket: _wo_a_tile(
+                bucket, groups, n_per_group, k, self.tilelang_weight_packed
+            )
+            for bucket in _WO_A_TILES
         }
 
     def _kernels(self) -> dict:
@@ -192,28 +332,40 @@ class _GroupedBF16:
         reduce."""
         n, k = self.weight.shape
         groups = self.groups
+        tc = self.tilelang_weight_packed
         kernels = {}
         for bucket, tile in self._tiles.items():
             cfg = {**_WO_A_COMMON, **{m: v for m, v in tile.items() if m != "split"}}
-            kernels[bucket] = (
-                prepare.call(
-                    fp8w_bf16_gemm_partials,
+            if tile["split"]:
+                kernels[bucket] = prepare.call(
+                    mxfp8_grouped_partials,
                     n // groups,
                     k,
                     groups,
                     _WO_A_SHARDS,
                     **cfg,
                 )
-                if tile["split"]
-                else prepare.call(
-                    fp8w_bf16_gemm_cast,
+            elif bucket is None:
+                kernels[bucket] = prepare.call(
+                    mxfp8_grouped_cast,
                     n // groups,
                     k,
                     groups,
                     shards=_WO_A_SHARDS,
+                    group_outer=(groups > 1),
+                    tile_contiguous=tc,
                     **cfg,
                 )
-            )
+            else:
+                kernels[bucket] = prepare.call(
+                    mxfp8_grouped_cast_decode,
+                    n // groups,
+                    k,
+                    groups,
+                    shards=_WO_A_SHARDS,
+                    tile_contiguous=tc,
+                    **cfg,
+                )
         return {
             "kernels": kernels,
             "reduce": prepare.call(splitk_reduce_cast, n, _WO_A_SHARDS),
@@ -234,6 +386,35 @@ class _GroupedBF16:
 
         prepare.declare(lambda: _calls(kernels), bind=bind)
 
+    def _bf16_kernels(self) -> dict:
+        n, k = self.weight.shape
+        groups = self.groups
+        block_k = 256 if k % (256 * _WO_A_SHARDS) == 0 else 128
+        return {
+            "bf16_partials": prepare.call(
+                mxfp8_grouped_partials,
+                n // groups,
+                k,
+                groups,
+                _WO_A_SHARDS,
+                block_M=32,
+                block_K=block_k,
+                **_WO_A_COMMON,
+            ),
+            "bf16_reduce": prepare.call(splitk_reduce, n, _WO_A_SHARDS),
+        }
+
+    def declare_bf16_kernels(self) -> None:
+        if self.groups == 0 or self.columns == 0:
+            return
+        kernels = self._bf16_kernels()
+
+        def bind() -> None:
+            for name, kernel in _launch(kernels).items():
+                setattr(self, name, kernel)
+
+        prepare.declare(lambda: _calls(kernels), bind=bind)
+
     @staticmethod
     def bucket(rows: int):
         return next((b for b in _WO_A_TILES if b is not None and rows <= b), None)
@@ -244,15 +425,61 @@ class _GroupedBF16:
             return ()
         return (((_WO_A_SHARDS, rows, self.columns), torch.float32),)
 
+    def _cast_input(self, x):
+        if isinstance(x, tuple):
+            o_q, o_sf = x
+            rows = o_q.shape[0]
+            return rows, o_q.view(rows, -1), o_sf.view(rows, -1).view(torch.uint32)
+        if not isinstance(x, torch.Tensor) and hasattr(x, "values"):
+            rows = x.values.shape[0]
+            return (
+                rows,
+                x.values.view(rows, -1),
+                x.scales.view(rows, -1).view(torch.uint32),
+            )
+        rows = x.shape[0]
+        x2d = x.view(rows, -1)
+        a_q = torch.empty(x2d.shape, dtype=torch.float8_e4m3fn, device=x.device)
+        a_sf_u8 = torch.empty(
+            (rows, 4 * scale_words(x2d.shape[1])), dtype=torch.uint8, device=x.device
+        )
+        pdl.per_token_cast(
+            x2d,
+            "e4m3",
+            SF_BLOCK,
+            round_sf=True,
+            use_packed_ue8m0=True,
+            out=(a_q, a_sf_u8),
+        )
+        return rows, a_q, a_sf_u8.view(torch.uint32)
+
     def __call__(self, x, xq, sf, partials=None) -> None:
-        """WO-A of ``x``, cast as the reference's ``act_quant`` into ``xq`` (E4M3) and
-        ``sf`` (UE8M0 bytes); ``partials`` from ``partial_specs`` on the split path."""
-        bucket = self.bucket(x.shape[0])
+        """WO-A of ``x`` (either ``(o_q, o_sf)`` MXFP8 tuple or BF16 tensor),
+        cast as the reference's ``act_quant`` into ``xq`` (E4M3) and ``sf``
+        (UE8M0 bytes); ``partials`` from ``partial_specs`` on the split path."""
+        rows, a_q, a_sf = self._cast_input(x)
+        bucket = self.bucket(rows)
+        weight = self.tilelang_weight
         if not self._tiles[bucket]["split"]:
-            self.kernels[bucket](x, self.weight, self.tilelang_weight_sf, xq, sf)
+            self.kernels[bucket](
+                a_q, a_sf, weight, self.tilelang_weight_sf, xq, sf
+            )
             return
-        self.kernels[bucket](x, self.weight, self.tilelang_weight_sf, partials)
+        self.kernels[bucket](
+            a_q, a_sf, weight, self.tilelang_weight_sf, partials
+        )
         self.reduce(partials, xq, sf)
+
+    def forward_bf16(self, x, out, partials=None) -> None:
+        rows, a_q, a_sf = self._cast_input(x)
+        if partials is None:
+            partials = torch.empty(
+                (_WO_A_SHARDS, rows, self.columns),
+                dtype=torch.float32,
+                device=a_q.device,
+            )
+        self.bf16_partials(a_q, a_sf, self.weight, self.tilelang_weight_sf, partials)
+        self.bf16_reduce(partials, out)
 
 
 class TileLangWOProjection:
@@ -266,8 +493,14 @@ class TileLangWOProjection:
         *,
         groups: int,
         rank_width: int | None = None,
+        use_mxfp8: bool = True,
+        enable_bf16_wo_a: bool = False,
     ):
-        self.a = _GroupedBF16(wo_a, groups)
+        del use_mxfp8
+        self._enable_bf16_wo_a = bool(enable_bf16_wo_a)
+        self.a = _GroupedMXFP8(
+            wo_a, groups, pack_tiles=not self._enable_bf16_wo_a
+        )
         self.b = _Weight(wo_b, 1)
         if SPLIT_FP8.get(tuple(self.b.weight.shape)):
             raise ValueError("WO-B takes WO-A's MXFP8 output: no split-K path")
@@ -283,10 +516,117 @@ class TileLangWOProjection:
         )
         self.sp_rank_groups: tuple[int, ...] = ()
         self.sp_shards: tuple[_Weight | _PeerWeight, ...] | None = None
+        self.sp_full_heads: bool = False
+        self.sp_full_groups: int = 0
+        self.sp_full_a_weight: torch.Tensor | None = None
+        self.sp_full_a_sf: torch.Tensor | None = None
+        self.sp_full_a_kernel = None
+        self.sp_full_a_kernel_small = None
+        self.sp_full_b_weight: torch.Tensor | None = None
+        self.sp_full_b_sf: torch.Tensor | None = None
+        self.sp_full_b_kernel = None
 
-    def enable_sp(self, rank_groups: tuple[int, ...]) -> None:
+    def enable_sp(
+        self, rank_groups: tuple[int, ...], *, full_heads: bool = False
+    ) -> None:
         """Record every TP rank's trimmed WO group count for SP local projection."""
         self.sp_rank_groups = tuple(int(g) for g in rank_groups)
+        world = len(self.sp_rank_groups)
+        full_groups = sum(self.sp_rank_groups)
+        full_cols = full_groups * self.rank_width
+        group_width = int(self.a.weight.shape[1])
+        self.sp_full_heads = bool(
+            full_heads
+            and world >= 2
+            and len(set(self.sp_rank_groups)) == 1
+            and self.sp_rank_groups[0] > 0
+            and full_cols % (128 * world) == 0
+            and group_width % (128 * _WO_A_SHARDS) == 0
+        )
+        self.sp_full_groups = full_groups if self.sp_full_heads else 0
+
+    def _sp_full_head_calls(
+        self,
+    ) -> tuple[prepare.TileLangCall, prepare.TileLangCall, prepare.TileLangCall] | None:
+        if not self.sp_full_heads:
+            return None
+        world = len(self.sp_rank_groups)
+        full_groups = self.sp_full_groups
+        full_cols = full_groups * self.rank_width
+        group_width = int(self.a.weight.shape[1])
+        if self.rank_width % 128 == 0:
+            tile_a = False
+            wo_a_call = prepare.call(
+                mxfp8_grouped_cast,
+                self.rank_width,
+                group_width,
+                full_groups,
+                shards=_WO_A_SHARDS,
+                block_M=128,
+                block_N=128,
+                block_K=128,
+                num_stages=2,
+                threads=256,
+                swizzle_panel=0,
+                group_outer=True,
+                tile_contiguous=False,
+                prod_regs=32,
+                cons_regs=224,
+                fast_epilogue=True,
+            )
+        else:
+            tile_a = (full_cols % TILE_WEIGHT_N == 0) and (
+                group_width % TILE_WEIGHT_K == 0
+            )
+            wo_a_call = prepare.call(
+                mxfp8_grouped_cast_tall,
+                self.rank_width,
+                group_width,
+                full_groups,
+                shards=_WO_A_SHARDS,
+                block_M=96,
+                block_N=128,
+                block_K=128,
+                num_stages=3,
+                threads=256,
+                swizzle_panel=0,
+                group_outer=True,
+                tile_contiguous=tile_a,
+            )
+        wo_a_small_call = prepare.call(
+            mxfp8_grouped_cast_tall,
+            self.rank_width,
+            group_width,
+            full_groups,
+            shards=_WO_A_SHARDS,
+            block_M=64,
+            block_N=128,
+            block_K=128,
+            num_stages=3,
+            threads=256,
+            swizzle_panel=0,
+            group_outer=True,
+            tile_contiguous=tile_a,
+        )
+        wo_b_tile = {"tile_contiguous": True} if self.hidden % TILE_WEIGHT_N == 0 else {}
+        wo_b_call = prepare.call(
+            mxfp8_gemm,
+            self.hidden,
+            full_cols,
+            block_M=128,
+            block_N=128,
+            block_K=64,
+            num_stages=4,
+            threads=256,
+            swizzle_panel=8,
+            groups=1,
+            shards=world,
+            round_shards=True,
+            prod_regs=24,
+            cons_regs=232,
+            **wo_b_tile,
+        )
+        return wo_a_call, wo_a_small_call, wo_b_call
 
     def _sp_prefill_calls(self) -> dict[int, prepare.TileLangCall]:
         if not self.sp_rank_groups:
@@ -316,14 +656,20 @@ class TileLangWOProjection:
         """Declare WO-A's and WO-B's kernels, plus SP peer WO-B shards when enabled."""
         self.a.declare_kernels()
         self.b.declare_kernels()
+        if self._enable_bf16_wo_a and self.a.columns > 0:
+            self.a.declare_bf16_kernels()
+            cols = self.a.columns
+            prepare.declare(warm=lambda c=cols: _warm_casts(c))
         if not self.sp_rank_groups:
             return
         from . import collectives, columns
 
-        sp_calls = self._sp_prefill_calls()
+        full_calls = self._sp_full_head_calls()
+        sp_calls = {} if full_calls is not None else self._sp_prefill_calls()
         world = len(self.sp_rank_groups)
         extra_calls = [
             *sp_calls.values(),
+            *(full_calls if full_calls is not None else ()),
             prepare.call(columns.zero_packs_kernel),
             prepare.call(collectives.rank_order_sum_kernel, world),
         ]
@@ -370,37 +716,81 @@ class TileLangWOProjection:
             gathered_sf = tensor_model_parallel_all_gather(padded_sf, dim=0).view(
                 world, self.hidden // 32, max_sf_words
             )
-            prefill_by_cols = {
-                cols: prepare.launch(call) for cols, call in sp_calls.items()
-            }
-            shards: list[_Weight | _PeerWeight] = []
-            for peer, peer_groups in enumerate(self.sp_rank_groups):
-                if peer == rank:
-                    shards.append(self.b)
-                    continue
-                cols = peer_groups * rank_width
+            if full_calls is None:
+                prefill_by_cols = {
+                    cols: prepare.launch(call) for cols, call in sp_calls.items()
+                }
+                shards: list[_Weight | _PeerWeight] = []
+                for peer, peer_groups in enumerate(self.sp_rank_groups):
+                    if peer == rank:
+                        shards.append(self.b)
+                        continue
+                    cols = peer_groups * rank_width
+                    sf_words = scale_words(cols)
+                    peer_w = gathered_w[peer, :, :cols].contiguous()
+                    peer_sf = gathered_sf[peer, :, :sf_words].contiguous()
+                    if (self.hidden, cols) in TILE_CONTIGUOUS_FP8:
+                        packed_peer = pack_weight_tiles(peer_w)
+                        shards.append(
+                            _PeerWeight(
+                                packed_peer.view(self.hidden, cols),
+                                peer_sf,
+                                prefill_by_cols.get(cols),
+                                tilelang_weight=packed_peer,
+                            )
+                        )
+                    else:
+                        shards.append(
+                            _PeerWeight(
+                                peer_w,
+                                peer_sf,
+                                prefill_by_cols.get(cols),
+                            )
+                        )
+                self.sp_shards = tuple(shards)
+            else:
+                self.sp_shards = None
+                cols = self.sp_rank_groups[0] * rank_width
                 sf_words = scale_words(cols)
-                peer_w = gathered_w[peer, :, :cols].contiguous()
-                peer_sf = gathered_sf[peer, :, :sf_words].contiguous()
-                if (self.hidden, cols) in TILE_CONTIGUOUS_FP8:
-                    packed_peer = pack_weight_tiles(peer_w)
-                    shards.append(
-                        _PeerWeight(
-                            packed_peer.view(self.hidden, cols),
-                            peer_sf,
-                            prefill_by_cols.get(cols),
-                            tilelang_weight=packed_peer,
-                        )
-                    )
+                full_b_w = (
+                    gathered_w[:, :, :cols]
+                    .permute(1, 0, 2)
+                    .reshape(self.hidden, world * cols)
+                    .contiguous()
+                )
+                self.sp_full_b_weight = (
+                    pack_weight_tiles(full_b_w)
+                    if self.hidden % TILE_WEIGHT_N == 0
+                    else full_b_w
+                )
+                self.sp_full_b_sf = (
+                    gathered_sf[:, :, :sf_words]
+                    .permute(1, 0, 2)
+                    .reshape(self.hidden // 32, world * sf_words)
+                    .contiguous()
+                )
+                a_w = self.a.weight
+                if getattr(self.a, "tilelang_weight_packed", False):
+                    a_w = unpack_weight_tiles(self.a.tilelang_weight, *a_w.shape)
+                full_a_w = tensor_model_parallel_all_gather(
+                    a_w.contiguous(), dim=0
+                ).contiguous()
+                if self.rank_width % 128 == 0:
+                    self.sp_full_a_weight = full_a_w
                 else:
-                    shards.append(
-                        _PeerWeight(
-                            peer_w,
-                            peer_sf,
-                            prefill_by_cols.get(cols),
-                        )
+                    tile_a = (
+                        (full_a_w.shape[0] % TILE_WEIGHT_N == 0)
+                        and (full_a_w.shape[1] % TILE_WEIGHT_K == 0)
                     )
-            self.sp_shards = tuple(shards)
+                    self.sp_full_a_weight = (
+                        pack_weight_tiles(full_a_w) if tile_a else full_a_w
+                    )
+                self.sp_full_a_sf = tensor_model_parallel_all_gather(
+                    self.a.tilelang_weight_sf.contiguous(), dim=0
+                ).contiguous()
+                self.sp_full_a_kernel = prepare.launch(full_calls[0])
+                self.sp_full_a_kernel_small = prepare.launch(full_calls[1])
+                self.sp_full_b_kernel = prepare.launch(full_calls[2])
 
         prepare.declare(lambda: extra_calls, bind=bind)
 
@@ -417,6 +807,137 @@ class TileLangWOProjection:
             and len(self.sp_shards) == sp_rows.world_size
             and 0 <= sp_rows.rank < sp_rows.world_size
         )
+
+    def can_project_sp_full_heads(self, sp_rows) -> bool:
+        """Whether full-head local SP WO-A/WO-B weights and kernels are bound."""
+        return (
+            self.sp_full_heads
+            and self.sp_full_a_weight is not None
+            and self.sp_full_a_sf is not None
+            and self.sp_full_a_kernel is not None
+            and self.sp_full_b_weight is not None
+            and self.sp_full_b_sf is not None
+            and self.sp_full_b_kernel is not None
+            and len(self.sp_rank_groups) == sp_rows.world_size
+            and 0 <= sp_rows.rank < sp_rows.world_size
+        )
+
+    def project_sp_full_heads(
+        self, o_local: torch.Tensor, sp_rows, *, then=None
+    ) -> torch.Tensor:
+        """Project local full-head attention output ``o_local`` (``[real, full_heads,
+        head_dim]`` BF16) through full WO-A and single-pass rank-order-rounded WO-B
+        without any collective exchange, returning ``[local, hidden]`` BF16."""
+        from . import columns
+
+        if not self.can_project_sp_full_heads(sp_rows):
+            raise RuntimeError(
+                "SP full-head WO weights must be bound before project_sp_full_heads"
+            )
+        local = sp_rows.local_rows
+        real = sp_rows.real_rows
+        is_mxfp8 = isinstance(o_local, tuple)
+        o_rows = o_local[0].shape[0] if is_mxfp8 else o_local.shape[0]
+        device = o_local[0].device if is_mxfp8 else o_local.device
+        if o_rows != real:
+            raise ValueError(
+                f"V4.1 SP full-head WO expects {real} local rows, got {o_rows}"
+            )
+        out = torch.empty(
+            (local, self.hidden), dtype=torch.bfloat16, device=device
+        )
+        if real:
+            full_cols = self.sp_full_groups * self.rank_width
+            xq = torch.empty(
+                (real, full_cols),
+                dtype=torch.float8_e4m3fn,
+                device=device,
+            )
+            sf = torch.empty(
+                (real, 4 * scale_words(full_cols)),
+                dtype=torch.uint8,
+                device=device,
+            )
+            if is_mxfp8:
+                o_q, o_sf = o_local
+                a_q = o_q.view(real, -1)
+                a_sf = o_sf.view(real, -1).view(torch.uint32)
+            else:
+                x2d = o_local.view(real, -1)
+                a_q = torch.empty(x2d.shape, dtype=torch.float8_e4m3fn, device=device)
+                a_sf_u8 = torch.empty(
+                    (real, 4 * scale_words(x2d.shape[1])),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                pdl.per_token_cast(
+                    x2d,
+                    "e4m3",
+                    SF_BLOCK,
+                    round_sf=True,
+                    use_packed_ue8m0=True,
+                    out=(a_q, a_sf_u8),
+                )
+                a_sf = a_sf_u8.view(torch.uint32)
+            wo_a_kernel = (
+                self.sp_full_a_kernel_small
+                if (real <= 128 and self.sp_full_a_kernel_small is not None)
+                else self.sp_full_a_kernel
+            )
+            wo_a_kernel(
+                a_q,
+                a_sf,
+                self.sp_full_a_weight,
+                self.sp_full_a_sf,
+                xq,
+                sf,
+            )
+            defer_slot = _DEFERRED_WOB_SLOT.get()
+            if defer_slot is not None and local >= 1536:
+                from spark_ds41.model.kernels import ab_ffn_split
+
+                qh = ab_ffn_split(local)
+                if 0 < qh < real:
+                    self.sp_full_b_kernel(
+                        xq[:qh],
+                        self.sp_full_b_weight,
+                        sf[:qh].view(torch.uint32),
+                        self.sp_full_b_sf,
+                        out[:qh],
+                    )
+                    held = [xq, sf, out, then]
+
+                    def _run_wob_half_b() -> None:
+                        xq_h, sf_h, out_h, then_cb = held
+                        if xq_h is None:
+                            return
+                        self.sp_full_b_kernel(
+                            xq_h[qh:real],
+                            self.sp_full_b_weight,
+                            sf_h[qh:real].view(torch.uint32),
+                            self.sp_full_b_sf,
+                            out_h[qh:real],
+                        )
+                        if real < local:
+                            columns.zero_(out_h[real:local])
+                        held[:] = [None, None, None, None]
+                        if then_cb is not None:
+                            then_cb()
+
+                    defer_slot.append(_run_wob_half_b)
+                    return out
+            self.sp_full_b_kernel(
+                xq,
+                self.sp_full_b_weight,
+                sf.view(torch.uint32),
+                self.sp_full_b_sf,
+                out[:real],
+            )
+        if real < local:
+            columns.zero_(out[real:local])
+        if then is not None:
+            then()
+        return out
 
     def _project_sp_shard(
         self,
@@ -458,7 +979,8 @@ class TileLangWOProjection:
         from spark_ds41.model import sp_prefill
         from . import collectives, columns
 
-        rows = o.shape[0]
+        is_mxfp8 = isinstance(o, tuple)
+        rows = o[0].shape[0] if is_mxfp8 else o.shape[0]
         if rows != sp_rows.num_tokens:
             raise ValueError(f"V4.1 SP WO expects {sp_rows.num_tokens} rows")
         if not self.can_project_sp(sp_rows):
@@ -467,7 +989,7 @@ class TileLangWOProjection:
         world, rank = sp_rows.world_size, sp_rows.rank
         local, padded = sp_rows.local_rows, sp_rows.padded_rows
         real = sp_rows.real_rows
-        device = o.device
+        device = o[0].device if is_mxfp8 else o.device
         cols_r = self.a.columns
         sf_bytes_r = 4 * scale_words(cols_r)
         xq_send = torch.empty(
@@ -486,7 +1008,7 @@ class TileLangWOProjection:
                     if partial_specs
                     else None
                 )
-                self.a(o.view(rows, -1), xq_flat[:rows], sf_flat[:rows], partials)
+                self.a(o, xq_flat[:rows], sf_flat[:rows], partials)
             if rows < padded:
                 columns.zero_(xq_flat[rows:])
                 columns.zero_(sf_flat[rows:])
@@ -545,13 +1067,16 @@ class TileLangWOProjection:
             return parts
         return collectives.rank_order_sum(list(parts.unbind(0)))
 
-    def __call__(self, o: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        """Project WO-A's input ``o`` ([T, heads, head_dim] contiguous BF16, as the
-        sparse MLA kernels store it) into ``out`` ([T, hidden] BF16)."""
-        rows = o.shape[0]
+    def __call__(self, o, out: torch.Tensor | None, *, direct_roce=None) -> torch.Tensor | None:
+        """Project WO-A's input ``o`` (``(o_q, o_sf)`` MXFP8 tuple or ``[T, heads, head_dim]``
+        BF16) into ``out`` ([T, hidden] BF16), or directly into SparkNet's pinned
+        send slot + doorbell when ``direct_roce`` is a ``SparknetDirectHandle``."""
+        rows = o[0].shape[0] if isinstance(o, tuple) else o.shape[0]
         if not rows:
             return out
         if self.a.columns == 0:
+            if direct_roce is not None:
+                raise RuntimeError("direct_roce requires non-empty WO-A shard")
             from . import columns
 
             columns.zero_(out[:rows])
@@ -569,8 +1094,100 @@ class TileLangWOProjection:
         )
         partials = views[0] if partial_specs else None
         xq, sf = views[-2], views[-1]
-        self.a(o.view(rows, -1), xq[:rows], sf[:rows], partials)
+        self.a(o, xq[:rows], sf[:rows], partials)
+        if (
+            direct_roce is not None
+            and rows <= DIRECT_ROCE_MAX_ROWS
+            and rows <= self.b.tilelang_decode_rows
+        ):
+            weight = getattr(self.b, "tilelang_weight", self.b.weight)
+            kernel = self.b._roce_decode_kernel(direct_roce, rows)
+            kernel(
+                xq,
+                weight,
+                sf.view(torch.uint32),
+                self.b.tilelang_weight_sf,
+                direct_roce.counters,
+                int(rows),
+                int(direct_roce.region_base),
+                int(direct_roce.send_off),
+                int(direct_roce.ctrl_off),
+                int(direct_roce.slot_bytes),
+                int(direct_roce.stage_idx),
+                int(direct_roce.rung_idx),
+            )
+            return None
         _block32_gemm(self.b, xq, sf, out, rows)
+        return out
+
+    def project_with_lora(
+        self,
+        o,
+        out: torch.Tensor,
+        lora,
+        lora_rows: torch.Tensor,
+    ) -> torch.Tensor:
+        """Project ``o`` with row-masked ``wo_a``/``wo_b`` LoRA in pure TileLang."""
+        from spark_ds41.model.lora import (
+            apply_bf16_lora_inplace,
+            apply_grouped_wo_a_lora_inplace,
+            apply_mxfp8_lora_inplace,
+        )
+
+        rows = o[0].shape[0] if isinstance(o, tuple) else o.shape[0]
+        if not rows:
+            return out
+        if self.a.columns == 0:
+            from . import columns
+
+            columns.zero_(out[:rows])
+            return out
+        scratch = current_preallocated_workspace()
+        partial_specs = self.a.partial_specs(rows)
+        if lora.wo_a is None:
+            views = _scratch(
+                (
+                    *partial_specs,
+                    *_activation_specs(
+                        rows, self.a.columns, self.b.tilelang_decode_rows
+                    ),
+                ),
+                scratch,
+            )
+            partials = views[0] if partial_specs else None
+            xq, sf = views[-2], views[-1]
+            self.a(
+                o if not isinstance(o, torch.Tensor) else o.view(rows, -1),
+                xq[:rows],
+                sf[:rows],
+                partials,
+            )
+            _block32_gemm(self.b, xq, sf, out, rows)
+            if lora.wo_b is not None:
+                apply_mxfp8_lora_inplace(
+                    xq, sf, rows, lora.wo_b[0], lora.wo_b[1], lora_rows, out
+                )
+            return out
+
+        if not self._enable_bf16_wo_a or not hasattr(self.a, "forward_bf16"):
+            raise RuntimeError(
+                "wo_a LoRA requires TileLangWOProjection(enable_bf16_wo_a=True)"
+            )
+        if not isinstance(o, torch.Tensor):
+            raise RuntimeError("wo_a LoRA requires BF16 attention output tensor")
+
+        bf16_specs = (((_WO_A_SHARDS, rows, self.a.columns), torch.float32),)
+        partials = _scratch(bf16_specs, scratch)[0]
+        z = torch.empty((rows, self.a.columns), dtype=torch.bfloat16, device=o.device)
+        self.a.forward_bf16(o.view(rows, -1), z, partials)
+        x_groups = o.view(rows, self.a.groups, -1)
+        apply_grouped_wo_a_lora_inplace(
+            x_groups, lora.wo_a[0], lora.wo_a[1], lora_rows, z
+        )
+        z_cast = cast_mxfp8(z)
+        _block32_gemm(self.b, z_cast.values, z_cast.scales, out, rows)
+        if lora.wo_b is not None:
+            apply_bf16_lora_inplace(z, lora.wo_b[0], lora.wo_b[1], lora_rows, out)
         return out
 
 

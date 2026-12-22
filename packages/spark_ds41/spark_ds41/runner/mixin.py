@@ -21,28 +21,27 @@ from spark_ds41.runner.step_kernels import (
     declare_input_batch_kernels,
     declare_staged_write_kernels,
     declare_zero_kv_blocks_kernel,
-    iter_layer_specs,
     register_drafting_warmups,
     register_input_batch_warmups,
     select_kernel_block_sizes,
 )
-from spark_ds41.sampling import (
-    greedy_verification,
-    tilelang_inputs,
-    tilelang_structured,
-    tilelang_token_counts,
-)
+from spark_ds41.sampling import tilelang_inputs
 from spark_ds41.sampling.gpu_sink import SinkAlternates, SinkSampler, SinkStepOutput
 from spark_ds41.sampling.greedy_verification import (
     greedy_rejection_sample,
+    greedy_rejection_sample_fused,
+    register_coupled_verification_warmups,
     register_greedy_verification_warmups,
     register_sampled_verification_warmups,
     sample_tokens_and_alternates_from_shards,
     sample_tokens_from_shards,
     sampled_rejection_sample_and_alternates_from_shards,
     sampled_rejection_sample_from_shards,
+    vocab_parallel_coupled_pairs,
+    vocab_parallel_coupled_pairs_from_head,
     vocab_parallel_pairs,
     vocab_parallel_pairs_from_head,
+    vocab_parallel_topk_from_head,
 )
 from spark_ds41.sampling.sink import (
     NUM_SINK_EVENT_FIELDS,
@@ -50,12 +49,10 @@ from spark_ds41.sampling.sink import (
     SinkConfig,
 )
 from spark_ds41.sampling.tilelang_inputs import logits_rows
-from spark_ds41.tilelang import prepare as tilelang_prepare
 from vllm import envs
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
-    model_parallel_is_initialized,
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
@@ -67,7 +64,6 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -76,7 +72,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_block_table_width,
 )
-from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.worker.gpu.cudagraph_utils import (
     _init_minimal_kv_cache_for_profiling,
@@ -86,7 +81,6 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejec
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.utils import add_kv_sharing_layers_to_kv_cache_groups
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
-from vllm.v1.worker.gpu.sample.sampler import Sampler
 from spark_ds41.sampling.rejection_sampler import (
     RejectionSampler as SparkRejectionSampler,
 )
@@ -130,6 +124,79 @@ class SparkModelRunnerMixin:
             _wrapped_capture_model._spark_wrapped = True  # type: ignore[attr-defined]
             cls.capture_model = _wrapped_capture_model  # type: ignore[assignment]
 
+        orig_profile_av = cls.__dict__.get("profile_adaptive_verification")
+        if callable(orig_profile_av) and not getattr(
+            orig_profile_av, "_spark_wrapped", False
+        ):
+
+            @torch.inference_mode()
+            def _wrapped_profile_adaptive_verification(self) -> None:
+                if getattr(self, "adaptive_verification", None) is not None:
+                    self._bind_dynamic_draft_depth_provider()
+                return orig_profile_av(self)
+
+            _wrapped_profile_adaptive_verification._spark_wrapped = True  # type: ignore[attr-defined]
+            cls.profile_adaptive_verification = (  # type: ignore[assignment]
+                _wrapped_profile_adaptive_verification
+            )
+
+        orig_prepare_inputs = cls.__dict__.get("prepare_inputs")
+        if callable(orig_prepare_inputs) and not getattr(
+            orig_prepare_inputs, "_spark_wrapped", False
+        ):
+
+            def _wrapped_prepare_inputs(self, *args: Any, **kwargs: Any) -> InputBatch:
+                input_batch = orig_prepare_inputs(self, *args, **kwargs)
+                return SparkModelRunnerMixin._mark_contiguous_logits_rows(
+                    self, input_batch
+                )
+
+            _wrapped_prepare_inputs._spark_wrapped = True  # type: ignore[attr-defined]
+            cls.prepare_inputs = _wrapped_prepare_inputs  # type: ignore[assignment]
+
+        orig_sample_tokens = cls.__dict__.get("sample_tokens")
+        if callable(orig_sample_tokens) and not getattr(
+            orig_sample_tokens, "_spark_wrapped", False
+        ):
+
+            def _wrapped_sample_tokens(self, grammar_output: GrammarOutput | None):
+                return SparkModelRunnerMixin._run_spark_sample_tokens(
+                    self, orig_sample_tokens, grammar_output
+                )
+
+            _wrapped_sample_tokens._spark_wrapped = True  # type: ignore[attr-defined]
+            _wrapped_sample_tokens.__wrapped__ = orig_sample_tokens  # type: ignore[attr-defined]
+            cls.sample_tokens = _wrapped_sample_tokens  # type: ignore[assignment]
+
+        orig_execute_model = cls.__dict__.get("execute_model")
+        if callable(orig_execute_model) and not getattr(
+            orig_execute_model, "_spark_wrapped", False
+        ):
+
+            def _wrapped_execute_model(
+                self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
+            ):
+                from spark_ds41.kv_offload.worker import SparkNVMeOffloadingWorker
+
+                kv_worker = SparkNVMeOffloadingWorker.get_active_worker()
+                if kv_worker is not None and kv_worker.has_pending_selective_recall:
+                    finished = getattr(scheduler_output, "finished_req_ids", None) or ()
+                    preempted = (
+                        getattr(scheduler_output, "preempted_req_ids", None) or ()
+                    )
+                    if finished or preempted:
+                        kv_worker.cancel_selective_recall(
+                            (*finished, *preempted)
+                        )
+                out = orig_execute_model(self, scheduler_output, *args, **kwargs)
+                if kv_worker is not None and kv_worker.has_pending_selective_recall:
+                    kv_worker.pump_background_cold_slabs()
+                return out
+
+            _wrapped_execute_model._spark_wrapped = True  # type: ignore[attr-defined]
+            _wrapped_execute_model.__wrapped__ = orig_execute_model  # type: ignore[attr-defined]
+            cls.execute_model = _wrapped_execute_model  # type: ignore[assignment]
+
     _REAL_CONTEXT_ALIGN = 256
     _REAL_CONTEXT_CHUNK = 4096
     _filling_real_context: bool = False
@@ -154,6 +221,142 @@ class SparkModelRunnerMixin:
             vllm_config=self.vllm_config,
         )
         bind_routed_experts_capturer(self.model, self.routed_experts_capturer)
+
+    def _spark_invalidate_segment_prep_cache(self) -> None:
+        """Drop any cached prefill-segment input/attention preparation."""
+        if getattr(self, "_spark_cached_segment_prep", None) is not None:
+            self._spark_cached_segment_prep = None
+
+    def _spark_segment_prep_cache_key(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_desc: Any,
+        num_active_loras: int,
+    ) -> tuple[Any, ...] | None:
+        """Build a strict invariance key for reusing segment 0's prepared
+        ``input_batch``, ``block_tables``, ``slot_mappings``, and
+        ``attn_metadata`` across consecutive segments of the same chunk."""
+        seg = getattr(scheduler_output, "prefill_layer_segment", None)
+        if seg is None:
+            return None
+        if (
+            getattr(self, "dcp_size", 1) != 1
+            or getattr(self, "pcp_manager", None) is not None
+            or getattr(batch_desc, "num_ubatches", 1) != 1
+            or getattr(self, "lora_config", None)
+        ):
+            return None
+        req_ids = list(scheduler_output.num_scheduled_tokens.keys())
+        if len(req_ids) != 1:
+            return None
+        req_id = req_ids[0]
+        num_tokens = int(scheduler_output.num_scheduled_tokens[req_id])
+        req_states = getattr(self, "req_states", None)
+        req_idx = (
+            req_states.req_id_to_index.get(req_id)
+            if req_states is not None
+            else None
+        )
+        if req_idx is None:
+            return None
+        num_computed_np = getattr(req_states, "num_computed_tokens_np", None)
+        if num_computed_np is None:
+            return None
+        num_computed = int(num_computed_np[req_idx])
+        return (
+            req_id,
+            req_idx,
+            num_tokens,
+            num_computed,
+            batch_desc,
+            int(num_active_loras),
+        )
+
+    def _spark_try_reuse_segment_prep(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_desc: Any,
+        num_active_loras: int,
+    ) -> tuple[Any, Any, Any, Any, Any] | None:
+        """Return cached ``(input_batch, block_tables, slot_mappings,
+        slot_mappings_by_layer, attn_metadata)`` when resuming a paused
+        prefill chunk with no intervening step or state mutation."""
+        cached = getattr(self, "_spark_cached_segment_prep", None)
+        if cached is None:
+            return None
+        seg = getattr(scheduler_output, "prefill_layer_segment", None)
+        if (
+            seg is None
+            or seg[0] <= 0
+            or scheduler_output.finished_req_ids
+            or getattr(scheduler_output, "preempted_req_ids", None)
+            or scheduler_output.scheduled_new_reqs
+            or scheduler_output.scheduled_encoder_inputs
+            or getattr(scheduler_output, "encoder_input_updates", None)
+        ):
+            self._spark_cached_segment_prep = None
+            return None
+        key = self._spark_segment_prep_cache_key(
+            scheduler_output, batch_desc, num_active_loras
+        )
+        if key is None or cached[0] != key:
+            self._spark_cached_segment_prep = None
+            return None
+        return cached[1]
+
+    def _spark_store_segment_prep(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_desc: Any,
+        num_active_loras: int,
+        prep: tuple[Any, Any, Any, Any, Any],
+    ) -> None:
+        """Cache prepared segment state for consecutive resumed segments."""
+        if getattr(scheduler_output, "prefill_segment_final", True):
+            self._spark_cached_segment_prep = None
+            return
+        key = self._spark_segment_prep_cache_key(
+            scheduler_output, batch_desc, num_active_loras
+        )
+        if key is None:
+            self._spark_cached_segment_prep = None
+            return
+        self._spark_cached_segment_prep = (key, prep)
+
+    def _spark_clear_paused_prefill(self, req_ids: Any) -> None:
+        """Drop any GPU carry held for finished or preempted paused prefills."""
+        if not req_ids:
+            return
+        self._spark_invalidate_segment_prep_cache()
+        clear_fn = getattr(getattr(self, "model", None), "clear_paused_prefill", None)
+        if callable(clear_fn):
+            clear_fn(req_ids)
+
+    def _spark_begin_prefill_layer_segment(
+        self, scheduler_output: SchedulerOutput
+    ) -> bool:
+        """Configure the model's active half-open layer slice before forward."""
+        seg = getattr(scheduler_output, "prefill_layer_segment", None)
+        if seg is None:
+            return False
+        req_ids = list(scheduler_output.num_scheduled_tokens.keys())
+        if len(req_ids) != 1:
+            raise ValueError(
+                "prefill_layer_segment requires a single scheduled prefill "
+                f"request, got {len(req_ids)}: {req_ids}"
+            )
+        set_seg = getattr(self.model, "set_prefill_layer_segment", None)
+        if not callable(set_seg):
+            raise RuntimeError(
+                f"Model {type(self.model).__name__} does not implement "
+                "set_prefill_layer_segment"
+            )
+        set_seg(
+            req_ids[0],
+            seg,
+            is_final=bool(getattr(scheduler_output, "prefill_segment_final", True)),
+        )
+        return True
 
 
     # get_kv_cache_spec is provided by canonical GPUModelRunner
@@ -1048,6 +1251,14 @@ class SparkModelRunnerMixin:
         return bt.slot_mappings[:, : input_batch.num_tokens_after_padding]
 
     def _reserve_profile_scratch(self) -> None:
+        from spark_ds41.expert_slots import GlobalExpertSlotPool
+
+        active_pool = GlobalExpertSlotPool.get_active_pool()
+        if active_pool is not None and not active_pool._allocated:
+            active_pool.finalize_allocation()
+            from spark_ds41.worker.mem_utils import reclaim_uma_memory
+
+            reclaim_uma_memory(self.device, synchronize=False)
         model_lanes: dict[int, set[int]] = {}
         lane_modules: list[tuple[torch.nn.Module, int]] = []
         for model, lane in (
@@ -1082,6 +1293,22 @@ class SparkModelRunnerMixin:
                         reserve(self.max_num_tokens)
                     else:
                         reserve()
+        target_model = self.get_model()
+        lora_rt = None
+        for cand in (
+            target_model,
+            getattr(target_model, "model", None),
+            getattr(getattr(target_model, "language_model", None), "model", None),
+        ):
+            lora_rt = getattr(cand, "lora_runtime", None) if cand is not None else None
+            if lora_rt is not None:
+                break
+        if lora_rt is None:
+            from spark_ds41.model import lora as lora_mod
+
+            lora_rt = lora_mod.get_active_lora_runtime()
+        if lora_rt is not None:
+            lora_rt.reserve_profile_scratch(self.max_num_tokens)
         try:
             mgr = current_workspace_manager()
         except AssertionError:
@@ -1204,9 +1431,63 @@ class SparkModelRunnerMixin:
             return super().capture_model(profile_only=profile_only)
         return self._capture_speculator_only(profile_only=profile_only)
 
+    def _bind_dynamic_draft_depth_provider(self) -> None:
+        av = getattr(self, "adaptive_verification", None)
+        spec = getattr(self, "speculator", None)
+        if av is None:
+            return
+        ms = getattr(self, "model_state", None)
+        if ms is not None and getattr(ms, "_lite_req_ids", None) is not None:
+            av._lite_req_ids = ms._lite_req_ids
+        if (
+            spec is not None
+            and getattr(av, "_draft_depth_provider", None) is None
+        ):
+            supports = getattr(spec, "_supports_dynamic_draft_depth", None)
+            provider = getattr(spec, "get_slot_draft_depths", None)
+            if callable(supports) and supports() and callable(provider):
+                av._draft_depth_provider = provider
+        cg_mgr = getattr(self, "cudagraph_manager", None)
+        if (
+            cg_mgr is not None
+            and hasattr(cg_mgr, "dispatch")
+            and not getattr(cg_mgr, "_spark_av_mql_wrapped", False)
+        ):
+            orig_dispatch = cg_mgr.dispatch
+
+            def _wrapped_dispatch(
+                num_reqs,
+                num_tokens,
+                uniform_token_count,
+                num_active_loras,
+                max_query_len=None,
+                num_ubatches=1,
+            ):
+                av_mql = getattr(av, "_batch_max_query_len", None)
+                av._batch_max_query_len = None
+                if (
+                    av_mql is not None
+                    and av_mql > 0
+                    and max_query_len is not None
+                    and av_mql < max_query_len
+                ):
+                    max_query_len = av_mql
+                return orig_dispatch(
+                    num_reqs,
+                    num_tokens,
+                    uniform_token_count,
+                    num_active_loras,
+                    max_query_len=max_query_len,
+                    num_ubatches=num_ubatches,
+                )
+
+            cg_mgr.dispatch = _wrapped_dispatch
+            cg_mgr._spark_av_mql_wrapped = True
+
     def profile_adaptive_verification(self) -> None:
         if self.adaptive_verification is None:
             return
+        self._bind_dynamic_draft_depth_provider()
         if hasattr(self.adaptive_verification, "warm_tail_shapes"):
             assert self.cudagraph_manager is not None
             self.adaptive_verification.warm_tail_shapes(
@@ -1275,6 +1556,27 @@ class SparkModelRunnerMixin:
                 "on" if self._sampled_verification else "off",
             )
         return self._sampled_verification
+
+    def _coupled_verification_available(self) -> bool:
+        cached = getattr(self, "_coupled_verification", None)
+        if cached is None:
+            from spark_ds41.tilelang.vocab import is_cert_sampled_enabled
+
+            cached = bool(
+                self._greedy_verification_available()
+                and self.rejection_sampler is not None
+                and hasattr(self.speculator, "_coupled_temperature")
+                and getattr(self.speculator, "draft_logits", None) is None
+                and self.sampler is not None
+                and not getattr(self.sampler, "use_fp64_gumbel", False)
+            )
+            self._coupled_verification = cached
+            logger.info(
+                "Coupled Gumbel-Max verification from vocabulary shards (CERT=2=%s): %s",
+                "on" if is_cert_sampled_enabled() else "off",
+                "on" if cached else "off",
+            )
+        return cached
 
     def declare_step_kernels(self) -> None:
         """Declare the kernels that input preparation, sampling, greedy
@@ -1403,6 +1705,7 @@ class SparkModelRunnerMixin:
                 + tilelang_inputs.scatter_rows_calls(
                     torch.int64, torch.float32, gather=False
                 )
+                + tilelang_inputs.scatter_rows_pair_calls(torch.int64, torch.float32)
                 # The new requests' confidences (apply_staged_writes).
                 + tilelang_inputs.fill_rows_calls(torch.int64, torch.float32)
             )
@@ -1502,16 +1805,35 @@ class SparkModelRunnerMixin:
                     vocab_size=vocab_size,
                     logits_mode=self.sampler.logprobs_mode
                     in ("raw_logits", "processed_logits"),
+                    hidden_dtypes=(self.dtype,),
                 )
-            elif self._use_spark_tilelang:
+            elif getattr(self, "_use_spark_tilelang", False):
                 from spark_ds41.sampling import tilelang_sampling
 
                 tilelang_sampling.declare(
-                    lambda: tilelang_sampling.quarantine_calls(NUM_SINK_EVENT_FIELDS)
+                    lambda: tilelang_sampling.quarantine_calls(
+                        NUM_SINK_EVENT_FIELDS, (self.dtype,)
+                    )
                 )
         if self.rejection_sampler is not None and self._greedy_verification_available():
             assert head is not None and processor is not None
             shard = head.shard_indices
+            sink_obj = getattr(self, "sink", None)
+            greedy_num_alts = (
+                int(sink_obj.num_alternates)
+                if sink_obj is not None and getattr(sink_obj, "rejection", False)
+                else 0
+            )
+            greedy_step_widths = tuple(
+                dict.fromkeys(
+                    (
+                        num_draft_steps,
+                        self.rejection_sampler.num_speculative_steps,
+                    )
+                    if num_draft_steps > 0
+                    else (self.rejection_sampler.num_speculative_steps,)
+                )
+            )
             register_greedy_verification_warmups(
                 logits_dtype=(processor.head_dtype or head.weight.dtype),
                 logits_stride=head.num_embeddings_per_partition,
@@ -1519,17 +1841,54 @@ class SparkModelRunnerMixin:
                 vocab_start=shard.org_vocab_start_index,
                 tp_size=get_tensor_model_parallel_world_size(),
                 num_speculative_steps=self.rejection_sampler.num_speculative_steps,
-                step_widths=tuple(
-                    dict.fromkeys(
-                        (
-                            num_draft_steps,
-                            self.rejection_sampler.num_speculative_steps,
-                        )
-                        if num_draft_steps > 0
-                        else (self.rejection_sampler.num_speculative_steps,)
-                    )
-                ),
+                step_widths=greedy_step_widths,
+                num_alternates=greedy_num_alts,
             )
+            from spark_ds41.lite import get_lite_config
+
+            tcfg = get_lite_config(getattr(self, "vllm_config", None))
+            if (
+                tcfg.enabled
+                and tcfg.speculative.relax_acceptance
+                and hasattr(head, "packed_bf16_exponent_base")
+            ):
+                from spark_ds41.sampling.lite_greedy import (
+                    declare_lite_greedy_kernels,
+                )
+
+                lite_top_k = max(
+                    int(tcfg.speculative.relax_top_k),
+                    int(sink_obj.num_candidates)
+                    if sink_obj is not None and getattr(sink_obj, "rejection", False)
+                    else 2,
+                )
+                declare_lite_greedy_kernels(
+                    step_widths=greedy_step_widths,
+                    tp_size=get_tensor_model_parallel_world_size(),
+                    k=lite_top_k,
+                    num_alternates=greedy_num_alts,
+                )
+            if self._coupled_verification_available():
+                coupled_top_ks: list[int] = [1]
+                if sink_obj is not None and getattr(sink_obj, "rejection", False):
+                    coupled_top_ks.append(int(sink_obj.num_candidates))
+                if tcfg.enabled and tcfg.speculative.relax_acceptance:
+                    coupled_top_ks.append(
+                        max(
+                            int(tcfg.speculative.relax_top_k),
+                            int(sink_obj.num_candidates)
+                            if sink_obj is not None
+                            and getattr(sink_obj, "rejection", False)
+                            else 2,
+                        )
+                    )
+                register_coupled_verification_warmups(
+                    logits_dtype=(processor.head_dtype or head.weight.dtype),
+                    tp_size=get_tensor_model_parallel_world_size(),
+                    num_speculative_steps=self.rejection_sampler.num_speculative_steps,
+                    step_widths=greedy_step_widths,
+                    top_ks=tuple(dict.fromkeys(coupled_top_ks)),
+                )
         if (
             self.rejection_sampler is not None
             and getattr(self, "_sampled_verification_available", lambda: False)()
@@ -1683,14 +2042,139 @@ class SparkModelRunnerMixin:
             grammar_output is not None,
         )
 
+    def _lite_special_token_ids(self) -> tuple[int, int, int, int, int]:
+        from spark_ds41.sampling.lite_greedy import (
+            DEFAULT_DSML_TOKEN_ID,
+            DEFAULT_EOS_TOKEN_ID,
+            DEFAULT_SPECIAL_ID_FLOOR,
+            DEFAULT_THINK_END_ID,
+            DEFAULT_THINK_START_ID,
+        )
+
+        cached = getattr(self, "_cached_lite_special_ids", None)
+        if cached is not None:
+            return cached
+        rcfg = getattr(getattr(self, "vllm_config", None), "reasoning_config", None)
+        start_ids = getattr(rcfg, "reasoning_start_token_ids", None) or ()
+        nat_end_ids = getattr(rcfg, "natural_reasoning_end_token_ids", None) or ()
+        end_ids = getattr(rcfg, "reasoning_end_token_ids", None) or ()
+        think_start = int(start_ids[0]) if start_ids else DEFAULT_THINK_START_ID
+        if nat_end_ids:
+            think_end = int(nat_end_ids[-1])
+        elif DEFAULT_THINK_END_ID in end_ids:
+            think_end = DEFAULT_THINK_END_ID
+        elif end_ids:
+            think_end = int(end_ids[-1])
+        else:
+            think_end = DEFAULT_THINK_END_ID
+        hf_cfg = getattr(getattr(self, "model_config", None), "hf_config", None)
+        raw_eos = getattr(hf_cfg, "eos_token_id", None)
+        if isinstance(raw_eos, (list, tuple)):
+            eos_id = int(raw_eos[0]) if raw_eos else DEFAULT_EOS_TOKEN_ID
+        elif isinstance(raw_eos, int):
+            eos_id = int(raw_eos)
+        else:
+            eos_id = DEFAULT_EOS_TOKEN_ID
+        special_floor = min(think_start, DEFAULT_SPECIAL_ID_FLOOR)
+        ids = (
+            think_start,
+            think_end,
+            DEFAULT_DSML_TOKEN_ID,
+            eos_id,
+            special_floor,
+        )
+        self._cached_lite_special_ids = ids
+        return ids
+
+    def _lite_thinking_pulse_steps(self, sampler: Any) -> int:
+        tbs = getattr(sampler, "thinking_budget_state", None)
+        end_ids_obj = getattr(tbs, "reasoning_end_token_ids", None)
+        if end_ids_obj is not None and hasattr(end_ids_obj, "numel"):
+            return max(2, int(end_ids_obj.numel()))
+        if isinstance(end_ids_obj, (list, tuple)):
+            return max(2, len(end_ids_obj))
+        rcfg = getattr(getattr(self, "vllm_config", None), "reasoning_config", None)
+        rcfg_end = getattr(rcfg, "reasoning_end_token_ids", None) or ()
+        return max(2, len(rcfg_end))
+
+    def _sync_lite_thinking_budget(self, input_batch: InputBatch) -> None:
+        """Pulse ``sampler.set_forced_thinking_end`` for ``max(2, len(end_ids))`` decode
+        steps when a ``lite`` slot reaches ``lite.thinking_token_budget`` without an
+        explicit budget."""
+        ms = getattr(self, "model_state", None)
+        sampler = getattr(self, "sampler", None)
+        if ms is None or sampler is None:
+            return
+        auto_slots = getattr(ms, "_lite_auto_budget_slots", None)
+        pulse_steps = getattr(ms, "_lite_budget_pulse_steps", None)
+        if not auto_slots and not pulse_steps:
+            return
+        tcfg = getattr(ms, "_lite_cfg", None)
+        budget = getattr(tcfg, "thinking_token_budget", None) if tcfg is not None else None
+        if budget is None or budget <= 0:
+            if pulse_steps:
+                pulse_steps.clear()
+                sampler.set_forced_thinking_end(set())
+            return
+        done_slots = ms._lite_budget_done_slots
+        req_states = getattr(self, "req_states", None)
+        if req_states is None:
+            return
+        computed_np = getattr(req_states, "num_computed_tokens_np", None)
+        prompt_len_obj = getattr(req_states, "prompt_len", None)
+        prompt_np = getattr(prompt_len_obj, "np", None)
+        if computed_np is None or prompt_np is None:
+            return
+
+        pulse_fn = getattr(self, "_lite_thinking_pulse_steps", None)
+        pulse_len = (
+            pulse_fn(sampler)
+            if callable(pulse_fn)
+            else SparkModelRunnerMixin._lite_thinking_pulse_steps(self, sampler)
+        )
+        active_forced: set[int] = set()
+        batch_slots = input_batch.idx_mapping_np[: input_batch.num_reqs]
+        for raw_slot in batch_slots:
+            slot = int(raw_slot)
+            if slot not in auto_slots or slot in done_slots:
+                continue
+            gen_tokens = int(computed_np[slot]) - int(prompt_np[slot])
+            if gen_tokens < budget:
+                continue
+            step_num = int(pulse_steps.get(slot, 0))
+            if step_num < pulse_len:
+                active_forced.add(slot)
+                pulse_steps[slot] = step_num + 1
+            else:
+                pulse_steps.pop(slot, None)
+                done_slots.add(slot)
+
+        # Preserve any non-scheduled slot mid-pulse until its next decode step.
+        batch_slot_set = {int(s) for s in batch_slots}
+        for slot, step_num in list(pulse_steps.items()):
+            if (
+                slot not in batch_slot_set
+                and 0 < step_num < pulse_len
+                and slot in auto_slots
+            ):
+                active_forced.add(slot)
+
+        if active_forced or getattr(
+            sampler.thinking_budget_state, "_forced_reqs", None
+        ):
+            sampler.set_forced_thinking_end(active_forced)
+
     def _verify_greedily(
         self,
         sample_hidden_states: torch.Tensor,
         input_batch: InputBatch,
         sink_flags: torch.Tensor | None = None,
+        *,
+        cut_cols: torch.Tensor | None = None,
     ) -> SamplerOutput:
         """The rejection sampler's output for an all-greedy step, without the
-        logits all-gather: the same committed tokens, bit for bit."""
+        logits all-gather: exact argmax for stock requests, and guarded near-tie
+        top-K acceptance for marked ``lite`` requests."""
         assert self.rejection_sampler is not None and self.sampler is not None
         head = self._language_model().lm_head
         shard = head.shard_indices
@@ -1701,9 +2185,53 @@ class SparkModelRunnerMixin:
         has_min_tokens = bool(
             callable(any_min_tokens) and any_min_tokens(input_batch.idx_mapping_np)
         )
+        ms = getattr(self, "model_state", None)
+        tcfg = getattr(ms, "_lite_cfg", None)
+        lite_ids = getattr(ms, "_lite_req_ids", None)
+        lite_reqs_buf = getattr(ms, "lite_requests", None)
+        has_lite_relax = bool(
+            tcfg is not None
+            and tcfg.enabled
+            and tcfg.speculative.relax_acceptance
+            and lite_ids
+            and lite_reqs_buf is not None
+            and not lite_ids.isdisjoint(input_batch.req_ids)
+            and not has_min_tokens
+            and hasattr(head, "tilelang_vocab_greedy")
+            and hasattr(head, "packed_bf16_exponent_base")
+            and (not rejection or self.sink.num_candidates <= 16)
+        )
         local_logits: torch.Tensor | None = None
         row_topk: torch.Tensor | None = None
-        if (
+        pairs: torch.Tensor | None = None
+        lite_top_k: int = 0
+        if has_lite_relax:
+            assert tcfg is not None
+            lite_top_k = max(
+                int(tcfg.speculative.relax_top_k),
+                int(self.sink.num_candidates) if rejection and self.sink is not None else 2,
+            )
+            if rejection:
+                assert self.sink is not None and sink_flags is not None
+                if cut_cols is None:
+                    cut_cols = self.sink.cut_cols(
+                        sink_flags,
+                        drafts,
+                        input_batch.cu_num_logits,
+                        input_batch.num_reqs,
+                        shard.org_vocab_start_index,
+                        shard.num_org_elements,
+                    )
+            row_topk = vocab_parallel_topk_from_head(
+                head,
+                sample_hidden_states,
+                shard.num_org_elements,
+                shard.org_vocab_start_index,
+                tp_size,
+                cut_cols=cut_cols if rejection else None,
+                top_k=lite_top_k,
+            )
+        elif (
             not has_min_tokens
             and hasattr(head, "tilelang_vocab_greedy")
             and (
@@ -1720,15 +2248,16 @@ class SparkModelRunnerMixin:
                     "Using certified W_q screened greedy verification under sink rejection (top_k=%d)",
                     self.sink.num_candidates,
                 )
-                cut_cols = self.sink.cut_cols(
-                    sink_flags,
-                    drafts,
-                    input_batch.cu_num_logits,
-                    input_batch.num_reqs,
-                    shard.org_vocab_start_index,
-                    shard.num_org_elements,
-                )
-                pairs, row_topk = vocab_parallel_pairs_from_head(
+                if cut_cols is None:
+                    cut_cols = self.sink.cut_cols(
+                        sink_flags,
+                        drafts,
+                        input_batch.cu_num_logits,
+                        input_batch.num_reqs,
+                        shard.org_vocab_start_index,
+                        shard.num_org_elements,
+                    )
+                row_topk = vocab_parallel_topk_from_head(
                     head,
                     sample_hidden_states,
                     shard.num_org_elements,
@@ -1784,20 +2313,75 @@ class SparkModelRunnerMixin:
             ),
             self.rejection_sampler.num_speculative_steps,
         )
-        sampled, num_sampled = greedy_rejection_sample(
-            pairs,
-            drafts,
-            input_batch.cu_num_logits,
-            greedy_steps,
-        )
-        num_sampled, num_rejected = get_num_sampled_and_rejected(
-            num_sampled,
-            input_batch.seq_lens,
-            input_batch.cu_num_logits,
-            input_batch.idx_mapping,
-            self.sampler.req_states.prefill_len.gpu,
-            dead_row_cut=getattr(self, "_dead_row_cut", None),
-        )
+        dead_row_cut = getattr(self, "_dead_row_cut", None)
+        fused_alts: torch.Tensor | None = None
+        if has_lite_relax and row_topk is not None:
+            from spark_ds41.sampling.lite_greedy import (
+                lite_greedy_rejection_sample_fused,
+            )
+
+            assert tcfg is not None and lite_reqs_buf is not None
+            ts_id, te_id, dsml_id, eos_id, sp_floor = self._lite_special_token_ids()
+            sampled, num_sampled, num_rejected, fused_alts = (
+                lite_greedy_rejection_sample_fused(
+                    row_topk,
+                    drafts,
+                    input_batch.cu_num_logits,
+                    greedy_steps,
+                    input_batch.seq_lens,
+                    input_batch.idx_mapping,
+                    self.sampler.req_states.prefill_len.gpu,
+                    lite_reqs_buf.gpu,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.total_len.gpu,
+                    k=lite_top_k,
+                    relax_top_k=tcfg.speculative.relax_top_k,
+                    relax_max_gap=tcfg.speculative.relax_max_gap,
+                    think_relax_max_gap=tcfg.speculative.think_relax_max_gap,
+                    anti_repeat_window=tcfg.speculative.anti_repeat_window,
+                    think_start_id=ts_id,
+                    think_end_id=te_id,
+                    dsml_token_id=dsml_id,
+                    eos_token_id=eos_id,
+                    special_id_floor=sp_floor,
+                    dead_row_cut=dead_row_cut,
+                    num_alternates=(
+                        int(self.sink.num_alternates)
+                        if rejection and self.sink is not None
+                        else 0
+                    ),
+                )
+            )
+        elif row_topk is not None:
+            assert self.sink is not None
+            sampled, num_sampled, num_rejected, fused_alts = (
+                greedy_rejection_sample_fused(
+                    row_topk,
+                    drafts,
+                    input_batch.cu_num_logits,
+                    greedy_steps,
+                    input_batch.seq_lens,
+                    input_batch.idx_mapping,
+                    self.sampler.req_states.prefill_len.gpu,
+                    dead_row_cut=dead_row_cut,
+                    pair_width=2 * self.sink.num_candidates,
+                    idx_offset=self.sink.num_candidates,
+                    k=self.sink.num_candidates,
+                    num_alternates=self.sink.num_alternates,
+                )
+            )
+        else:
+            assert pairs is not None
+            sampled, num_sampled, num_rejected, _ = greedy_rejection_sample_fused(
+                pairs,
+                drafts,
+                input_batch.cu_num_logits,
+                greedy_steps,
+                input_batch.seq_lens,
+                input_batch.idx_mapping,
+                self.sampler.req_states.prefill_len.gpu,
+                dead_row_cut=dead_row_cut,
+            )
         output = SamplerOutput(
             sampled_token_ids=sampled,
             logprobs_tensors=None,
@@ -1807,7 +2391,17 @@ class SparkModelRunnerMixin:
         )
         if rejection:
             assert self.sink is not None
-            if row_topk is not None:
+            if self.sink.num_alternates == 0:
+                output.sink_alternates = SinkAlternates(
+                    torch.empty(
+                        (input_batch.num_reqs, 0),
+                        dtype=torch.int64,
+                        device=sample_hidden_states.device,
+                    )
+                )
+            elif fused_alts is not None:
+                output.sink_alternates = SinkAlternates(fused_alts)
+            elif row_topk is not None:
                 output.sink_alternates = SinkAlternates(
                     self.sink.alternates_of_greedy_top_candidates(
                         row_topk,
@@ -1828,6 +2422,373 @@ class SparkModelRunnerMixin:
                         shard.org_vocab_start_index,
                         shard.num_org_elements,
                         tp_size,
+                    )
+                )
+        return output
+
+    def _batch_verifies_coupled(
+        self,
+        idx_mapping_np: np.ndarray,
+        req_ids: list[str] | tuple[str, ...],
+        num_reqs: int,
+        num_draft_tokens: int,
+        has_structured_output: bool,
+    ) -> bool:
+        """Whether a batch routes through Coupled Gumbel-Max verification
+        (lossless scale=1.0, CERT=2, relax=False for stock T > 0 batches;
+        lite T > 0 uses configured gcouple_scale while lite T == 0 in mixed
+        batches retains guarded near-tie relaxation; requires no top_p/top_k/
+        penalties, grammar, or logprobs)."""
+        if (
+            has_structured_output
+            or num_reqs == 0
+            or num_draft_tokens == 0
+            or not self._coupled_verification_available()
+        ):
+            return False
+        assert self.sampler is not None
+        any_full_vocab = getattr(
+            self.sampler, "any_full_vocab_logits_processing", None
+        )
+        needs_full_vocab = (
+            any_full_vocab(idx_mapping_np)
+            if callable(any_full_vocab)
+            else bool(np.any(self.sampler.needs_logits_processing[idx_mapping_np]))
+        )
+        if needs_full_vocab or self.sampler.get_logprobs_dims(idx_mapping_np) is not None:
+            return False
+        states = self.sampler.sampling_states
+        return bool(np.any(states.temperature.np[idx_mapping_np[:num_reqs]] > 0.0))
+
+    def _verifies_coupled(
+        self,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+    ) -> bool:
+        return self._batch_verifies_coupled(
+            input_batch.idx_mapping_np,
+            input_batch.req_ids,
+            input_batch.num_reqs,
+            input_batch.num_draft_tokens,
+            grammar_output is not None,
+        )
+
+    def _coupled_lite_greedy_mask(
+        self,
+        idx_mapping_np: np.ndarray,
+        num_reqs: int,
+        lite_np: np.ndarray,
+        temps_np: np.ndarray,
+    ) -> tuple[bool, torch.Tensor | None]:
+        """Build a CUDA-graph-safe per-slot int32 mask that is ``1`` ONLY on
+        ``(lite == 1 and T == 0.0)`` slots so ``T == 0`` lite requests keep
+        guarded near-tie relaxation in mixed ``T > 0`` batches while all ``T > 0``
+        requests and all stock requests verify with 0-ULP exactness."""
+        batch_slots = idx_mapping_np[:num_reqs]
+        has_greedy_lite = False
+        for raw_slot in batch_slots:
+            s = int(raw_slot)
+            if 0 <= s < len(lite_np) and lite_np[s] != 0 and float(temps_np[s]) == 0.0:
+                has_greedy_lite = True
+                break
+        if not has_greedy_lite:
+            return False, None
+        cap = int(len(lite_np))
+        gpu_buf = getattr(self, "_coupled_lite_greedy_gpu", None)
+        if gpu_buf is None or gpu_buf.shape[0] < cap or gpu_buf.device != self.device:
+            gpu_buf = torch.zeros(cap, dtype=torch.int32, device=self.device)
+            self._coupled_lite_greedy_gpu = gpu_buf
+        if gpu_buf.is_cuda:
+            ring = getattr(self, "_coupled_lite_greedy_ring", None)
+            if ring is None or ring.shape[1] < cap:
+                ring = torch.zeros((4, cap), dtype=torch.int32, pin_memory=True)
+                self._coupled_lite_greedy_ring = ring
+                self._coupled_lite_greedy_ring_idx = 0
+            rslot = (getattr(self, "_coupled_lite_greedy_ring_idx", 0) + 1) & 3
+            self._coupled_lite_greedy_ring_idx = rslot
+            host_np = ring.numpy()[rslot, :cap]
+            host_np.fill(0)
+        else:
+            host_np = np.zeros(cap, dtype=np.int32)
+        for raw_slot in batch_slots:
+            s = int(raw_slot)
+            if 0 <= s < cap and lite_np[s] != 0 and float(temps_np[s]) == 0.0:
+                host_np[s] = 1
+        if gpu_buf.is_cuda:
+            ring = self._coupled_lite_greedy_ring
+            gpu_buf[:cap].copy_(ring[self._coupled_lite_greedy_ring_idx, :cap], non_blocking=True)
+        else:
+            gpu_buf[:cap].copy_(torch.from_numpy(host_np))
+        return True, gpu_buf
+
+    def _verify_coupled(
+        self,
+        sample_hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        sink_flags: torch.Tensor | None = None,
+    ) -> SamplerOutput:
+        """Exact Coupled Gumbel-Max verification across mixed ``T == 0`` and
+        ``T > 0`` batches containing ``lite`` requests, using lossless ``CERT=2``
+        ``W_q`` Cauchy-Schwarz screening when ``rows <= cert_max_rows()``, while
+        preserving guarded near-tie top-K relaxation on ``T == 0`` lite rows."""
+        from spark_ds41.tilelang.vocab import cert_max_rows, is_cert_sampled_enabled
+
+        assert self.rejection_sampler is not None and self.sampler is not None
+        if hasattr(input_batch, "ensure_expanded_idx_mapping"):
+            input_batch.ensure_expanded_idx_mapping(self.input_buffers)
+        head = self._language_model().lm_head
+        shard = head.shard_indices
+        tp_size = get_tensor_model_parallel_world_size()
+        drafts, pos = logits_rows(input_batch)
+        rejection = (
+            sink_flags is not None
+            and self.sink is not None
+            and self.sink.rejection
+        )
+        any_min_tokens = getattr(self.sampler, "any_shard_min_tokens_mask", None)
+        has_min_tokens = bool(
+            callable(any_min_tokens) and any_min_tokens(input_batch.idx_mapping_np)
+        )
+        ms = getattr(self, "model_state", None)
+        tcfg = getattr(ms, "_lite_cfg", None)
+        lite_reqs_buf = getattr(ms, "lite_requests", None)
+        has_lite_greedy_relax = False
+        coupled_lite_mask_gpu: torch.Tensor | None = None
+        if (
+            tcfg is not None
+            and tcfg.enabled
+            and tcfg.speculative.relax_acceptance
+            and lite_reqs_buf is not None
+            and not has_min_tokens
+            and (not rejection or self.sink.num_candidates <= 16)
+        ):
+            has_lite_greedy_relax, coupled_lite_mask_gpu = (
+                self._coupled_lite_greedy_mask(
+                    input_batch.idx_mapping_np,
+                    input_batch.num_reqs,
+                    lite_reqs_buf.np,
+                    self.sampler.sampling_states.temperature.np,
+                )
+            )
+
+        if has_lite_greedy_relax:
+            assert tcfg is not None
+            top_k = max(
+                int(tcfg.speculative.relax_top_k),
+                int(self.sink.num_candidates) if rejection and self.sink is not None else 2,
+            )
+        elif rejection and self.sink is not None:
+            top_k = int(self.sink.num_candidates)
+        else:
+            top_k = 1
+
+        num_rows = int(sample_hidden_states.shape[0])
+        use_cert = (
+            is_cert_sampled_enabled()
+            and num_rows <= cert_max_rows()
+            and not has_min_tokens
+            and hasattr(head, "packed_bf16_exponent_base")
+            and top_k <= 16
+        )
+        row_topk: torch.Tensor | None = None
+        if use_cert:
+            cut_cols = None
+            if rejection:
+                assert self.sink is not None and sink_flags is not None
+                cut_cols = self.sink.cut_cols(
+                    sink_flags,
+                    drafts,
+                    input_batch.cu_num_logits,
+                    input_batch.num_reqs,
+                    shard.org_vocab_start_index,
+                    shard.num_org_elements,
+                )
+            out = vocab_parallel_coupled_pairs_from_head(
+                head,
+                sample_hidden_states,
+                shard.num_org_elements,
+                shard.org_vocab_start_index,
+                tp_size,
+                input_batch.expanded_idx_mapping,
+                self.sampler.sampling_states.temperature.gpu,
+                self.sampler.sampling_states.seeds.gpu,
+                pos,
+                cut_cols=cut_cols,
+                top_k=top_k,
+            )
+            if top_k > 1:
+                pairs, row_topk = out
+            else:
+                pairs = out
+        else:
+            local_logits = self.model.compute_logits_local(sample_hidden_states)
+            if has_min_tokens:
+                self.sampler.apply_shard_min_tokens_mask(
+                    local_logits,
+                    input_batch.expanded_idx_mapping,
+                    input_batch.idx_mapping_np,
+                    pos,
+                    shard.org_vocab_start_index,
+                    shard.num_org_elements,
+                )
+            if rejection:
+                assert self.sink is not None and sink_flags is not None
+                self.sink.cut(
+                    local_logits,
+                    sink_flags,
+                    drafts,
+                    input_batch.cu_num_logits,
+                    input_batch.num_reqs,
+                    shard.org_vocab_start_index,
+                    shard.num_org_elements,
+                )
+            out = vocab_parallel_coupled_pairs(
+                local_logits,
+                shard.num_org_elements,
+                shard.org_vocab_start_index,
+                tp_size,
+                input_batch.expanded_idx_mapping,
+                self.sampler.sampling_states.temperature.gpu,
+                self.sampler.sampling_states.seeds.gpu,
+                pos,
+                top_k=top_k,
+            )
+            if top_k > 1:
+                pairs, row_topk = out
+            else:
+                pairs = out
+
+        verify_steps = min(
+            getattr(
+                self,
+                "_step_draft_steps",
+                self.rejection_sampler.num_speculative_steps,
+            ),
+            self.rejection_sampler.num_speculative_steps,
+        )
+        drafts_per_req = input_batch.num_draft_tokens_per_req
+        if verify_steps < self.rejection_sampler.num_speculative_steps and not (
+            drafts_per_req is None
+            or min(int(drafts_per_req.max(initial=0)), input_batch.num_draft_tokens)
+            <= verify_steps
+        ):
+            verify_steps = self.rejection_sampler.num_speculative_steps
+
+        dead_row_cut = getattr(self, "_dead_row_cut", None)
+        fused_alts: torch.Tensor | None = None
+        if has_lite_greedy_relax:
+            from spark_ds41.sampling.lite_greedy import (
+                lite_greedy_rejection_sample_fused,
+            )
+
+            assert (
+                tcfg is not None
+                and row_topk is not None
+                and coupled_lite_mask_gpu is not None
+            )
+            think_start, think_end, dsml_id, eos_id, special_floor = (
+                self._lite_special_token_ids()
+            )
+            ms.sync_lite_requests_device()
+            sampled, num_sampled, num_rejected, fused_alts = (
+                lite_greedy_rejection_sample_fused(
+                    row_topk,
+                    drafts,
+                    input_batch.cu_num_logits,
+                    verify_steps,
+                    input_batch.seq_lens,
+                    input_batch.idx_mapping,
+                    self.sampler.req_states.prefill_len.gpu,
+                    coupled_lite_mask_gpu,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.total_len.gpu,
+                    k=top_k,
+                    relax_top_k=tcfg.speculative.relax_top_k,
+                    relax_max_gap=tcfg.speculative.relax_max_gap,
+                    think_relax_max_gap=tcfg.speculative.think_relax_max_gap,
+                    anti_repeat_window=tcfg.speculative.anti_repeat_window,
+                    think_start_id=think_start,
+                    think_end_id=think_end,
+                    dsml_token_id=dsml_id,
+                    eos_token_id=eos_id,
+                    special_id_floor=special_floor,
+                    dead_row_cut=dead_row_cut,
+                    num_alternates=(
+                        int(self.sink.num_alternates)
+                        if rejection and self.sink is not None
+                        else 0
+                    ),
+                )
+            )
+        elif (
+            rejection
+            and self.sink is not None
+            and row_topk is not None
+            and self.sink.num_alternates > 0
+        ):
+            sampled, num_sampled, num_rejected, fused_alts = (
+                greedy_rejection_sample_fused(
+                    row_topk,
+                    drafts,
+                    input_batch.cu_num_logits,
+                    verify_steps,
+                    input_batch.seq_lens,
+                    input_batch.idx_mapping,
+                    self.sampler.req_states.prefill_len.gpu,
+                    dead_row_cut=dead_row_cut,
+                    pair_width=2 * self.sink.num_candidates,
+                    idx_offset=self.sink.num_candidates,
+                    k=self.sink.num_candidates,
+                    num_alternates=self.sink.num_alternates,
+                )
+            )
+        else:
+            sampled, num_sampled, num_rejected, _ = greedy_rejection_sample_fused(
+                pairs,
+                drafts,
+                input_batch.cu_num_logits,
+                verify_steps,
+                input_batch.seq_lens,
+                input_batch.idx_mapping,
+                self.sampler.req_states.prefill_len.gpu,
+                dead_row_cut=dead_row_cut,
+            )
+
+        output = SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
+        if rejection:
+            assert self.sink is not None
+            if self.sink.num_alternates == 0:
+                output.sink_alternates = SinkAlternates(
+                    torch.empty(
+                        (input_batch.num_reqs, 0),
+                        dtype=torch.int64,
+                        device=sample_hidden_states.device,
+                    )
+                )
+            elif fused_alts is not None:
+                output.sink_alternates = SinkAlternates(fused_alts)
+            elif row_topk is not None:
+                output.sink_alternates = SinkAlternates(
+                    self.sink.alternates_of_greedy_top_candidates(
+                        row_topk,
+                        input_batch.cu_num_logits,
+                        num_sampled,
+                        sampled,
+                        tp_size,
+                    )
+                )
+            else:
+                output.sink_alternates = SinkAlternates(
+                    torch.empty(
+                        (input_batch.num_reqs, 0),
+                        dtype=torch.int64,
+                        device=sample_hidden_states.device,
                     )
                 )
         return output
@@ -1984,6 +2945,7 @@ class SparkModelRunnerMixin:
             input_batch.idx_mapping_np
         )
         dead_row_cut = getattr(self, "_dead_row_cut", None)
+        coupled = hasattr(self.speculator, "_coupled_temperature")
         sink_alternates = None
         if rejection and self.sink is not None and self.sink.num_alternates > 0:
             sampled, num_sampled, alt_tokens = (
@@ -2006,6 +2968,7 @@ class SparkModelRunnerMixin:
                     dead_row_cut=dead_row_cut,
                     kernel_steps=kernel_steps,
                     apply_temperature=apply_temperature,
+                    coupled=coupled,
                 )
             )
             sink_alternates = SinkAlternates(alt_tokens)
@@ -2028,6 +2991,7 @@ class SparkModelRunnerMixin:
                 dead_row_cut=dead_row_cut,
                 kernel_steps=kernel_steps,
                 apply_temperature=apply_temperature,
+                coupled=coupled,
             )
             if rejection:
                 assert self.sink is not None
@@ -2310,6 +3274,7 @@ class SparkModelRunnerMixin:
                 <= step_draft_steps
             ):
                 kernel_steps = step_draft_steps
+            fast_coupled = hasattr(self.speculator, "_coupled_temperature")
             fast_sampled, fast_num_sampled = sampled_rejection_sample_from_shards(
                 local_logits=fast_local,
                 draft_sampled=fast_draft_sampled,
@@ -2328,6 +3293,7 @@ class SparkModelRunnerMixin:
                 dead_row_cut=fast_dead_cut,
                 kernel_steps=kernel_steps,
                 apply_temperature=fast_apply_temp,
+                coupled=fast_coupled,
             )
             fast_num_sampled, fast_num_rejected = get_num_sampled_and_rejected(
                 fast_num_sampled,
@@ -2498,7 +3464,12 @@ class SparkModelRunnerMixin:
                         False,
                     ),
                 ),
-                ("KV transfer", self.vllm_config.kv_transfer_config is not None),
+                (
+                    "KV transfer",
+                    self.vllm_config.kv_transfer_config is not None
+                    and self.vllm_config.kv_transfer_config.kv_connector
+                    != "SparkNVMeKVConnector",
+                ),
                 (
                     "request boundary checkpoints",
                     getattr(self.vllm_config, "use_request_boundary_checkpoints", False),
@@ -2632,17 +3603,46 @@ class SparkModelRunnerMixin:
         first_zero = int(np.argmin(decoding)) if not decoding.all() else num_reqs
         self._sink_decoding_ones_prefix = first_zero
 
-    def _sink_flags(self, input_batch: InputBatch) -> torch.Tensor:
+    def _sink_flags(
+        self,
+        input_batch: InputBatch,
+        sample_hidden_states: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         assert self.sink is not None
         columns = self.model.get_sink_residual_columns()
+        get_bos = getattr(self.model, "get_sink_bos_hidden", None)
+        bos_hidden = (
+            get_bos()
+            if self.sink.config.has_secondary_gate and callable(get_bos)
+            else None
+        )
         flags = self.sink.flags(
             columns,
             input_batch.logits_indices,
             input_batch.cu_num_logits,
             input_batch.num_reqs,
             getattr(self, "_dead_row_cut", None),
+            sample_hidden_states=sample_hidden_states,
+            bos_hidden=bos_hidden,
         )
         return flags
+
+    def _sink_flags_and_cut_cols(
+        self, input_batch: InputBatch, vocab_start: int, vocab_cols: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.sink is not None
+        columns = self.model.get_sink_residual_columns()
+        drafts, _ = logits_rows(input_batch)
+        return self.sink.flags_and_cut_cols(
+            columns,
+            input_batch.logits_indices,
+            drafts,
+            input_batch.cu_num_logits,
+            input_batch.num_reqs,
+            getattr(self, "_dead_row_cut", None),
+            vocab_start=vocab_start,
+            vocab_cols=vocab_cols,
+        )
 
     @staticmethod
     def _check_sink_flags_across_ranks(flags: torch.Tensor) -> None:
@@ -2661,12 +3661,42 @@ class SparkModelRunnerMixin:
         sampler_output: SamplerOutput,
         input_batch: InputBatch,
         sink_flags: torch.Tensor,
-    ) -> None:
-        """The draft-zero policy and the step's sink events, on the device."""
+        *,
+        sample_hidden_states: torch.Tensor | None = None,
+        columns: torch.Tensor | None = None,
+        logits_indices: torch.Tensor | None = None,
+        runaway_threshold: float = RUNAWAY_RESIDUAL_THRESHOLD,
+    ) -> bool:
+        """The draft-zero policy and the step's sink events, on the device.
+        Returns True when numerical fault quarantine was fused into the same
+        kernel launch."""
         assert self.sink is not None and self.sampler is not None
         assert sampler_output.num_sampled is not None
         assert sampler_output.num_rejected is not None
         num_reqs = input_batch.num_reqs
+        fused_quarantine = (
+            sample_hidden_states is not None
+            and getattr(self.sink, "supports_fused_quarantine", False)
+        )
+        if fused_quarantine:
+            sampler_output.sink = self.sink.apply(
+                sampler_output.sampled_token_ids,
+                sampler_output.num_sampled,
+                sampler_output.num_rejected,
+                input_batch.cu_num_logits,
+                input_batch.idx_mapping,
+                self._sink_decoding[:num_reqs],
+                sink_flags,
+                logits_rows(input_batch)[0],
+                sampler_output.sink_alternates,
+                self.req_states.total_len.gpu,
+                self.sampler.penalties_state.output_bin_counts,
+                sample_hidden_states=sample_hidden_states,
+                columns=columns,
+                logits_indices=logits_indices,
+                runaway_threshold=runaway_threshold,
+            )
+            return True
         sampler_output.sink = self.sink.apply(
             sampler_output.sampled_token_ids,
             sampler_output.num_sampled,
@@ -2680,6 +3710,7 @@ class SparkModelRunnerMixin:
             self.req_states.total_len.gpu,
             self.sampler.penalties_state.output_bin_counts,
         )
+        return False
 
 
     @property
@@ -2730,7 +3761,7 @@ class SparkModelRunnerMixin:
                         shard.org_vocab_start_index,
                         shard.num_org_elements,
                     )
-                    pairs, dummy_topk = vocab_parallel_pairs_from_head(
+                    dummy_topk = vocab_parallel_topk_from_head(
                         head,
                         hidden_states,
                         shard.num_org_elements,
@@ -2739,19 +3770,20 @@ class SparkModelRunnerMixin:
                         cut_cols=cut_cols,
                         top_k=self.sink.num_candidates,
                     )
-                    dummy_sampled, dummy_num_sampled = greedy_rejection_sample(
-                        pairs,
-                        dummy_drafts,
-                        dummy_input_batch.cu_num_logits,
-                        self.rejection_sampler.num_speculative_steps,
-                    )
-                    self.sink.alternates_of_greedy_top_candidates(
-                        dummy_topk,
-                        dummy_input_batch.cu_num_logits,
-                        dummy_num_sampled,
-                        dummy_sampled,
-                        tp_size,
-                    )
+                    if self.sampler is not None:
+                        greedy_rejection_sample_fused(
+                            dummy_topk,
+                            dummy_drafts,
+                            dummy_input_batch.cu_num_logits,
+                            self.rejection_sampler.num_speculative_steps,
+                            dummy_input_batch.seq_lens,
+                            dummy_input_batch.idx_mapping,
+                            self.sampler.req_states.prefill_len.gpu,
+                            pair_width=2 * self.sink.num_candidates,
+                            idx_offset=self.sink.num_candidates,
+                            k=self.sink.num_candidates,
+                            num_alternates=self.sink.num_alternates,
+                        )
             num_draft_steps = getattr(
                 self, "num_draft_steps", self.rejection_sampler.num_speculative_steps
             )
@@ -2766,6 +3798,125 @@ class SparkModelRunnerMixin:
                     dummy_input_batch.cu_num_logits,
                     steps,
                 )
+                if self.sampler is not None:
+                    greedy_rejection_sample_fused(
+                        pairs,
+                        self.input_buffers.input_ids[:num_reqs],
+                        dummy_input_batch.cu_num_logits,
+                        steps,
+                        dummy_input_batch.seq_lens,
+                        dummy_input_batch.idx_mapping,
+                        self.sampler.req_states.prefill_len.gpu,
+                    )
+            from spark_ds41.lite import get_lite_config
+
+            tcfg_warm = get_lite_config(getattr(self, "vllm_config", None))
+            ms_warm = getattr(self, "model_state", None)
+            lite_buf_warm = getattr(ms_warm, "lite_requests", None)
+            if (
+                tcfg_warm.enabled
+                and tcfg_warm.speculative.relax_acceptance
+                and self.sampler is not None
+                and lite_buf_warm is not None
+                and hasattr(head, "tilelang_vocab_greedy")
+                and hasattr(head, "packed_bf16_exponent_base")
+            ):
+                from spark_ds41.sampling.lite_greedy import (
+                    lite_greedy_rejection_sample_fused,
+                )
+
+                warm_top_k = max(
+                    int(tcfg_warm.speculative.relax_top_k),
+                    int(self.sink.num_candidates)
+                    if self.sink is not None and self.sink.rejection
+                    else 2,
+                )
+                warm_topk = vocab_parallel_topk_from_head(
+                    head,
+                    hidden_states,
+                    shard.num_org_elements,
+                    shard.org_vocab_start_index,
+                    tp_size,
+                    top_k=warm_top_k,
+                )
+                warm_alts = (
+                    int(self.sink.num_alternates)
+                    if self.sink is not None and self.sink.rejection
+                    else 0
+                )
+                for steps in dict.fromkeys(
+                    (num_draft_steps, self.rejection_sampler.num_speculative_steps)
+                    if num_draft_steps > 0
+                    else (self.rejection_sampler.num_speculative_steps,)
+                ):
+                    lite_greedy_rejection_sample_fused(
+                        warm_topk,
+                        self.input_buffers.input_ids[:num_reqs],
+                        dummy_input_batch.cu_num_logits,
+                        steps,
+                        dummy_input_batch.seq_lens,
+                        dummy_input_batch.idx_mapping,
+                        self.sampler.req_states.prefill_len.gpu,
+                        lite_buf_warm.gpu,
+                        self.req_states.all_token_ids.gpu,
+                        self.req_states.total_len.gpu,
+                        k=warm_top_k,
+                        relax_top_k=tcfg_warm.speculative.relax_top_k,
+                        relax_max_gap=tcfg_warm.speculative.relax_max_gap,
+                        think_relax_max_gap=tcfg_warm.speculative.think_relax_max_gap,
+                        anti_repeat_window=tcfg_warm.speculative.anti_repeat_window,
+                        num_alternates=warm_alts,
+                    )
+            if self._coupled_verification_available() and self.sampler is not None:
+                from spark_ds41.tilelang.vocab import (
+                    cert_max_rows,
+                    is_cert_sampled_enabled,
+                )
+
+                dummy_input_batch.ensure_expanded_idx_mapping(self.input_buffers)
+                _, c_pos = logits_rows(dummy_input_batch)
+                c_logits = self.model.compute_logits_local(hidden_states)
+                c_top_ks: list[int] = [1]
+                if self.sink is not None and self.sink.rejection:
+                    c_top_ks.append(int(self.sink.num_candidates))
+                if tcfg_warm.enabled and tcfg_warm.speculative.relax_acceptance:
+                    c_top_ks.append(
+                        max(
+                            int(tcfg_warm.speculative.relax_top_k),
+                            int(self.sink.num_candidates)
+                            if self.sink is not None and self.sink.rejection
+                            else 2,
+                        )
+                    )
+                for c_tk in dict.fromkeys(c_top_ks):
+                    vocab_parallel_coupled_pairs(
+                        c_logits,
+                        shard.num_org_elements,
+                        shard.org_vocab_start_index,
+                        tp_size,
+                        dummy_input_batch.expanded_idx_mapping,
+                        self.sampler.sampling_states.temperature.gpu,
+                        self.sampler.sampling_states.seeds.gpu,
+                        c_pos,
+                        top_k=c_tk,
+                    )
+                    if (
+                        is_cert_sampled_enabled()
+                        and hidden_states.shape[0] <= cert_max_rows()
+                        and hasattr(head, "packed_bf16_exponent_base")
+                    ):
+                        vocab_parallel_coupled_pairs_from_head(
+                            head,
+                            hidden_states,
+                            shard.num_org_elements,
+                            shard.org_vocab_start_index,
+                            tp_size,
+                            dummy_input_batch.expanded_idx_mapping,
+                            self.sampler.sampling_states.temperature.gpu,
+                            self.sampler.sampling_states.seeds.gpu,
+                            c_pos,
+                            top_k=c_tk,
+                        )
         if self._sampled_verification_available():
             assert self.rejection_sampler is not None and self.sampler is not None
             head = self._language_model().lm_head
@@ -2797,6 +3948,7 @@ class SparkModelRunnerMixin:
                 if sink_obj is not None and getattr(sink_obj, "rejection", False)
                 else 0
             )
+            dummy_coupled = hasattr(self.speculator, "_coupled_temperature")
             for steps in dict.fromkeys(
                 (num_draft_steps, self.rejection_sampler.num_speculative_steps)
                 if num_draft_steps > 0
@@ -2819,6 +3971,7 @@ class SparkModelRunnerMixin:
                     tp_size,
                     kernel_steps=steps,
                     apply_temperature=True,
+                    coupled=dummy_coupled,
                 )
                 if sink_alts > 0:
                     sampled_rejection_sample_and_alternates_from_shards(
@@ -2839,6 +3992,7 @@ class SparkModelRunnerMixin:
                         num_alternates=sink_alts,
                         kernel_steps=steps,
                         apply_temperature=True,
+                        coupled=dummy_coupled,
                     )
             sample_tokens_from_shards(
                 local_logits,
@@ -2913,13 +4067,31 @@ class SparkModelRunnerMixin:
         input_batch: InputBatch,
         sink_flags: torch.Tensor | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        get_columns = getattr(self.model, "get_sink_residual_columns", None)
+        columns = get_columns() if callable(get_columns) else None
         if sink_flags is not None:
-            self._apply_sink(output, input_batch, sink_flags)
+            fused = self._apply_sink(
+                output,
+                input_batch,
+                sink_flags,
+                sample_hidden_states=sample_hidden_states,
+                columns=columns,
+                logits_indices=input_batch.logits_indices,
+                runaway_threshold=RUNAWAY_RESIDUAL_THRESHOLD,
+            )
+            assert output.num_sampled is not None and output.num_rejected is not None
+            if fused:
+                from spark_ds41.expert_slots.cache import GlobalExpertSlotPool
+
+                _pool = GlobalExpertSlotPool.get_active_pool()
+                if _pool is not None and _pool.has_pending_step_heat_journal():
+                    _pool.schedule_rejected_draft_rollback_gpu(
+                        output.num_rejected, input_batch
+                    )
+                return output, output.num_sampled, output.num_rejected
         assert output.num_sampled is not None and output.num_rejected is not None
         from spark_ds41.sampling import tilelang_sampling
 
-        get_columns = getattr(self.model, "get_sink_residual_columns", None)
-        columns = get_columns() if callable(get_columns) else None
         existing_events = output.sink.events if output.sink is not None else None
         out_events: torch.Tensor | None = None
         if existing_events is None and sample_hidden_states.is_cuda:
@@ -2954,7 +4126,39 @@ class SparkModelRunnerMixin:
         )
         if output.sink is None:
             output.sink = SinkStepOutput(events)
+        from spark_ds41.expert_slots.cache import GlobalExpertSlotPool
+
+        _pool = GlobalExpertSlotPool.get_active_pool()
+        if _pool is not None and _pool.has_pending_step_heat_journal():
+            _pool.schedule_rejected_draft_rollback_gpu(
+                output.num_rejected, input_batch
+            )
         return output, output.num_sampled, output.num_rejected
+
+    def _mark_contiguous_logits_rows(self, input_batch: InputBatch) -> InputBatch:
+        # Under adaptive verification, pure-decode steps (bonus=1, no prefill,
+        # no PCP, total_num_logits == num_tokens) have cu_num_logits ==
+        # query_start_loc for every request, so logits_indices[i] == i and we
+        # can skip gather_hidden_rows + tilelang_inputs.logits_rows cleanly.
+        if (
+            not getattr(input_batch, "_logits_rows_contiguous", False)
+            and getattr(self, "pcp_manager", None) is None
+            and getattr(
+                getattr(self, "model_state", None),
+                "num_new_sampled_tokens_per_step",
+                1,
+            )
+            == 1
+            and not getattr(input_batch, "has_prefill", True)
+            and input_batch.logits_indices.shape[0] == input_batch.num_tokens
+        ):
+            input_batch._logits_rows_contiguous = True
+        return input_batch
+
+    def prepare_inputs(self, *args: Any, **kwargs: Any) -> InputBatch:
+        return self._mark_contiguous_logits_rows(
+            super().prepare_inputs(*args, **kwargs)
+        )
 
     def _spark_try_sample(
         self,
@@ -2966,22 +4170,113 @@ class SparkModelRunnerMixin:
             return None
         if input_batch.num_reqs == 0:
             return None
+        self._sync_lite_thinking_budget(input_batch)
+        # Skip throwaway LM-head projection and vocab all-gather on pure
+        # intermediate prefill chunks where every request still has remaining
+        # prompt tokens to process (zero sampled tokens will be emitted).
+        if (
+            input_batch.has_prefill
+            and input_batch.num_draft_tokens == 0
+            and grammar_output is None
+            and self.sampler is not None
+            and getattr(input_batch, "num_computed_prefill_tokens_np", None) is not None
+            and getattr(input_batch, "prefill_len_np", None) is not None
+            and bool(
+                np.all(
+                    input_batch.num_computed_prefill_tokens_np
+                    + input_batch.num_scheduled_tokens
+                    < input_batch.prefill_len_np
+                )
+            )
+            and self.sampler.get_logprobs_dims(input_batch.idx_mapping_np) is None
+        ):
+            if getattr(input_batch, "_logits_rows_contiguous", False):
+                sample_hidden_states = hidden_states[
+                    : input_batch.logits_indices.shape[0]
+                ]
+            else:
+                sample_hidden_states = tilelang_inputs.gather_hidden_rows(
+                    hidden_states, input_batch.logits_indices
+                )
+            sink_flags = (
+                self._sink_flags(input_batch) if self.sink is not None else None
+            )
+            num_reqs = input_batch.num_reqs
+            dev = sample_hidden_states.device
+            sampled = torch.zeros((num_reqs, 1), dtype=torch.int64, device=dev)
+            num_sampled = torch.zeros((num_reqs,), dtype=torch.int32, device=dev)
+            num_rejected = torch.zeros((num_reqs,), dtype=torch.int32, device=dev)
+            sink_alternates = (
+                SinkAlternates(torch.empty((num_reqs, 0), dtype=torch.int64, device=dev))
+                if (self.sink is not None and self.sink.rejection)
+                else None
+            )
+            output = SamplerOutput(
+                sampled_token_ids=sampled,
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                sink_alternates=sink_alternates,
+            )
+            return self._finalize_spark_sample(
+                output, sample_hidden_states, input_batch, sink_flags
+            )
         if getattr(input_batch, "_logits_rows_contiguous", False):
             sample_hidden_states = hidden_states[: input_batch.logits_indices.shape[0]]
         else:
             sample_hidden_states = tilelang_inputs.gather_hidden_rows(
                 hidden_states, input_batch.logits_indices
             )
-        sink_flags = self._sink_flags(input_batch) if self.sink is not None else None
         if self._verifies_greedily(input_batch, grammar_output):
+            sink_flags: torch.Tensor | None = None
+            cut_cols: torch.Tensor | None = None
+            if self.sink is not None:
+                head = self._language_model().lm_head
+                any_min_tokens = getattr(
+                    self.sampler, "any_shard_min_tokens_mask", None
+                )
+                has_min_tokens = bool(
+                    callable(any_min_tokens)
+                    and any_min_tokens(input_batch.idx_mapping_np)
+                )
+                if (
+                    self.sink.rejection
+                    and not self.sink.config.has_secondary_gate
+                    and not has_min_tokens
+                    and hasattr(head, "tilelang_vocab_greedy")
+                    and hasattr(head, "packed_bf16_exponent_base")
+                    and self.sink.num_candidates <= 16
+                    and hasattr(self.sink, "flags_and_cut_cols")
+                ):
+                    shard = head.shard_indices
+                    sink_flags, cut_cols = self._sink_flags_and_cut_cols(
+                        input_batch,
+                        shard.org_vocab_start_index,
+                        shard.num_org_elements,
+                    )
+                else:
+                    sink_flags = self._sink_flags(input_batch, sample_hidden_states)
             output = self._verify_greedily(
+                sample_hidden_states, input_batch, sink_flags, cut_cols=cut_cols
+            )
+            return self._finalize_spark_sample(
+                output, sample_hidden_states, input_batch, sink_flags
+            )
+        sink_flags = (
+            self._sink_flags(input_batch, sample_hidden_states)
+            if self.sink is not None
+            else None
+        )
+        if hasattr(input_batch, "ensure_expanded_idx_mapping"):
+            input_batch.ensure_expanded_idx_mapping(self.input_buffers)
+        if self._verifies_coupled(input_batch, grammar_output):
+            output = self._verify_coupled(
                 sample_hidden_states, input_batch, sink_flags
             )
             return self._finalize_spark_sample(
                 output, sample_hidden_states, input_batch, sink_flags
             )
-        if hasattr(input_batch, "ensure_expanded_idx_mapping"):
-            input_batch.ensure_expanded_idx_mapping(self.input_buffers)
         if self._verifies_from_shards(input_batch, grammar_output, sink_flags):
             output = self._verify_from_shards(
                 sample_hidden_states, input_batch, sink_flags
@@ -3028,4 +4323,46 @@ class SparkModelRunnerMixin:
             )
         return self._finalize_spark_sample(
             output, sample_hidden_states, input_batch, sink_flags
+        )
+
+    def _run_spark_sample_tokens(
+        self,
+        orig_sample_tokens: Callable[[Any, GrammarOutput | None], Any],
+        grammar_output: GrammarOutput | None,
+    ):
+        self._bind_dynamic_draft_depth_provider()
+        state = getattr(self, "execute_model_state", None)
+        started_context = False
+        if (
+            state is not None
+            and getattr(self, "is_last_pp_rank", True)
+            and getattr(self, "pcp_manager", None) is None
+            and state.aux_hidden_states
+            and getattr(self, "speculator", None) is not None
+        ):
+            start_context = getattr(
+                self.speculator, "start_async_context_projection", None
+            )
+            if callable(start_context):
+                with self.draft_context():
+                    started_context = bool(
+                        start_context(
+                            state.aux_hidden_states,
+                            state.input_batch.num_tokens,
+                        )
+                    )
+        try:
+            return orig_sample_tokens(self, grammar_output)
+        finally:
+            if started_context:
+                finish_context = getattr(
+                    self.speculator, "finish_async_context_projection", None
+                )
+                if callable(finish_context):
+                    finish_context()
+
+    def sample_tokens(self, grammar_output: GrammarOutput | None):
+        return self._run_spark_sample_tokens(
+            lambda _self, g: super(SparkModelRunnerMixin, _self).sample_tokens(g),
+            grammar_output,
         )

@@ -448,7 +448,7 @@ class DeepseekV4ViT(nn.Module):
         CUDA graph capture)."""
         device = _device(self)
         self._kernels = {name: kernels.resolve(call) for name, call in calls.items()}
-        if self._workspace is None:
+        if self._workspace is None and not getattr(self, "_vision_offloaded", False):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("vision workspace cannot allocate during capture")
             self._workspace = _VisionWorkspace(
@@ -459,7 +459,7 @@ class DeepseekV4ViT(nn.Module):
                 local_inter=self.local_inter,
                 sharded=self.tp_size > 1,
             )
-        elif self._workspace.state.device != device:
+        elif self._workspace is not None and self._workspace.state.device != device:
             raise ValueError("vision moved devices after preparation")
 
     def forward_batch(
@@ -663,7 +663,7 @@ class DeepseekV4Aligner(nn.Module):
     def _bind(self, calls: dict) -> None:
         device = _device(self)
         self._kernels = {name: kernels.resolve(call) for name, call in calls.items()}
-        if self._workspace is None:
+        if self._workspace is None and not getattr(self, "_vision_offloaded", False):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("aligner workspace cannot allocate during capture")
             self._workspace = _AlignerWorkspace(
@@ -675,7 +675,7 @@ class DeepseekV4Aligner(nn.Module):
                 device,
                 sharded=self.tp_size > 1,
             )
-        elif self._workspace.merged.device != device:
+        elif self._workspace is not None and self._workspace.merged.device != device:
             raise ValueError("aligner moved devices after preparation")
 
     def forward_batch(

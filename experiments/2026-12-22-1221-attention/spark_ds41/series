@@ -1,0 +1,5 @@
+0500-attention-runtime.patch
+0501-attention-contracts.patch
+0502-structural-closer-contract.patch
+0503-burst-wire-contract.patch
+0504-prompt-logprobs-warmups.patch
