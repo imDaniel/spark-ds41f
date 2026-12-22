@@ -71,7 +71,7 @@
     "deployment": {
       "launch_enabled": false,
       "repository": "https://github.com/imDaniel/spark-ds41f.git",
-      "branch": "integrate/1221-attention",
+      "branch": "homelab/main",
       "path": "{home}/projects/spark-ds41f-1221-attention"
     },
     "distributed": {

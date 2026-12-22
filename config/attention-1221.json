@@ -5,7 +5,7 @@
   "set": {
     "deployment": {
       "launch_enabled": true,
-      "branch": "integrate/1221-attention"
+      "branch": "homelab/main"
     }
   },
   "notes": "TP4 Attention port on spark-ds41f-1221 with Muse callbacks, shared process group teardown and request-scoped TileLang Attention steering built into the image."

@@ -29,6 +29,8 @@ jobs:
         with:
           # A pull request's merge commit and the base it merges into.
           fetch-depth: 2
+      - name: Fetch frozen 1214 release tag for historical package checks
+        run: git fetch --no-tags --depth=1 origin refs/tags/spark-ds41f-1214:refs/tags/spark-ds41f-1214
       - name: Use the example site
         run: scripts/example_site.py
       - name: Compile helper
@@ -110,6 +112,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+      - name: Fetch frozen 1214 release tag for historical package checks
+        run: git fetch --no-tags --depth=1 origin refs/tags/spark-ds41f-1214:refs/tags/spark-ds41f-1214
       - name: Use the example site
         run: scripts/example_site.py
       - name: Validate every shape of the recipe
@@ -117,8 +121,10 @@ jobs:
           for shape in $(python3 -c 'import json; print(*json.load(open("config/cluster.json"))["shapes"])'); do
             bin/spark --shape "$shape" doctor
           done
-      - name: Check the 1214 Attention profiles
+      - name: Check the 1214 and 1221 Attention profiles
         run: |
+          bin/spark --cluster-config config/attention-1221.json doctor
+          bin/spark --cluster-config experiments/2026-12-22-1221-attention/cluster.json doctor
           bin/spark --cluster-config config/attention-1214.json doctor
           bin/spark --cluster-config experiments/2026-12-19-1214-image/cluster.json doctor
           for config in experiments/2026-12-18-1214-attention/{cluster,cluster-tuned,qualification/reference,qualification/cluster,qualification/bf16,qualification/parameters,qualification/prefill}.json; do
@@ -134,10 +140,15 @@ jobs:
         source: [vllm, nccl, tilelang, sparknet]
     steps:
       - uses: actions/checkout@v5
+      - name: Fetch frozen 1214 release tag for historical package checks
+        run: git fetch --no-tags --depth=1 origin refs/tags/spark-ds41f-1214:refs/tags/spark-ds41f-1214
       - name: Use the example site
         run: scripts/example_site.py
       - name: Apply the local series and check the recorded patch head and tree
         run: bin/spark build prepare --only "${{ matrix.source }}"
+      - name: Replay the 1221 Attention vLLM stack
+        if: matrix.source == 'vllm'
+        run: bin/spark --cluster-config config/attention-1221.json build prepare --only vllm
       - name: Replay the 1214 Attention image including both service fixes
         if: matrix.source == 'vllm'
         run: bin/spark --cluster-config config/attention-1214.json build prepare --only vllm
