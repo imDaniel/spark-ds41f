@@ -40,6 +40,20 @@ class StartupProgressTests(unittest.TestCase):
         with mock.patch.object(spark, "run_ssh", return_value=completed("")):
             self.assertIn("no log line yet", spark.startup_progress({}, {"name": "dgx1"}, "c", 60))
 
+    def test_live_node_map_includes_head_mem_available(self):
+        head = {"name": "dgx1"}
+        nodes = {"nodes": [head]}
+        with mock.patch.object(
+            spark,
+            "run_ssh",
+            side_effect=[completed("packing NVMe expert slots\n"), completed("41.2 GiB")],
+        ):
+            line = spark.startup_progress(nodes, head, "spark-ds41f", 300)
+        self.assertEqual(
+            line,
+            "still starting after 5m00s; dgx1 (MemAvailable 41.2 GiB): packing NVMe expert slots",
+        )
+
 
 class CheckoutMountTests(unittest.TestCase):
     def cluster(self, mounts: list[list[str]]) -> dict:
@@ -262,6 +276,23 @@ class LiveNoteTests(unittest.TestCase):
         # A missing file is the warning's to report, once.
         self.assertIsNone(spark.glp_line(profile, ["dgx2"], ["dgx1"], 3))
 
+    def test_the_lora_adapter_line(self):
+        pinned = {
+            "lora": {
+                "served_model_name": "deepseek-v4.1-flash-ultra",
+                "repo": "JordiHugging/DeepSeek-V4.1-Flash-1214-TinyERC2",
+                "revision": "51d564197d509291d07c404eba56d9143664ee7b",
+                "sha256": "7ba2fd567fc7762c1901c3928c497668542931a5713c1f4b2b6ed0a77693b1a1",
+            }
+        }
+        self.assertIsNone(spark.lora_line({}, [], [], 3))
+        self.assertEqual(
+            spark.lora_line(pinned, [], ["dgx1", "dgx2", "dgx3"], 3),
+            "LoRA: JordiHugging/DeepSeek-V4.1-Flash-1214-TinyERC2@51d564197d50 "
+            "(deepseek-v4.1-flash-ultra) with the pinned sha256 on all 3 nodes",
+        )
+        self.assertIsNone(spark.lora_line(pinned, ["dgx2"], ["dgx1"], 3))
+
 
 class MissingVectorLiveTests(unittest.TestCase):
     """`doctor --live` with the steering file gone from one node, against a whole profile."""
@@ -329,6 +360,66 @@ class MissingVectorLiveTests(unittest.TestCase):
         errors, warnings = spark.split_findings(findings)
         self.assertEqual(len(warnings), 1)
         self.assertEqual(len(errors), 24)
+
+
+class MissingLoraLiveTests(unittest.TestCase):
+    """`doctor --live` with the LoRA adapter directory absent on one node."""
+
+    quiet = (
+        *MissingVectorLiveTests.quiet,
+        "node_glp_problems",
+    )
+
+    def setUp(self):
+        self.profile = spark.read_cluster("experiments/2026-12-20-ultra-model-selector/tp4.json")
+        self.profile["host"]["home"] = "/home/u"
+        self.nodes = spark.read_json("config/examples/nodes-ring4.json")
+        self.without_lora = spark.cluster_recipe.without_lora(self.profile)
+
+    def live(self, started_from: dict, missing: set[str]) -> tuple[list[str], list[str]]:
+        def ssh(_nodes, node, *command):
+            if command[:2] == ("test", "-e"):
+                return completed("", 0)
+            if command[:2] == ("test", "-d"):
+                return completed("", 1 if node["name"] in missing else 0)
+            if command[:3] == ("docker", "inspect", "--format"):
+                env = [f"{key}={value}" for key, value in spark.expected_environment(started_from, node).items()]
+                return completed("true " + json.dumps(env))
+            if command[:2] == ("docker", "inspect"):
+                return completed(json.dumps([{
+                    "Image": "sha256:" + "1" * 64, "State": {"Running": True},
+                    "Config": {"Image": started_from["container"]["image"],
+                               "Cmd": spark.expected_command(started_from, node),
+                               "Env": [f"{key}={value}"
+                                       for key, value in spark.expected_environment(started_from, node).items()]},
+                    "HostConfig": {"Binds": spark.expected_binds(started_from), "CpusetCpus": ""},
+                }]))
+            return completed("")
+
+        facts = "kernel=7.0.0-1019-nvidia-64k\npage_kb=64\n"
+        notes: list[str] = []
+        with mock.patch.multiple(spark, **{name: mock.Mock(return_value=[]) for name in self.quiet}), \
+                mock.patch.object(spark, "kernel_policy_path", return_value=spark.ROOT / "absent.json"), \
+                mock.patch.object(spark, "roce_gid_setting", return_value=(None, [])), \
+                mock.patch.object(spark, "remote_shell", return_value=completed(facts)), \
+                mock.patch.object(spark, "read_running_image", return_value={"Config": {"Env": []}}), \
+                mock.patch.object(spark, "run_ssh", side_effect=ssh):
+            return spark.live_doctor(self.profile, self.nodes, notes), notes
+
+    def test_an_engine_started_without_lora_is_one_warning_and_zero_errors(self):
+        (finding,), notes = self.live(self.without_lora, {"dgx3"})
+        self.assertIsInstance(finding, spark.Warn)
+        self.assertIn("LoRA adapter directory is not installed on dgx3", finding)
+        self.assertIn("serves deepseek-v4.1-flash, deepseek-v4.1-flash-weightless, deepseek-v4.1-flash-lite only", finding)
+        self.assertIn("bin/spark doctor --download", finding)
+        self.assertEqual([note.split(":")[0] for note in notes], ["kernel", "GLP"])
+
+    def test_an_engine_that_loaded_lora_before_dir_went_missing_is_one_warning(self):
+        (finding,), notes = self.live(self.profile, {"dgx3"})
+        self.assertIsInstance(finding, spark.Warn)
+        self.assertIn("LoRA adapter directory is no longer on dgx3", finding)
+        self.assertIn("nothing is wrong with the engine", finding)
+        self.assertEqual([note.split(":")[0] for note in notes], ["kernel", "GLP"])
 
 
 class OutputOrderTests(unittest.TestCase):

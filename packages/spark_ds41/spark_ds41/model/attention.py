@@ -3,6 +3,7 @@
 """V4.1 Full/Reindex/Reuse topology: caches, metadata and ownership. The TileLang
 layer (``tilelang/attention.py``) runs the indexer and sparse MLA kernels."""
 
+import contextlib
 from typing import cast
 
 import regex as re
@@ -10,6 +11,7 @@ import torch
 from torch import nn
 
 from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
     eager_break_during_capture,
     is_breakable_cudagraph_enabled,
 )
@@ -19,6 +21,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
     model_parallel_is_initialized,
+    tensor_model_parallel_all_gather,
 )
 import vllm.envs as envs
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -53,6 +56,7 @@ from vllm.utils.torch_utils import aux_stream
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm.v1.worker.workspace import (
     current_workspace_manager,
+    is_workspace_manager_initialized,
     retain_cuda_graph_capture_resource,
     use_preallocated_workspace,
 )
@@ -63,9 +67,34 @@ logger = init_logger(__name__)
 # the full-row indexer twice and compares its own rows with the split result.
 _INDEX_SPLIT_CHECK = False
 
+_WQA_OVERLAP_EVENTS: dict[torch.device, tuple[torch.cuda.Event, torch.cuda.Event]] = {}
+
+
+def _wqa_overlap_events(
+    device: torch.device,
+) -> tuple[torch.cuda.Event, torch.cuda.Event]:
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device.type == "cuda" and device.index is None
+        else device
+    )
+    pair = _WQA_OVERLAP_EVENTS.get(dev)
+    if pair is None:
+        with torch.cuda.device(dev):
+            pair = (torch.cuda.Event(), torch.cuda.Event())
+        _WQA_OVERLAP_EVENTS[dev] = pair
+    return pair
+
 
 def _source(prefix, layer):
     return re.sub(r"(layers\.)\d+", rf"\g<1>{layer}", prefix)
+
+
+def _has_active_selective_recall() -> bool:
+    from spark_ds41.kv_offload.worker import SparkNVMeOffloadingWorker
+
+    worker = SparkNVMeOffloadingWorker.get_active_worker()
+    return worker is not None and worker.has_pending_selective_recall
 
 
 def _native_linear(layer):
@@ -83,12 +112,21 @@ class _Cache(nn.Module, AttentionLayerBase):
         super().__init__()
         self.prefix, self.kind, self.ratio, self.window = prefix, kind, ratio, window
         self.draft = draft
-        self.block_size = (
-            getattr(config.cache_config, "swa_block_size", None)
-            or getattr(CacheConfig, "DEFAULT_DS41_SWA_BLOCK_SIZE", 128)
-            if kind == "swa"
-            else config.cache_config.block_size
-        )
+        if kind == "swa":
+            explicit_swa = getattr(config.cache_config, "swa_block_size", None)
+            if explicit_swa:
+                self.block_size = explicit_swa
+            else:
+                from spark_ds41.cluster_features import get_sparse_kv_pool_config
+
+                sp_cfg = get_sparse_kv_pool_config(config)
+                self.block_size = (
+                    sp_cfg.swa_block_size
+                    if sp_cfg.enabled
+                    else getattr(CacheConfig, "DEFAULT_DS41_SWA_BLOCK_SIZE", 128)
+                )
+        else:
+            self.block_size = config.cache_config.block_size
         self.kv_cache = torch.tensor([])
         context = config.compilation_config.static_forward_context
         if prefix in context:
@@ -364,6 +402,29 @@ class _PaddedMergedColumnParallelLinear(ColumnParallelLinear):
 
     weight_loader_v2 = weight_loader
 
+    def _uses_decode_shard(self, rows: int) -> bool:
+        return (
+            self.tp_size > 1
+            and self.gather_output
+            and rows <= DECODE_ROWS
+            and sp_prefill.current() is None
+        )
+
+    def _project_local(self, input_: torch.Tensor) -> torch.Tensor:
+        from spark_ds41.tilelang.linear import (
+            TileLangFP8LinearMethod,
+            _apply_block32,
+        )
+
+        if isinstance(self.quant_method, TileLangFP8LinearMethod):
+            return _apply_block32(self, input_, out_cols=self.part_output_size)
+        return self.quant_method.apply(self, input_)
+
+    def _gather_local(self, local_out: torch.Tensor) -> torch.Tensor:
+        return linear_layers.tensor_model_parallel_all_gather(local_out)[
+            ..., : self.logical_output_size
+        ]
+
     def forward(self, input_):
         from spark_ds41.tilelang.linear import (
             TileLangFP8LinearMethod,
@@ -375,22 +436,8 @@ class _PaddedMergedColumnParallelLinear(ColumnParallelLinear):
             if input_.ndim == 2
             else input_.numel() // self.input_size
         )
-        use_shard = (
-            self.tp_size > 1
-            and self.gather_output
-            and rows <= DECODE_ROWS
-            and sp_prefill.current() is None
-        )
-        if use_shard:
-            if isinstance(self.quant_method, TileLangFP8LinearMethod):
-                local_out = _apply_block32(
-                    self, input_, out_cols=self.part_output_size
-                )
-            else:
-                local_out = self.quant_method.apply(self, input_)
-            output = linear_layers.tensor_model_parallel_all_gather(local_out)[
-                ..., : self.logical_output_size
-            ]
+        if self._uses_decode_shard(rows):
+            output = self._gather_local(self._project_local(input_))
         else:
             if isinstance(self.quant_method, TileLangFP8LinearMethod):
                 output = _apply_block32(
@@ -464,9 +511,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
     ``_attend``."""
 
     backend_cls = DeepseekV41Backend
-    # Index scores need bounded row scratch; attention handles the whole batch.
+    # Index scores need bounded row scratch; extend attention tiles above
+    # EXTEND_TILE so Q, attention output, and Lane 0 metadata stay bounded
+    # independently of max_num_batched_tokens.
     INDEX_CHUNK = 256
     DECODE_CHUNK = 64
+    EXTEND_TILE = 8192
     _l2pf_wo = None
     _l2pf_comp = None
 
@@ -492,6 +542,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         self.hidden_size, self.head_dim = hf.hidden_size, hf.head_dim
         self.rope_head_dim = hf.qk_rope_head_dim
         tp = get_tensor_model_parallel_world_size()
+        self.n_heads = hf.num_attention_heads
         self.n_local_heads = hf.num_attention_heads // tp
         self.n_local_groups = hf.o_groups // tp
         self.n_groups, self.o_lora_rank = hf.o_groups, hf.o_lora_rank
@@ -574,7 +625,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             bias=False,
             gather_output=True,
             quant_config=vllm_config.quant_config,
-            disable_tp=self.is_draft,
+            disable_tp=False,
             prefix=f"{prefix}.fused_wqa_wkv",
         )
         self.q_norm = kernels.rms_norm(hf.q_lora_rank, hf.rms_norm_eps)
@@ -628,6 +679,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         self._l2pf_wo = None
         self._l2pf_ffn = None
         self._l2pf_comp = None
+        self._sp_wq_b_weight = None
+        self._sp_wq_b_sf = None
+        self._sp_wq_b_gemm = None
+        self._sp_wq_b_gemm_small = None
+        self._sp_attn_sink = None
         for linear in (self.fused_wqa_wkv, self.wq_b):
             _native_linear(linear)
         # Q-B reads its input's MXFP8 cast from the input's producer: the front's one
@@ -651,7 +707,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         ):
             needed_pos = max(4096, max_model_len + 1024)
             if cache_buf.shape[0] > needed_pos:
-                trimmed = cache_buf[:needed_pos].contiguous()
+                # A prefix slice of a contiguous 1M-position table is already
+                # contiguous, so `.contiguous()` returns a view that keeps the
+                # full 256 MiB backing storage alive; `.clone()` releases it.
+                trimmed = cache_buf[:needed_pos].clone()
                 if (
                     isinstance(self.rotary_emb, nn.Module)
                     and "cos_sin_cache" in self.rotary_emb._buffers
@@ -668,6 +727,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             window=self.window_size,
             draft=self.is_draft,
         )
+        self._lora_adapted = False
+        self._lora_needs_bf16_wo_a = False
+        self._dsv41_lora_active = False
+        self._dsv41_lora = None
+        self._dsv41_lora_runtime = None
         self.compressor = (
             DeepseekCompressor(
                 vllm_config,
@@ -699,6 +763,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 k_cache=k_cache,
                 ratio=self.compress_ratio,
             )
+        from spark_ds41.cluster_features import get_sparse_kv_pool_config
+
+        self._sparse_kv_pool_cfg = get_sparse_kv_pool_config(vllm_config)
+        self._uses_sparse_kv_pool = bool(
+            self._sparse_kv_pool_cfg.enabled
+            and not self.is_draft
+            and self.compress_ratio
+        )
         self.topk_indices_buffer = topk_indices_buffer
         self._ready = False
 
@@ -713,7 +785,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, config):
-        if not self.is_kv_source:
+        if not self.is_kv_source or getattr(self, "_uses_sparse_kv_pool", False):
             return None
         return MLAAttentionSpec(
             block_size=config.cache_config.block_size,
@@ -763,9 +835,24 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         )
         self._attention_workspace_specs = {}
         self._decode_capacity = min(self.capacity, decode_rows)
+        if getattr(self, "is_draft", False) and self._decode_capacity > 0:
+            self._extend_capacity = self._decode_capacity
+        else:
+            local_heads = int(getattr(self, "n_local_heads", 16) or 16)
+            if local_heads > 16:
+                # Keep Q/O working set bounded on TP1 (64 heads -> 2048 rows)
+                # and TP2 (32 heads -> 4096 rows) to match TP4's 16-head budget.
+                head_tile = max(2048, (self.EXTEND_TILE * 16) // local_heads)
+                head_tile = max(2048, (head_tile // 256) * 256)
+                extend_tile = min(self.EXTEND_TILE, head_tile)
+            else:
+                extend_tile = self.EXTEND_TILE
+            self._extend_capacity = min(
+                self.capacity, max(extend_tile, self._decode_capacity)
+            )
         for mode, capacity in (
             ("decode", self._decode_capacity),
-            ("extend", self.capacity),
+            ("extend", self._extend_capacity),
         ):
             metadata_specs: tuple[tuple[tuple[int, ...], torch.dtype], ...] = (
                 ((capacity, self.swa_width), torch.int32),
@@ -814,6 +901,51 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             specs.append(("_short_index_pages", self._short_index_shape, torch.int32))
         self._staging_specs = tuple(specs)
 
+    def _sp_full_heads_count(self) -> int:
+        """Full head count for complete-query local SP prefill, or 0 when disabled.
+
+        Enabled on even-sharded encoder layers at TP>=4 where ``fused_wqa_wkv`` is
+        replicated (and any compressor projects SP rows locally). TP2/TP3 and
+        padded or permuted shapes keep sharded-head SP.
+        """
+        fused = getattr(self, "fused_wqa_wkv", None)
+        if fused is None or not hasattr(self, "config"):
+            return 0
+        hf = getattr(getattr(self.config, "model_config", None), "hf_config", None)
+        total_heads = getattr(self, "n_heads", getattr(hf, "num_attention_heads", 0))
+        orig_heads = getattr(hf, "original_num_attention_heads", total_heads)
+        if total_heads <= 0 or orig_heads != total_heads:
+            return 0
+        if not (
+            getattr(fused, "tp_size", 1) == 1
+            or getattr(fused, "replicated_sp_prefill", False)
+        ):
+            return 0
+        if self.compressor is not None and not getattr(
+            self.compressor, "_sp_enabled", False
+        ):
+            return 0
+        wq_b = getattr(self, "wq_b", None)
+        wq_w = getattr(wq_b, "weight", None)
+        if not isinstance(wq_w, torch.Tensor) or wq_w.dtype != torch.float8_e4m3fn:
+            return 0
+        rank_groups = self._sp_wo_rank_groups()
+        world = len(rank_groups)
+        if world < 4 or len(set(rank_groups)) != 1 or rank_groups[0] <= 0:
+            return 0
+        if self.n_local_heads <= 0 or self.n_local_heads * world != total_heads:
+            return 0
+        if (
+            getattr(self, "layer_id", -1) >= 0
+            and self.layer_id == getattr(self, "candidate_source_layer", -1)
+        ):
+            return 0
+        if getattr(self, "_attn_shard_rank", None) is not None and (
+            self._attn_shard_rank != get_tensor_model_parallel_rank()
+        ):
+            return 0
+        return total_heads
+
     def declare_kernels(self) -> None:
         """Declare every TileLang kernel this layer can launch, its WO projection's
         included (the worker calls this after loading, before any distributed
@@ -825,6 +957,67 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         q_lora_rank = self.q_lora_rank
         # Q-B's input cast where the front's one kernel does not write it.
         prepare.declare(lambda: calls, warm=lambda: _warm_casts(q_lora_rank))
+        sp_heads = self._sp_full_heads_count()
+        if sp_heads > 0:
+            from spark_ds41.tilelang.gemm import (
+                mxfp8_gemm_prefill_wide,
+                unpack_weight_tiles,
+            )
+            from spark_ds41.tilelang.linear import _block32_scale_words
+
+            full_q_rows = sp_heads * self.head_dim
+            sp_q_call = prepare.call(
+                mxfp8_gemm_prefill_wide,
+                full_q_rows,
+                self.q_lora_rank,
+            )
+            sp_q_small_call = prepare.call(
+                mxfp8_gemm_prefill_wide,
+                full_q_rows,
+                self.q_lora_rank,
+                block_M=128,
+                block_N=128,
+                block_K=128,
+                num_stages=2,
+                threads=256,
+                m_tiles_per_cta=1,
+            )
+
+            def bind_sp_full_heads() -> None:
+                w = self.wq_b.weight
+                if getattr(self.wq_b, "tilelang_weight_packed", False):
+                    w = unpack_weight_tiles(
+                        self.wq_b.tilelang_weight, *self.wq_b.weight.shape
+                    )
+                sf = getattr(self.wq_b, "tilelang_weight_sf", None)
+                if sf is None:
+                    _block32_scale_words(self.wq_b)
+                    sf = self.wq_b.tilelang_weight_sf
+                if (
+                    torch.distributed.is_initialized()
+                    and model_parallel_is_initialized()
+                ):
+                    torch.distributed.barrier(group=get_tp_group().cpu_group)
+                self._sp_wq_b_weight = tensor_model_parallel_all_gather(
+                    w.contiguous(), dim=0
+                ).contiguous()
+                self._sp_wq_b_sf = tensor_model_parallel_all_gather(
+                    sf.contiguous(), dim=0
+                ).contiguous()
+                self._sp_attn_sink = tensor_model_parallel_all_gather(
+                    self.attn_sink.detach().contiguous(), dim=0
+                ).contiguous()
+                self._sp_wq_b_gemm = prepare.launch(sp_q_call)
+                self._sp_wq_b_gemm_small = prepare.launch(sp_q_small_call)
+                if getattr(self, "layer_id", -1) in (0, 2, 19):
+                    logger.info(
+                        "[sp_full_heads] layer %d bound: heads=%d, wq_b=%s",
+                        self.layer_id,
+                        sp_heads,
+                        tuple(self._sp_wq_b_weight.shape),
+                    )
+
+            prepare.declare(lambda: [sp_q_call, sp_q_small_call], bind=bind_sp_full_heads)
         declare_wo = getattr(self._wo_projection_weights, "declare_kernels", None)
         if declare_wo is not None:
             declare_wo()
@@ -832,7 +1025,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
     def _owned_caches(self) -> list:
         """The cache layers this layer allocates: one per KV-cache group it joins."""
         caches = [self.swa_cache_layer]
-        if self.is_kv_source:
+        if self.is_kv_source and not getattr(self, "_uses_sparse_kv_pool", False):
             caches.append(self)
         if self.indexer is not None and self.indexer.owns_k:
             caches.append(self.indexer.k_cache)
@@ -916,6 +1109,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         roles = [(1, 512, 1, False)]  # kv
         if self.n_local_heads > 0:
             roles.insert(0, (self.n_local_heads, self.head_dim, 1, False))  # q
+        sp_heads = self._sp_full_heads_count()
+        if sp_heads > 0 and sp_heads != self.n_local_heads:
+            roles.insert(0, (sp_heads, self.head_dim, 1, False))  # sp full-head q
         calls.extend(
             rope_call(heads, dim, table_width, ratio, inverse)
             for heads, dim, ratio, inverse in roles
@@ -981,6 +1177,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             self._active.fill_(self._index_width * self._index_page)
         if torch.device(device).type == "cuda":
             aux_stream()
+        if getattr(self, "_uses_sparse_kv_pool", False) and self.is_kv_source:
+            from spark_ds41.kv_offload.sparse_pool import GlobalSparseKVPool
+
+            pool = GlobalSparseKVPool.get_or_create_for_vllm_config(
+                self.config, device
+            )
+            self.kv_cache = pool.kv_tensor_for_layer(self.layer_id)
         self._ready = True
 
     def _rope(self, x, positions, role: str):
@@ -1099,7 +1302,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         rows = hidden_states.shape[0] if sp_rows is None else sp_rows.num_tokens
         sp_kwargs = {} if sp_rows is None else {"sp_rows": sp_rows}
         # These are deliberately original metadata, never the decoder views.
-        main = metadata[self._owner().prefix]
+        if getattr(self, "_uses_sparse_kv_pool", False):
+            from spark_ds41.kv_offload.sparse_pool import GlobalSparseKVPool
+
+            pool = GlobalSparseKVPool.get_active_pool()
+            if pool is None:
+                raise RuntimeError(
+                    "GlobalSparseKVPool must be initialized before _prepare_global_kv"
+                )
+            main = pool.prepare_write_metadata(
+                self.layer_id, metadata[indexer.k_cache.prefix], rows
+            )
+        else:
+            main = metadata[self._owner().prefix]
         state = (
             metadata[self.compressor.state_cache.prefix]
             if self.compressor.state_cache is not None
@@ -1140,10 +1355,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         latent: torch.Tensor,
         slots: torch.Tensor,
         fuse_kv_write: bool,
+        *,
+        compressor_preprojected: bool = False,
     ) -> None:
         indexer = self.indexer
         assert indexer is not None
-        self._issue_wo_prefetch(rows, after="compressor")
+        self._issue_wo_prefetch(
+            rows,
+            after="compressor",
+            compressor_preprojected=compressor_preprojected,
+        )
         # Index K consumes the ordinary-normalized PRE-RoPE latent; norm, RoPE
         # and the paged MXFP4 write run in one kernel. At decode sizes, wk's
         # split-K FP32 partials are reduced in registers inside _write_index_keys.
@@ -1176,6 +1397,79 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         fn = getattr(method, "get_workspace_size", None)
         return int(fn(layer, rows)) if callable(fn) else 0
 
+    def _wqa_overlap_workspace_specs(
+        self, rows: int, *, overlap_weights: bool, overlap_compressor: bool
+    ):
+        main_bytes = (
+            self._layer_workspace_bytes(self.wq_b, rows)
+            if getattr(self, "n_local_heads", 1) > 0
+            else 0
+        )
+        aux_bytes = max(
+            self._layer_workspace_bytes(self.indexer.weights_proj, rows)
+            if overlap_weights
+            else 0,
+            self._layer_workspace_bytes(self.compressor.fused_wkv_wgate, rows)
+            if overlap_compressor
+            else 0,
+        )
+        return (
+            ((max(256, main_bytes),), torch.uint8),
+            ((max(256, aux_bytes),), torch.uint8),
+        )
+
+    def _can_overlap_wqa_gather(
+        self, swa, original_swa, sp_rows, rows: int, hidden_states: torch.Tensor
+    ) -> tuple[bool, bool]:
+        """Whether ``indexer.weights_proj`` and/or replicated ``compressor._project_local``
+        can run on ``aux_stream`` behind ``fused_wqa_wkv``'s decode ``all_gather``."""
+        if (
+            sp_rows is not None
+            or swa is None
+            or rows == 0
+            or not hidden_states.is_cuda
+            or is_breakable_cudagraph_enabled()
+            or (
+                getattr(self, "_dsv41_lora_active", False)
+                and getattr(
+                    getattr(self, "_dsv41_lora_runtime", None), "step_active", False
+                )
+                and getattr(self, "_dsv41_lora", None) is not None
+                and (
+                    self._dsv41_lora.wqakv is not None
+                    or self._dsv41_lora.wq_a is not None
+                    or self._dsv41_lora.wkv is not None
+                )
+            )
+            or not isinstance(self.fused_wqa_wkv, _PaddedMergedColumnParallelLinear)
+            or not self.fused_wqa_wkv._uses_decode_shard(rows)
+            or not is_workspace_manager_initialized()
+            or aux_stream() is None
+        ):
+            return False, False
+        overlap_weights = self.indexer is not None
+        will_front_write_kv = not (
+            getattr(self, "n_local_heads", 1) == 0
+            and rows > getattr(self, "DECODE_CHUNK", 128)
+        )
+        # Only overlap compressor._project_local when its projection is replicated
+        # (tp_size <= 1, true up through TP4) so aux_stream launches zero collectives.
+        overlap_compressor = (
+            self.compressor is not None
+            and swa is original_swa
+            and type(self.compressor) is DeepseekCompressor
+            and self.compressor._values is not None
+            and int(
+                getattr(
+                    getattr(self.compressor, "fused_wkv_wgate", None), "tp_size", 1
+                )
+            )
+            <= 1
+            and "_project_local" not in self.compressor.__dict__
+            and self._can_overlap_decode(swa, sp_rows, will_front_write_kv, rows)
+        )
+        return overlap_weights, overlap_compressor
+
     def _decode_overlap_workspace_specs(self, rows: int):
         if self.indexer is None:
             return ()
@@ -1206,6 +1500,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             or rows == 0
             or rows > self.DECODE_CHUNK
             or is_breakable_cudagraph_enabled()
+            or getattr(self, "_uses_sparse_kv_pool", False)
             or not self.rotary_emb.cos_sin_cache.is_cuda
         ):
             return False
@@ -1240,6 +1535,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         """
         if sp_rows is not None and not swa.is_decode:
             return sp_rows
+        if sp_rows is None and (
+            getattr(self, "_uses_sparse_kv_pool", False)
+            or _has_active_selective_recall()
+        ):
+            return None
         if (
             sp_rows is None
             and swa is not None
@@ -1283,6 +1583,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         swa: DeepseekV41Metadata,
         original_swa: DeepseekV41Metadata,
         q_cast,
+        *,
+        compressor_preprojected: bool = False,
     ):
         stream = aux_stream()
         assert stream is not None and self.indexer is not None
@@ -1309,7 +1611,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 raise RuntimeError(
                     "compressor kernels must be bound before forwarding"
                 )
-            gathered = self.compressor._project_local(hidden_states)
+            gathered = (
+                None
+                if compressor_preprojected
+                else self.compressor._project_local(hidden_states)
+            )
             stream.wait_stream(main_stream)
             with (
                 torch.cuda.stream(stream),
@@ -1351,7 +1657,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 latent = self.compressor._latent[:rows]
                 slots = self.compressor._slots[:rows]
                 self._write_compressed_index_keys(
-                    positions, rows, metadata, latent, slots, fuse_kv_write
+                    positions,
+                    rows,
+                    metadata,
+                    latent,
+                    slots,
+                    fuse_kv_write,
+                    compressor_preprojected=compressor_preprojected,
                 )
             del q_cast
             self._pending_decode_aux = stream
@@ -1512,6 +1824,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
 
                 def finish_front() -> None:
                     wait_front()
+                    engram_pf = sp_prefill.pop_engram_prefetch()
+                    if engram_pf is not None:
+                        dev = swa_records.device
+                        engram_pf(
+                            torch.cuda.current_stream(dev),
+                            sp_prefill._side_stream(dev),
+                        )
                     if getattr(self, "n_local_heads", 1) > 0:
                         write_swa_records(
                             swa_records,
@@ -1618,10 +1937,201 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             )
         )
 
+    def _can_use_sp_full_heads(self, sp_rows, swa) -> bool:
+        """Whether this forward step can run complete-query local SP attention."""
+        if (
+            sp_rows is None
+            or swa is None
+            or swa.is_decode
+            or min(getattr(swa, "num_decode_tokens", 0), sp_rows.num_tokens) != 0
+            or _INDEX_SPLIT_CHECK
+            or is_breakable_cudagraph_enabled()
+            or getattr(self, "_uses_sparse_kv_pool", False)
+            or _has_active_selective_recall()
+        ):
+            return False
+        if (
+            self.__dict__.get("_sp_wq_b_weight") is None
+            or self.__dict__.get("_sp_wq_b_sf") is None
+            or self.__dict__.get("_sp_wq_b_gemm") is None
+            or self.__dict__.get("_sp_attn_sink") is None
+        ):
+            return False
+        if self.compressor is not None and not (
+            type(self.compressor) is DeepseekCompressor
+            and getattr(self.compressor, "_sp_kernel", None) is not None
+            and self.compressor.compress_ratio in (1, 2)
+        ):
+            return False
+        swa_cache = getattr(self.swa_cache_layer, "kv_cache", None)
+        if (
+            swa_cache is None
+            or swa_cache.numel() == 0
+            or getattr(swa, "slot_mapping", None) is None
+        ):
+            return False
+        wo = getattr(self, "_wo_projection_weights", None)
+        can_wo = getattr(wo, "can_project_sp_full_heads", None)
+        return bool(can_wo is not None and can_wo(sp_rows))
+
+    def _project_sp_full_q(
+        self, local_q_cast, real: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        full_heads = self._sp_full_heads_count()
+        q = torch.empty((real, full_heads, self.head_dim), dtype=dtype, device=device)
+        if real > 0:
+            small_gemm = getattr(self, "_sp_wq_b_gemm_small", None)
+            gemm = small_gemm if (real <= 512 and small_gemm is not None) else self._sp_wq_b_gemm
+            gemm(
+                local_q_cast.values[:real],
+                self._sp_wq_b_weight,
+                local_q_cast.scales[:real].view(torch.uint32),
+                self._sp_wq_b_sf,
+                q.view(real, full_heads * self.head_dim),
+            )
+        return q
+
+    def _forward_sp_full_heads(
+        self, sp_rows, positions, hidden_states, swa, original_swa, metadata
+    ):
+        """Complete-query sequence-parallel prefill on an encoder layer.
+
+        Each rank computes full-head ``q``, local indexing, full-head sparse MLA,
+        and full WO-A/WO-B locally on its own ``real`` rows while asynchronously
+        all-gathering only the compact 528 B/row SWA records (and compressor
+        projections on KV-source layers) behind local ``q`` projection and RoPE.
+        """
+        from spark_ds41.tilelang.cache_writer import RECORD_BYTES, write_swa_records
+        from spark_ds41.tilelang.front import sp_attention_front
+        from spark_ds41.tilelang.linear import empty_mxfp8
+
+        local_rows = sp_rows.local_rows
+        real = sp_rows.real_rows
+        start = sp_rows.start
+        num_tokens = sp_rows.num_tokens
+        qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+        local_qr = torch.empty(
+            (local_rows, self.q_lora_rank), dtype=qr_kv.dtype, device=qr_kv.device
+        )
+        local_q_cast = empty_mxfp8(local_qr)
+        local_records = torch.empty(
+            (local_rows, RECORD_BYTES["swa"]), dtype=torch.uint8, device=qr_kv.device
+        )
+        comp_locals: tuple[torch.Tensor, ...] = ()
+        if self.compressor is not None:
+            self.compressor._prefetched_sp_gathered = None
+            comp_locals = self.compressor.project_sp_local(hidden_states, sp_rows)
+        if real > 0:
+            sp_attention_front(
+                qr_kv[:real],
+                self.q_norm.weight,
+                self.kv_norm.weight,
+                self.q_norm.variance_epsilon,
+                positions[start : start + real],
+                self.rotary_emb.cos_sin_cache,
+                local_q_cast.values[:real],
+                local_q_cast.scales[:real],
+                local_records[:real],
+            )
+        dtype = qr_kv.dtype
+        device = qr_kv.device
+        del qr_kv
+        if hasattr(sp_rows, "can_gather_async") and sp_rows.can_gather_async(device):
+            gathered, wait_front = sp_rows.gather_many_async(
+                local_records, *comp_locals
+            )
+        else:
+            gathered = sp_rows.gather_many(local_records, *comp_locals)
+            wait_front = None
+        swa_records = gathered[0]
+        comp_gathered = tuple(gathered[1:])
+        index_query = None
+        if self.indexer is not None:
+            index_weights = self.indexer.weights_proj(hidden_states)[:real]
+            if real > 0:
+                query = self._index_query(
+                    local_qr,
+                    positions[start : start + real],
+                    hidden_states,
+                    index_weights,
+                    0,
+                    real,
+                    swa,
+                    local_q_cast,
+                )
+            else:
+                h = self.indexer.heads
+                query = (
+                    torch.empty((0, h, 64), dtype=torch.uint8, device=device),
+                    torch.empty((0, h, 4), dtype=torch.uint8, device=device),
+                    index_weights[:0],
+                )
+            del index_weights
+            index_query = (*query, sp_rows, None)
+        q = self._project_sp_full_q(local_q_cast, real, dtype, device)
+        del local_qr, local_q_cast
+        if real > 0 and not getattr(self, "_sp_mla_fuses_q_rope", False):
+            q = self._rope(q, positions[start : start + real], "q")
+        self._issue_wo_prefetch(real, after="q-b")
+        if wait_front is not None:
+            wait_front()
+        engram_pf = sp_prefill.pop_engram_prefetch()
+        if engram_pf is not None:
+            engram_pf(
+                torch.cuda.current_stream(device),
+                sp_prefill._side_stream(device),
+            )
+        write_swa_records(
+            swa_records,
+            self.swa_cache_layer.kv_cache,
+            swa.slot_mapping[:num_tokens],
+            page_size=self.swa_cache_layer.block_size,
+        )
+        del swa_records
+        if comp_gathered:
+            self.compressor._prefetched_sp_gathered = comp_gathered
+        if self.compressor is not None and swa is original_swa:
+            self._prepare_global_kv(positions, hidden_states, sp_rows=sp_rows)
+        if self.compressor is not None and hasattr(
+            self.compressor, "_prefetched_sp_gathered"
+        ):
+            self.compressor._prefetched_sp_gathered = None
+        del hidden_states
+        output = self._alloc_mqa_output(q)
+        self.forward_mqa(
+            q,
+            None,
+            positions,
+            output,
+            index_query=index_query,
+            sp_full_heads_rows=sp_rows,
+        )
+        del q, index_query
+        then = lambda: l2_prefetch.issue(self._l2pf_ffn, num_tokens)
+        return self._wo_projection_weights.project_sp_full_heads(
+            output, sp_rows, then=then
+        )
+
     def _forward(self, positions, hidden_states):
         if not self._ready:
             raise RuntimeError("V4.1 attention metadata is not prepared")
         sp_rows = sp_prefill.current()
+        if sp_rows is not None:
+            metadata = get_forward_context().attn_metadata
+            original_swa = (
+                metadata[self.swa_cache_layer.prefix]
+                if isinstance(metadata, dict)
+                else None
+            )
+            swa = (
+                self._query_metadata(original_swa)
+                if original_swa is not None
+                else None
+            )
+            if self._can_use_sp_full_heads(sp_rows, swa):
+                return self._forward_sp_full_heads(
+                    sp_rows, positions, hidden_states, swa, original_swa, metadata
+                )
         if (
             sp_rows is None
             and getattr(self, "n_local_heads", 1) == 0
@@ -1655,6 +2165,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         front = None
         q_cast = None
         local_hidden = None
+        wqa_aux_done = None
+        wqa_main_scratch = None
+        compressor_preprojected = False
         if sp_rows is not None and (
             self.compressor is None
             or (
@@ -1730,9 +2243,88 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 hidden_states = sp_rows.gather(hidden_states)
                 gathered = kernels.cast_mxfp8(hidden_states)
             rows = hidden_states.shape[0]
-            with kernels.mxfp8_inputs(gathered):
-                qr_kv, _ = self.fused_wqa_wkv(hidden_states)
-            del gathered
+            pre_metadata = (
+                cast(
+                    dict[str, DeepseekV41Metadata] | None,
+                    get_forward_context().attn_metadata,
+                )
+                if sp_rows is None
+                else None
+            )
+            pre_original_swa = (
+                pre_metadata[self.swa_cache_layer.prefix]
+                if isinstance(pre_metadata, dict)
+                else None
+            )
+            pre_swa = (
+                self._query_metadata(pre_original_swa)
+                if pre_original_swa is not None
+                else None
+            )
+            overlap_weights, overlap_compressor = self._can_overlap_wqa_gather(
+                pre_swa, pre_original_swa, sp_rows, rows, hidden_states
+            )
+            if overlap_weights or overlap_compressor:
+                stream = aux_stream()
+                assert stream is not None
+                main_stream = torch.cuda.current_stream(hidden_states.device)
+                fork_ev, done_ev = _wqa_overlap_events(hidden_states.device)
+                with kernels.mxfp8_inputs(gathered):
+                    local_out = self.fused_wqa_wkv._project_local(hidden_states)
+                del gathered
+                fork_ev.record(main_stream)
+                qr_kv = self.fused_wqa_wkv._gather_local(local_out)
+                del local_out
+                wqa_main_scratch, wqa_aux_scratch = (
+                    current_workspace_manager().get_simultaneous(
+                        *self._wqa_overlap_workspace_specs(
+                            rows,
+                            overlap_weights=overlap_weights,
+                            overlap_compressor=overlap_compressor,
+                        )
+                    )
+                )
+                retain_cuda_graph_capture_resource(wqa_main_scratch)
+                hidden_states.record_stream(stream)
+                stream.wait_event(fork_ev)
+                with (
+                    torch.cuda.stream(stream),
+                    use_preallocated_workspace(wqa_aux_scratch),
+                ):
+                    if overlap_weights:
+                        index_weights = self.indexer.weights_proj(hidden_states)
+                    if overlap_compressor:
+                        self.compressor._project_local(hidden_states)
+                        compressor_preprojected = True
+                    done_ev.record(stream)
+                if index_weights is not None:
+                    index_weights.record_stream(main_stream)
+                wqa_aux_done = done_ev
+            else:
+                with kernels.mxfp8_inputs(gathered):
+                    qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+                del gathered
+            if getattr(self, "_dsv41_lora_active", False):
+                lora_rt = self._dsv41_lora_runtime
+                lora = (
+                    self._dsv41_lora
+                    if (lora_rt is not None and lora_rt.step_active)
+                    else None
+                )
+                if lora is not None and (
+                    lora.wqakv is not None
+                    or lora.wq_a is not None
+                    or lora.wkv is not None
+                ):
+                    from spark_ds41.model.lora import apply_wqa_wkv_lora_inplace
+
+                    apply_wqa_wkv_lora_inplace(
+                        hidden_states,
+                        qr_kv,
+                        self.q_lora_rank,
+                        lora,
+                        lora_rt.current_rows(rows),
+                    )
             front = self._front(qr_kv, positions)
             if front is None:
                 if getattr(self, "n_local_heads", 1) > 0:
@@ -1770,7 +2362,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             if swa is not None
             else False
         )
-        defer_q = (
+        extend_tile = self._extend_tile_limit()
+        tile_extend = (
+            not overlap_decode
+            and self.n_local_heads > 0
+            and rows > extend_tile
+            and (swa is None or not swa.is_decode)
+            and not BreakableCUDAGraphCapture.is_active()
+            and not torch.cuda.is_current_stream_capturing()
+            and "forward_mqa" not in self.__dict__
+        )
+        defer_q = tile_extend or (
             swa is not None
             and not overlap_decode
             and self.n_local_heads > 0
@@ -1787,16 +2389,62 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         if defer_q:
             q = None
         elif self.n_local_heads > 0:
-            with kernels.mxfp8_inputs(q_cast):
-                q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
+            ws_ctx = (
+                use_preallocated_workspace(wqa_main_scratch)
+                if wqa_main_scratch is not None
+                else contextlib.nullcontext()
+            )
+            with ws_ctx, kernels.mxfp8_inputs(q_cast):
+                q_proj = self.wq_b(qr)
+            if getattr(self, "_dsv41_lora_active", False):
+                lora_rt = self._dsv41_lora_runtime
+                lora = (
+                    self._dsv41_lora
+                    if (lora_rt is not None and lora_rt.step_active)
+                    else None
+                )
+                if lora is not None and lora.wq_b is not None:
+                    from spark_ds41.model.lora import apply_bf16_lora_inplace
+
+                    apply_bf16_lora_inplace(
+                        qr,
+                        lora.wq_b[0],
+                        lora.wq_b[1],
+                        lora_rt.current_rows(rows),
+                        q_proj,
+                    )
+            q = q_proj.view(rows, self.n_local_heads, 512)
+            del q_proj
         else:
             q = torch.empty((rows, 0, 512), dtype=qr.dtype, device=qr.device)
+        defer_wo_prefetch = (
+            not defer_q
+            and swa is not None
+            and BreakableCUDAGraphCapture.is_active()
+            and (compressor_preprojected or self.compressor is None)
+        )
         if not defer_q:
             if self.indexer is None:
                 del q_cast
-            self._issue_wo_prefetch(rows, after="q-b")
+            if not defer_wo_prefetch:
+                self._issue_wo_prefetch(
+                    rows, after="q-b", compressor_preprojected=compressor_preprojected
+                )
+        if wqa_aux_done is not None:
+            torch.cuda.current_stream(q.device).wait_event(wqa_aux_done)
+            wqa_aux_done = None
+            wqa_main_scratch = None
         if swa is None:
             # Memory profiling has no cache pages; serving does not use this branch.
+            if tile_extend:
+                if finish_front is not None:
+                    finish_front()
+                    finish_front = None
+                tiled_inputs = [qr, q_cast]
+                del qr, q_cast, kv, hidden_states, local_hidden, index_weights
+                return self._forward_tiled_extend_profile(
+                    tiled_inputs, positions, rows, sp_rows=sp_rows
+                )
             if self.n_local_heads > 0:
                 q = self._rope(q, positions, "q")
             q_cast = None
@@ -1820,10 +2468,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     swa,
                     original_swa,
                     q_cast,
+                    compressor_preprojected=compressor_preprojected,
                 )
                 del q_cast, qr, hidden_states, index_weights
-                output = torch.empty_like(q)
-                self.forward_mqa(q, kv, positions, output, index_query=index_query)
+                output = self._alloc_mqa_output(q)
+                self.forward_mqa(
+                    q,
+                    kv,
+                    positions,
+                    output,
+                    index_query=index_query,
+                    defer_wo_prefetch=defer_wo_prefetch,
+                )
                 del q, kv, index_query
             else:
                 if swa is original_swa:
@@ -1875,6 +2531,19 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                     if not defer_q:
                         del q_cast
                     index_query = (*query, split, reference)
+                if tile_extend:
+                    tiled_inputs = [qr, q_cast]
+                    del qr, q_cast, kv, hidden_states, index_weights
+                    return self._forward_tiled_extend(
+                        tiled_inputs,
+                        positions,
+                        rows,
+                        swa,
+                        metadata,
+                        index_query=index_query,
+                        finish_front=finish_front,
+                        sp_rows=sp_rows,
+                    )
                 if defer_q:
                     deferred_q = (qr, q_cast)
                     output = None
@@ -1882,7 +2551,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 else:
                     deferred_q = None
                     del qr, hidden_states, index_weights
-                    output = torch.empty_like(q)
+                    output = self._alloc_mqa_output(q)
                 if deferred_q is not None:
                     output = self.forward_mqa(
                         q,
@@ -1896,16 +2565,29 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 else:
                     if finish_front is not None:
                         finish_front()
-                    self.forward_mqa(q, kv, positions, output, index_query=index_query)
+                    self.forward_mqa(
+                        q,
+                        kv,
+                        positions,
+                        output,
+                        index_query=index_query,
+                        defer_wo_prefetch=defer_wo_prefetch,
+                    )
                 del q, kv, index_query, deferred_q
         return self._o_proj(output, sp_rows=sp_rows)
 
-    def _issue_wo_prefetch(self, rows, *, after):
+    def _issue_wo_prefetch(
+        self, rows, *, after, compressor_preprojected: bool = False
+    ):
         """Issue the WO window's L2 prefetch at its point in this layer's forward
         (``l2_prefetch``): after Q-B, or right after the compressor in a layer that
         owns one. There the compressor's projection between Q-B and WO-A would evict
         WO's lines; the COMP window, the compressor's own weight, takes WO's place
         after Q-B, and WO's fill queues behind it."""
+        if compressor_preprojected:
+            if after == "q-b":
+                l2_prefetch.issue(self._l2pf_wo, rows)
+            return
         if after == ("q-b" if self.compressor is None else "compressor"):
             l2_prefetch.issue(self._l2pf_wo, rows)
         if after == "q-b":
@@ -2094,6 +2776,21 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         for buf in meta_bufs:
             buf.record_stream(main_stream)
 
+    def _alloc_mqa_output(self, q: torch.Tensor):
+        if getattr(self, "_mqa_emits_mxfp8", False):
+            rows, heads, dim = q.shape
+            return (
+                torch.empty((rows, heads, dim), dtype=torch.float8_e4m3fn, device=q.device),
+                torch.empty((rows, heads, dim // 32), dtype=torch.uint8, device=q.device),
+            )
+        return torch.empty_like(q)
+
+    @staticmethod
+    def _slice_mqa_output(output, lo: int, hi: int):
+        if isinstance(output, tuple):
+            return (output[0][lo:hi], output[1][lo:hi])
+        return output[lo:hi]
+
     @eager_break_during_capture
     def forward_mqa(
         self,
@@ -2105,6 +2802,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         index_query=None,
         deferred_q=None,
         finish_front=None,
+        sp_full_heads_rows=None,
+        defer_wo_prefetch: bool = False,
     ):
         pending_aux = self.__dict__.pop("_pending_decode_aux", None)
         if (
@@ -2118,14 +2817,27 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         metadata = get_forward_context().attn_metadata
         swa = self._query_metadata(metadata[self.swa_cache_layer.prefix])
         mode = "decode" if swa.is_decode else "extend"
-        if output is not None:
-            rows = output.shape[0]
-            device = output.device
+        sp_full = sp_full_heads_rows is not None
+        out_first = output[0] if isinstance(output, tuple) else output
+        if sp_full:
+            rows = sp_full_heads_rows.num_tokens
+            local_start = sp_full_heads_rows.start
+            local_real = sp_full_heads_rows.real_rows
+            device = out_first.device
+            self._check_attention_rows(mode, local_real, sp_full_heads=True)
         else:
-            assert deferred_q is not None
-            rows = deferred_q[0].shape[0]
-            device = deferred_q[0].device
-        self._check_attention_rows(mode, rows)
+            if out_first is not None:
+                rows = out_first.shape[0]
+                device = out_first.device
+            else:
+                assert deferred_q is not None
+                rows = deferred_q[0].shape[0]
+                device = deferred_q[0].device
+            local_start = 0
+            local_real = rows
+            self._check_attention_rows(mode, rows)
+        if defer_wo_prefetch:
+            self._issue_wo_prefetch(rows, after="q-b", compressor_preprojected=True)
         gathered_selected = None
         wait_selected = None
         # A mixed step's decode requests, its leading rows (the batch is reordered
@@ -2293,6 +3005,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 if pending_aux is not None:
                     torch.cuda.current_stream(device).wait_stream(pending_aux)
                     pending_aux = None
+            elif sp_full:
+                # Encoder SP full-head steps keep top-k strictly rank-local:
+                # downstream encoder layers sharing this index source read only
+                # their own [local_start, local_start + local_real) rows.
+                select(
+                    query,
+                    local_start,
+                    self.topk_indices_buffer[local_start : local_start + local_real],
+                )
+                issue_pending_aux()
             else:
                 real = split.real_rows
                 local = slice(split.start, split.start + real)
@@ -2351,16 +3073,35 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             if finish_front is not None:
                 finish_front()
             return
-        main = (
-            self._query_metadata(metadata[self._owner().prefix])
-            if self.compress_ratio
-            else None
-        )
         owner = (
             self._context[_source(self.prefix, self.index_source_layer_id)]
             if self.compress_ratio
             else self
         )
+        if getattr(self, "_uses_sparse_kv_pool", False):
+            if wait_selected is not None and self.is_kv_source:
+                wait_selected()
+                self.topk_indices_buffer[:rows].copy_(gathered_selected)
+                del gathered_selected
+                wait_selected = None
+            main = self._resolve_sparse_pool_main_metadata(
+                metadata, owner, rows=local_real, row_lo=local_start
+            )
+        else:
+            main = (
+                self._query_metadata(metadata[self._owner().prefix])
+                if self.compress_ratio
+                else None
+            )
+        if main is not None and self.is_kv_source and _has_active_selective_recall():
+            if wait_selected is not None:
+                wait_selected()
+                self.topk_indices_buffer[:rows].copy_(gathered_selected)
+                del gathered_selected
+                wait_selected = None
+            self._maybe_recall_selective_kv(
+                main, owner, local_real, row_lo=local_start
+            )
         if decode_rows:
             if wait_selected is not None:
                 wait_selected()
@@ -2373,12 +3114,30 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 qr, q_cast = deferred_q
                 deferred_q = None
                 with kernels.mxfp8_inputs(q_cast):
-                    q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
-                del qr, q_cast
+                    q_proj = self.wq_b(qr)
+                if getattr(self, "_dsv41_lora_active", False):
+                    lora_rt = self._dsv41_lora_runtime
+                    lora = (
+                        self._dsv41_lora
+                        if (lora_rt is not None and lora_rt.step_active)
+                        else None
+                    )
+                    if lora is not None and lora.wq_b is not None:
+                        from spark_ds41.model.lora import apply_bf16_lora_inplace
+
+                        apply_bf16_lora_inplace(
+                            qr,
+                            lora.wq_b[0],
+                            lora.wq_b[1],
+                            lora_rt.current_rows(rows),
+                            q_proj,
+                        )
+                q = q_proj.view(rows, self.n_local_heads, 512)
+                del q_proj, qr, q_cast
                 self._issue_wo_prefetch(rows, after="q-b")
                 q = self._rope(q, positions, "q")
             if output is None:
-                output = torch.empty_like(q)
+                output = self._alloc_mqa_output(q)
             pad_kw = {"is_padding": pad_mask} if pad_mask is not None else {}
             self._attend_split(
                 q, output, positions, swa, main, owner, rows, decode_rows,
@@ -2388,36 +3147,111 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         if finish_front is not None:
             finish_front()
             finish_front = None
+        extend_tile = self._extend_tile_limit()
+        if mode == "extend" and rows > extend_tile and not sp_full:
+            qr = q_cast = None
+            if deferred_q is not None:
+                qr, q_cast = deferred_q
+                deferred_q = None
+            prefetched = False
+            for lo, hi in self._extend_tile_ranges(rows, extend_tile):
+                if qr is not None:
+                    q_tile = self._project_q_tile(qr, q_cast, positions, lo, hi, rows)
+                else:
+                    q_tile = q[lo:hi]
+                if not prefetched:
+                    prefetched = True
+                    if qr is not None:
+                        self._issue_wo_prefetch(rows, after="q-b")
+                    if wait_selected is not None:
+                        wait_selected()
+                        self.topk_indices_buffer[:rows].copy_(gathered_selected)
+                        del gathered_selected
+                        wait_selected = None
+                if output is None:
+                    q_shape_stub = torch.empty(
+                        (rows, self.n_local_heads, 512),
+                        dtype=q_tile.dtype,
+                        device="meta",
+                    )
+                    output = self._alloc_attn_out(q_shape_stub, device=q_tile.device)
+                self._attend_extend_tile(
+                    q_tile,
+                    self._slice_mqa_output(output, lo, hi),
+                    positions[lo:hi],
+                    swa,
+                    main,
+                    owner,
+                    lo,
+                    hi,
+                    pad_mask=pad_mask,
+                )
+                del q_tile
+            return output
         if deferred_q is not None:
             qr, q_cast = deferred_q
             deferred_q = None
             with kernels.mxfp8_inputs(q_cast):
-                q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
-            del qr, q_cast
+                q_proj = self.wq_b(qr)
+            if getattr(self, "_dsv41_lora_active", False):
+                lora_rt = self._dsv41_lora_runtime
+                lora = (
+                    self._dsv41_lora
+                    if (lora_rt is not None and lora_rt.step_active)
+                    else None
+                )
+                if lora is not None and lora.wq_b is not None:
+                    from spark_ds41.model.lora import apply_bf16_lora_inplace
+
+                    apply_bf16_lora_inplace(
+                        qr,
+                        lora.wq_b[0],
+                        lora.wq_b[1],
+                        lora_rt.current_rows(rows),
+                        q_proj,
+                    )
+            q = q_proj.view(rows, self.n_local_heads, 512)
+            del q_proj, qr, q_cast
             self._issue_wo_prefetch(rows, after="q-b")
             q = self._rope(q, positions, "q")
+        if sp_full and local_real == 0:
+            return output
         if output is None:
-            output = torch.empty_like(q)
+            output = self._alloc_mqa_output(q)
         # Reuse the shared arena only after indexing completes. Keep full-batch
         # metadata beside, not overlapping, the native attention scratch.
         metadata_specs = self._attention_workspace_specs[mode]
-        scratch_specs = self._attention_scratch_specs(mode, rows)
+        scratch_specs = (
+            self._attention_scratch_specs(mode, local_real, sp_full_heads=True)
+            if sp_full
+            else self._attention_scratch_specs(mode, rows)
+        )
         pad_kw = {"is_padding": pad_mask} if pad_mask is not None else {}
+        offset_kw = {"offset": local_start} if local_start else {}
         # Layers sharing cache groups map identical pages, so the first layer of
         # each group keeps its metadata for the rest of the forward on decode and
         # decode-sized extend steps. Every replay rewrites it before use, so it
         # is an ordinary graph-pool activation: retaining it would pin one copy
         # per captured graph.
-        if mode == "decode" or rows <= self._decode_capacity:
+        if mode == "decode" or local_real <= self._decode_capacity:
             shared_specs = (
                 metadata_specs
-                if mode == "decode"
+                if (mode == "decode" and not sp_full)
                 else tuple(
-                    ((rows, *shape[1:]), dtype) for shape, dtype in metadata_specs
+                    ((local_real, *shape[1:]), dtype) for shape, dtype in metadata_specs
                 )
             )
             metadata_buffers = self._shared_decode_metadata(
-                swa, main, rows, shared_specs, device, **pad_kw
+                swa, main, local_real, shared_specs, device, **offset_kw, **pad_kw
+            )
+            arena = current_workspace_manager().get_simultaneous(*scratch_specs)
+            scratch = list(arena)
+        elif not torch.cuda.is_current_stream_capturing():
+            extend_specs = tuple(
+                ((local_real, *shape[1:]), dtype) for shape, dtype in metadata_specs
+            )
+            metadata_buffers = self._shared_extend_metadata(
+                swa, main, local_real, extend_specs, device, **offset_kw, **pad_kw
             )
             arena = current_workspace_manager().get_simultaneous(*scratch_specs)
             scratch = list(arena)
@@ -2426,7 +3260,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 *metadata_specs, *scratch_specs
             )
             metadata_count = len(metadata_specs)
-            self._write_decode_metadata(arena, swa, main, rows, **pad_kw)
+            self._write_decode_metadata(
+                arena, swa, main, local_real, **offset_kw, **pad_kw
+            )
             metadata_buffers = arena[:metadata_count]
             scratch = arena[metadata_count:]
         if wait_selected is not None:
@@ -2437,23 +3273,892 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         kwargs = {}
         if main is not None:
             kwargs = dict(
-                indexed_indices=owner.topk_indices_buffer[:rows],
-                indexed_lengths=top_lengths[:rows],
-                indexed_page_table=metadata_buffers[3][:rows],
+                indexed_indices=owner.topk_indices_buffer[
+                    local_start : local_start + local_real
+                ],
+                indexed_lengths=top_lengths[:local_real],
+                indexed_page_table=metadata_buffers[3][:local_real],
             )
         # Keep the borrowed arena, not aliases of the transient query storage.
         retain_cuda_graph_capture_resource(arena)
+        attend_kw = {"sp_full_heads": True} if sp_full else {}
+        pos_slice = (
+            positions[local_start : local_start + local_real]
+            if sp_full
+            else positions
+        )
         self._attend(
             mode,
             q,
             output,
             scratch=scratch,
-            positions=positions,
-            swa_indices=swa_indices[:rows],
-            swa_lengths=swa_lengths[:rows],
+            positions=pos_slice,
+            swa_indices=swa_indices[:local_real],
+            swa_lengths=swa_lengths[:local_real],
+            **attend_kw,
             **kwargs,
         )
         return output
+
+    def _extend_tile_limit(self) -> int:
+        return int(
+            getattr(self, "_extend_capacity", self.EXTEND_TILE) or self.EXTEND_TILE
+        )
+
+    @staticmethod
+    def _extend_tile_ranges(
+        total_rows: int, max_tile: int
+    ) -> tuple[tuple[int, int], ...]:
+        """Split ``total_rows`` into balanced contiguous ``(lo, hi)`` slices of
+        at most ``max_tile`` rows each."""
+        if total_rows <= 0:
+            return ()
+        if max_tile <= 0 or total_rows <= max_tile:
+            return ((0, total_rows),)
+        num_tiles = cdiv(total_rows, max_tile)
+        base, rem = divmod(total_rows, num_tiles)
+        ranges = []
+        lo = 0
+        for i in range(num_tiles):
+            hi = lo + base + (1 if i < rem else 0)
+            ranges.append((lo, hi))
+            lo = hi
+        return tuple(ranges)
+
+    def _run_indexer(
+        self,
+        mode: str,
+        rows: int,
+        decode_rows: int,
+        device: torch.device,
+        metadata,
+        index_query,
+        pad_mask,
+        pending_aux,
+        issue_pending_aux,
+    ):
+        gathered_selected = None
+        wait_selected = None
+        index_mode = "decode" if mode == "decode" else "prefill"
+        *query, split, reference = index_query
+        im = self._query_metadata(metadata[self.indexer.k_cache.prefix])
+        im_lengths = (
+            self._masked_cache_lengths(im.cache_lengths, pad_mask, rows)
+            if pad_mask is not None
+            else im.cache_lengths
+        )
+        score_width = None
+        if (
+            mode == "extend"
+            and self.layer_id <= self.candidate_source_layer
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            score_width = min(
+                self._index_width * self._index_page,
+                max(1, cdiv(im.max_seq_len, self.compress_ratio or 1)),
+            )
+        chunk_rows = self.DECODE_CHUNK if mode == "decode" else self.INDEX_CHUNK
+        index_pages = self._index_pages
+        if (
+            mode == "extend"
+            and score_width is not None
+            and score_width <= 16384
+            and self._short_index_shape is not None
+        ):
+            index_mode = "prefill_short"
+            chunk_rows = self._short_index_shape[0]
+            index_pages = self._short_index_pages
+        rest = (index_mode, chunk_rows, index_pages, score_width)
+        decode = ("decode", self.DECODE_CHUNK, self._index_pages, None)
+
+        def select(query, first, selected):
+            # Decode requests' rows (global rows below decode_rows) take the
+            # decode index mode, as in a step of decode requests alone.
+            count = query[0].shape[0]
+            cut = min(max(decode_rows - first, 0), count)
+            if cut:
+                keep = (
+                    cut == count
+                    or rest[2] is not decode[2]
+                    or first + count <= decode[2].shape[0]
+                )
+                select_rows(
+                    [t[:cut] for t in query],
+                    first,
+                    selected[:cut],
+                    decode,
+                    keep=keep,
+                )
+            if cut < count:
+                select_rows(
+                    [t[cut:] for t in query],
+                    first + cut,
+                    selected[cut:],
+                    rest,
+                )
+
+        def select_rows(query, first, selected, params, keep=True):
+            # Query rows start at global row `first`; metadata and
+            # candidates are indexed by global row, `selected` by query row.
+            index_mode, chunk_rows, index_pages, score_width = params
+            index_width = index_pages.shape[1]
+            iq_data, iq_scale, iw = query
+            index_rows = iq_data.shape[0]
+            buf = (
+                index_pages[first:]
+                if first and first + index_rows <= index_pages.shape[0]
+                else index_pages
+            )
+            for offset in range(0, index_rows, chunk_rows):
+                end = min(offset + chunk_rows, index_rows)
+                count = end - offset
+                row, row_end = first + offset, first + end
+                from spark_ds41.tilelang import (
+                    metadata as tl_metadata,
+                )
+
+                page_table = None
+                cacheable = (
+                    index_rows <= chunk_rows
+                    and first + index_rows <= index_pages.shape[0]
+                    and reference is None
+                )
+                if cacheable:
+                    key = (id(im), row, count, index_width, self._index_page)
+                    shared = get_forward_context().__dict__.setdefault(
+                        "_ds41_index_pages", {}
+                    )
+                    entry = shared.get(key)
+                    if entry is not None and entry[0] is im:
+                        page_table = entry[1]
+                if page_table is None:
+                    tl_metadata.pages(
+                        im.req_id_per_token,
+                        im_lengths,
+                        im.block_table,
+                        buf,
+                        row,
+                        count,
+                        min(im.block_table.shape[1], index_width),
+                        page=self._index_page,
+                    )
+                    page_table = buf[:count]
+                    if cacheable and keep:
+                        shared[key] = (im, page_table)
+                candidate_args = {}
+                if self.layer_id == self.candidate_source_layer:
+                    candidate_args = dict(
+                        candidate_output=self._candidates[row:row_end],
+                        candidate_output_lengths=self._candidate_lens[row:row_end],
+                    )
+                elif self.layer_id > self.candidate_source_layer:
+                    source = self._context[
+                        _source(self.prefix, self.candidate_source_layer)
+                    ]
+                    candidate_args = dict(
+                        candidate_indices=source._candidates[row:row_end],
+                        candidate_lengths=source._candidate_lens[row:row_end],
+                    )
+                issue_pending_aux()
+                self._index_chunk(
+                    index_mode,
+                    count,
+                    q_mxfp4=iq_data[offset:end],
+                    q_scales=iq_scale[offset:end],
+                    query_weights=iw[offset:end],
+                    page_table=page_table,
+                    cache_lengths=im_lengths[row:row_end],
+                    score_width=score_width,
+                    output_indices=selected[offset:end],
+                    **candidate_args,
+                )
+
+        if split is None:
+            select(query, 0, self.topk_indices_buffer)
+            issue_pending_aux()
+            if pending_aux is not None:
+                torch.cuda.current_stream(device).wait_stream(pending_aux)
+                pending_aux = None
+        else:
+            real = split.real_rows
+            local = slice(split.start, split.start + real)
+            selected = torch.empty(
+                (split.local_rows, 512), dtype=torch.int32, device=device
+            )
+            owns_candidates = self.layer_id == self.candidate_source_layer
+            expected = repeat = expected_candidates = None
+            if reference is not None:
+                # Sentinels make unwritten rows visible to the comparison.
+                self.topk_indices_buffer[:rows].fill_(-2)
+                if owns_candidates:
+                    self._candidates[:rows].fill_(-2)
+                    self._candidate_lens[:rows].fill_(-2)
+                select(reference, 0, self.topk_indices_buffer)
+                expected = self.topk_indices_buffer[local].clone()
+                if owns_candidates:
+                    expected_candidates = (
+                        self._candidates[local].clone(),
+                        self._candidate_lens[local].clone(),
+                    )
+                # A second full-row run measures the top-k's own spread.
+                repeat = torch.full(
+                    (rows, 512), -2, dtype=torch.int32, device=device
+                )
+                select(reference, 0, repeat)
+                repeat = repeat[local]
+                selected.fill_(-2)
+                if owns_candidates:
+                    self._candidates[local].fill_(-2)
+                    self._candidate_lens[local].fill_(-2)
+            select(query, split.start, selected)
+            issue_pending_aux()
+            if reference is not None:
+                self._check_index_split(
+                    split, selected, expected, repeat, expected_candidates
+                )
+                self.topk_indices_buffer[:rows].copy_(split.gather(selected))
+            elif hasattr(split, "gather_many_async") and getattr(
+                split, "can_gather_async", lambda *_: False
+            )(device):
+                (gathered_selected,), wait_selected = split.gather_many_async(
+                    selected
+                )
+            else:
+                self.topk_indices_buffer[:rows].copy_(split.gather(selected))
+        return gathered_selected, wait_selected, pending_aux
+
+    def _project_q_tile(
+        self,
+        qr: torch.Tensor,
+        q_cast,
+        positions: torch.Tensor,
+        lo: int,
+        hi: int,
+        total_rows: int,
+    ) -> torch.Tensor:
+        tile_rows = hi - lo
+        qr_tile = qr if (lo == 0 and hi == total_rows) else qr[lo:hi]
+        q_cast_tile = (
+            None
+            if q_cast is None
+            else (
+                q_cast
+                if (lo == 0 and hi == total_rows)
+                else kernels.slice_mxfp8(q_cast, lo, hi)
+            )
+        )
+        with kernels.mxfp8_inputs(q_cast_tile):
+            q_proj = self.wq_b(qr_tile)
+        if getattr(self, "_dsv41_lora_active", False):
+            lora_rt = self._dsv41_lora_runtime
+            lora = (
+                self._dsv41_lora
+                if (lora_rt is not None and lora_rt.step_active)
+                else None
+            )
+            if lora is not None and lora.wq_b is not None:
+                from spark_ds41.model.lora import apply_bf16_lora_inplace
+
+                apply_bf16_lora_inplace(
+                    qr_tile,
+                    lora.wq_b[0],
+                    lora.wq_b[1],
+                    lora_rt.current_rows(total_rows)[lo:hi],
+                    q_proj,
+                )
+        q_tile = q_proj.view(tile_rows, self.n_local_heads, 512)
+        del q_proj
+        return self._rope(q_tile, positions[lo:hi], "q")
+
+    def _attend_extend_tile(
+        self,
+        q_tile: torch.Tensor,
+        o_tile,
+        positions_tile: torch.Tensor,
+        swa,
+        main,
+        owner,
+        lo: int,
+        hi: int,
+        *,
+        pad_mask=None,
+    ) -> None:
+        tile_rows = hi - lo
+        metadata_specs = self._attention_workspace_specs["extend"]
+        scratch_specs = self._attention_scratch_specs("extend", tile_rows)
+        pad_kw = {"is_padding": pad_mask} if pad_mask is not None else {}
+        offset_kw = {"offset": lo} if lo else {}
+        if lo == 0 and tile_rows <= self._decode_capacity:
+            shared_specs = tuple(
+                ((tile_rows, *shape[1:]), dtype) for shape, dtype in metadata_specs
+            )
+            metadata_buffers = self._shared_decode_metadata(
+                swa, main, tile_rows, shared_specs, q_tile.device, **pad_kw
+            )
+            arena = current_workspace_manager().get_simultaneous(*scratch_specs)
+            scratch = list(arena)
+        else:
+            arena = current_workspace_manager().get_simultaneous(
+                *metadata_specs, *scratch_specs
+            )
+            metadata_count = len(metadata_specs)
+            self._write_decode_metadata(
+                arena, swa, main, tile_rows, **offset_kw, **pad_kw
+            )
+            metadata_buffers = arena[:metadata_count]
+            scratch = arena[metadata_count:]
+        swa_indices, swa_lengths, top_lengths = metadata_buffers[:3]
+        kwargs = {}
+        if main is not None:
+            kwargs = dict(
+                indexed_indices=owner.topk_indices_buffer[lo:hi],
+                indexed_lengths=top_lengths[:tile_rows],
+                indexed_page_table=metadata_buffers[3][:tile_rows],
+            )
+        retain_cuda_graph_capture_resource(arena)
+        self._attend(
+            "extend",
+            q_tile,
+            o_tile,
+            scratch=scratch,
+            positions=positions_tile,
+            swa_indices=swa_indices[:tile_rows],
+            swa_lengths=swa_lengths[:tile_rows],
+            **kwargs,
+        )
+
+    def _attend_tile_range(
+        self,
+        q_tile: torch.Tensor,
+        o_tile,
+        positions: torch.Tensor,
+        swa,
+        main,
+        owner,
+        lo: int,
+        hi: int,
+        decode_rows: int,
+        *,
+        pad_mask=None,
+    ) -> None:
+        if decode_rows > lo:
+            dec_hi = min(hi, decode_rows)
+            dec_end = dec_hi - lo
+            decode_specs = self._attention_workspace_specs["decode"]
+            pad_kw = {"is_padding": pad_mask} if pad_mask is not None else {}
+            dec_meta = self._shared_decode_metadata(
+                swa, main, decode_rows, decode_specs, q_tile.device, **pad_kw
+            )
+            dec_scratch = current_workspace_manager().get_simultaneous(
+                *self._attention_scratch_specs("decode", dec_hi - lo)
+            )
+            swa_indices, swa_lengths, top_lengths = dec_meta[:3]
+            kwargs = {}
+            if main is not None:
+                kwargs = dict(
+                    indexed_indices=owner.topk_indices_buffer[lo:dec_hi],
+                    indexed_lengths=top_lengths[lo:dec_hi],
+                    indexed_page_table=dec_meta[3][lo:dec_hi],
+                )
+            self._attend(
+                "decode",
+                q_tile[:dec_end],
+                self._slice_mqa_output(o_tile, 0, dec_end),
+                scratch=list(dec_scratch),
+                positions=positions[lo:dec_hi],
+                swa_indices=swa_indices[lo:dec_hi],
+                swa_lengths=swa_lengths[lo:dec_hi],
+                **kwargs,
+            )
+            if dec_hi < hi:
+                self._attend_extend_tile(
+                    q_tile[dec_end:],
+                    self._slice_mqa_output(o_tile, dec_end, hi - lo),
+                    positions[dec_hi:hi],
+                    swa,
+                    main,
+                    owner,
+                    dec_hi,
+                    hi,
+                    pad_mask=pad_mask,
+                )
+            return
+        self._attend_extend_tile(
+            q_tile,
+            o_tile,
+            positions[lo:hi],
+            swa,
+            main,
+            owner,
+            lo,
+            hi,
+            pad_mask=pad_mask,
+        )
+
+    def _forward_tiled_extend_profile(
+        self,
+        tiled_inputs: list,
+        positions: torch.Tensor,
+        rows: int,
+        *,
+        sp_rows=None,
+    ) -> torch.Tensor:
+        device = tiled_inputs[0].device
+        prefetched = False
+
+        def attend_tile(lo: int, hi: int):
+            nonlocal prefetched
+            qr, q_cast = tiled_inputs
+            q_tile = self._project_q_tile(qr, q_cast, positions, lo, hi, rows)
+            if not prefetched:
+                prefetched = True
+                self._issue_wo_prefetch(rows, after="q-b")
+            o_tile = self._alloc_attn_out(q_tile, zeros=True)
+            del q_tile
+            return o_tile
+
+        return self._o_proj_tiled(
+            attend_tile,
+            rows,
+            device,
+            sp_rows=sp_rows,
+            release_inputs=tiled_inputs.clear,
+        )
+
+    def _forward_tiled_extend(
+        self,
+        tiled_inputs: list,
+        positions: torch.Tensor,
+        rows: int,
+        swa,
+        metadata,
+        *,
+        index_query=None,
+        finish_front=None,
+        sp_rows=None,
+    ) -> torch.Tensor:
+        device = tiled_inputs[0].device
+        self._check_attention_rows("extend", rows)
+        decode_rows = min(getattr(swa, "num_decode_tokens", 0), rows)
+        if decode_rows:
+            self._check_attention_rows("decode", decode_rows)
+        pad_mask = self._decode_is_padding(swa, rows)
+        gathered_selected = None
+        wait_selected = None
+        if self.indexer is not None:
+            gathered_selected, wait_selected, _ = self._run_indexer(
+                "extend",
+                rows,
+                decode_rows,
+                device,
+                metadata,
+                index_query,
+                pad_mask,
+                None,
+                lambda: None,
+            )
+        if finish_front is not None:
+            finish_front()
+            finish_front = None
+        owner = (
+            self._context[_source(self.prefix, self.index_source_layer_id)]
+            if self.compress_ratio
+            else self
+        )
+        if getattr(self, "_uses_sparse_kv_pool", False):
+            if wait_selected is not None and self.is_kv_source:
+                wait_selected()
+                self.topk_indices_buffer[:rows].copy_(gathered_selected)
+                gathered_selected = None
+                wait_selected = None
+            main = self._resolve_sparse_pool_main_metadata(
+                metadata, owner, rows=rows, row_lo=0
+            )
+        else:
+            main = (
+                self._query_metadata(metadata[self._owner().prefix])
+                if self.compress_ratio
+                else None
+            )
+        if main is not None and self.is_kv_source and _has_active_selective_recall():
+            if wait_selected is not None:
+                wait_selected()
+                self.topk_indices_buffer[:rows].copy_(gathered_selected)
+                gathered_selected = None
+                wait_selected = None
+            self._maybe_recall_selective_kv(main, owner, rows, row_lo=0)
+        prefetched = False
+
+        def attend_tile(lo: int, hi: int):
+            nonlocal prefetched, wait_selected, gathered_selected
+            qr, q_cast = tiled_inputs
+            q_tile = self._project_q_tile(qr, q_cast, positions, lo, hi, rows)
+            if not prefetched:
+                prefetched = True
+                self._issue_wo_prefetch(rows, after="q-b")
+            if wait_selected is not None:
+                wait_selected()
+                self.topk_indices_buffer[:rows].copy_(gathered_selected)
+                gathered_selected = None
+                wait_selected = None
+            o_tile = self._alloc_attn_out(q_tile)
+            self._attend_tile_range(
+                q_tile,
+                o_tile,
+                positions,
+                swa,
+                main,
+                owner,
+                lo,
+                hi,
+                decode_rows,
+                pad_mask=pad_mask,
+            )
+            del q_tile
+            return o_tile
+
+        out = self._o_proj_tiled(
+            attend_tile,
+            rows,
+            device,
+            sp_rows=sp_rows,
+            release_inputs=tiled_inputs.clear,
+        )
+        if wait_selected is not None:
+            wait_selected()
+            self.topk_indices_buffer[:rows].copy_(gathered_selected)
+        return out
+
+    def _o_proj_tiled(
+        self,
+        attend_tile,
+        rows: int,
+        device: torch.device,
+        *,
+        sp_rows=None,
+        release_inputs=None,
+    ) -> torch.Tensor:
+        """Tile ``wq_b -> RoPE -> SparseMLA -> WO`` in bounded query tiles."""
+        extend_tile = self._extend_tile_limit()
+        wo = self._wo_projection_weights
+        if sp_rows is not None:
+            if rows != sp_rows.num_tokens:
+                raise ValueError(f"V4.1 SP WO expects {sp_rows.num_tokens} rows")
+            then = lambda: l2_prefetch.issue(self._l2pf_ffn, rows)
+            can_project_sp = getattr(wo, "can_project_sp", None)
+            if can_project_sp is not None and can_project_sp(sp_rows):
+                if (
+                    hasattr(wo, "a")
+                    and hasattr(wo, "_project_sp_shard")
+                    and getattr(wo, "sp_shards", None) is not None
+                ):
+                    return self._o_proj_tiled_sp(
+                        attend_tile,
+                        rows,
+                        device,
+                        sp_rows,
+                        then=then,
+                        release_inputs=release_inputs,
+                    )
+                # Custom/mock projection implementing project_sp without exposing
+                # internal WO-A/WO-B shards: collect attention outputs per tile.
+                out_full = None
+                for lo, hi in self._extend_tile_ranges(rows, extend_tile):
+                    o_tile = attend_tile(lo, hi)
+                    if out_full is None:
+                        stub = torch.empty(
+                            (rows, self.n_local_heads, 512),
+                            dtype=(
+                                o_tile.dtype
+                                if isinstance(o_tile, torch.Tensor)
+                                else torch.bfloat16
+                            ),
+                            device="meta",
+                        )
+                        out_full = self._alloc_attn_out(stub, device=device)
+                    if isinstance(out_full, torch.Tensor):
+                        out_full[lo:hi].copy_(o_tile)
+                    elif isinstance(out_full, tuple):
+                        out_full[0][lo:hi].copy_(o_tile[0])
+                        out_full[1][lo:hi].copy_(o_tile[1])
+                    else:
+                        out_full.values[lo:hi].copy_(o_tile.values)
+                        out_full.scales[lo:hi].copy_(o_tile.scales)
+                    del o_tile
+                if release_inputs is not None:
+                    release_inputs()
+                return wo.project_sp(out_full, sp_rows, then=then)
+
+            def project(start: int, stop: int, out: torch.Tensor) -> None:
+                for sub_lo, sub_hi in self._extend_tile_ranges(
+                    stop - start, extend_tile
+                ):
+                    o_tile = attend_tile(start + sub_lo, start + sub_hi)
+                    wo(o_tile, out[sub_lo:sub_hi])
+                    del o_tile
+
+            result = sp_rows.project_reduce_scatter(
+                project,
+                (self.hidden_size,),
+                torch.bfloat16,
+                device,
+                slices=sp_prefill.wo_slices(rows),
+                then=then,
+            )
+            if release_inputs is not None:
+                release_inputs()
+            return result
+
+        local = torch.empty(
+            (rows, self.hidden_size), dtype=torch.bfloat16, device=device
+        )
+        lora = None
+        lora_rt = getattr(self, "_dsv41_lora_runtime", None)
+        if (
+            getattr(self, "_dsv41_lora_active", False)
+            and lora_rt is not None
+            and lora_rt.step_active
+        ):
+            lora = self._dsv41_lora
+        lora_rows = (
+            lora_rt.current_rows(rows)
+            if lora is not None and (lora.wo_a is not None or lora.wo_b is not None)
+            else None
+        )
+        for lo, hi in self._extend_tile_ranges(rows, extend_tile):
+            o_tile = attend_tile(lo, hi)
+            if lora_rows is not None:
+                wo.project_with_lora(o_tile, local[lo:hi], lora, lora_rows[lo:hi])
+            else:
+                wo(o_tile, local[lo:hi])
+            del o_tile
+        if release_inputs is not None:
+            release_inputs()
+        l2_prefetch.issue(self._l2pf_ffn, rows)
+        if get_tensor_model_parallel_world_size() > 1:
+            local = get_tp_group().all_reduce(local)
+        return local
+
+    def _o_proj_tiled_sp(
+        self,
+        attend_tile,
+        rows: int,
+        device: torch.device,
+        sp_rows,
+        *,
+        then=None,
+        release_inputs=None,
+    ) -> torch.Tensor:
+        """Tiled encoder SP projection: run ``wq_b -> RoPE -> SparseMLA -> WO-A``
+        in bounded query tiles directly into the narrow MXFP8 ``(xq_send, sf_send)``
+        buffers, then exchange and project WO-B shards identically to
+        ``TileLangWOProjection.project_sp``."""
+        from spark_ds41.tilelang import collectives, columns
+        from spark_ds41.tilelang.gemm import scale_words
+        from spark_ds41.tilelang.linear import _scratch
+
+        wo = self._wo_projection_weights
+        extend_tile = self._extend_tile_limit()
+        world, rank = sp_rows.world_size, sp_rows.rank
+        local, padded = sp_rows.local_rows, sp_rows.padded_rows
+        real = sp_rows.real_rows
+        cols_r = wo.a.columns
+        sf_bytes_r = 4 * scale_words(cols_r)
+        xq_send = torch.empty(
+            (world, local, cols_r), dtype=torch.float8_e4m3fn, device=device
+        )
+        sf_send = torch.empty(
+            (world, local, sf_bytes_r), dtype=torch.uint8, device=device
+        )
+        xq_flat = xq_send.view(padded, cols_r)
+        sf_flat = sf_send.view(padded, sf_bytes_r)
+
+        def _alloc_recv():
+            if len(set(wo.sp_rank_groups)) == 1:
+                return torch.empty_like(xq_send), torch.empty_like(sf_send)
+            xq_recv = [
+                xq_send[rank]
+                if peer == rank
+                else torch.empty(
+                    (local, wo.sp_shards[peer].weight.shape[1]),
+                    dtype=torch.float8_e4m3fn,
+                    device=device,
+                )
+                for peer in range(world)
+            ]
+            sf_recv = [
+                sf_send[rank]
+                if peer == rank
+                else torch.empty(
+                    (local, 4 * scale_words(wo.sp_shards[peer].weight.shape[1])),
+                    dtype=torch.uint8,
+                    device=device,
+                )
+                for peer in range(world)
+            ]
+            return xq_recv, sf_recv
+
+        def _run_span(span_lo: int, span_hi: int) -> None:
+            if span_hi <= span_lo:
+                return
+            for sub_lo, sub_hi in self._extend_tile_ranges(
+                span_hi - span_lo, extend_tile
+            ):
+                a, b = span_lo + sub_lo, span_lo + sub_hi
+                o_tile = attend_tile(a, b)
+                if cols_r:
+                    partial_specs = wo.a.partial_specs(b - a)
+                    partials = (
+                        _scratch(partial_specs, current_preallocated_workspace())[0]
+                        if partial_specs
+                        else None
+                    )
+                    wo.a(
+                        o_tile
+                        if not isinstance(o_tile, torch.Tensor)
+                        else o_tile.view(b - a, -1),
+                        xq_flat[a:b],
+                        sf_flat[a:b],
+                        partials,
+                    )
+                del o_tile
+
+        def _span_needs_partials(span_lo: int, span_hi: int) -> bool:
+            if span_hi <= span_lo:
+                return False
+            return any(
+                bool(wo.a.partial_specs(sub_hi - sub_lo))
+                for sub_lo, sub_hi in self._extend_tile_ranges(
+                    span_hi - span_lo, extend_tile
+                )
+            )
+
+        wo_sp_overlap = (
+            device.type == "cuda"
+            and cols_r > 0
+            and rows >= 512
+            and all(
+                not _span_needs_partials(0, min(r * local, rows))
+                and not _span_needs_partials(min(r * local + local, rows), rows)
+                and not _span_needs_partials(r * local, min(r * local + local, rows))
+                for r in range(world)
+            )
+        )
+
+        if wo_sp_overlap:
+            own_lo = rank * local
+            own_hi = min(own_lo + local, rows)
+            _run_span(0, min(own_lo, rows))
+            _run_span(own_hi, rows)
+            if rows < padded:
+                columns.zero_(xq_flat[rows:])
+                columns.zero_(sf_flat[rows:])
+            xq_recv, sf_recv = _alloc_recv()
+            main_stream = torch.cuda.current_stream(device)
+            side = sp_prefill._side_stream(device)
+            side.wait_stream(main_stream)
+            joined = False
+            try:
+                ev_p1 = sp_rows.exchange_many_ring4_phased(
+                    side, (xq_send, xq_recv), (sf_send, sf_recv)
+                )
+                if ev_p1 is not None:
+                    _run_span(own_lo, own_hi)
+                    if release_inputs is not None:
+                        release_inputs()
+                    parts = torch.empty(
+                        (world, local, self.hidden_size),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    wo._project_sp_shard(
+                        rank, xq_send[rank], sf_send[rank], parts[rank], real, local
+                    )
+                    main_stream.wait_event(ev_p1)
+                    nxt, prv, opp = (rank + 1) % 4, (rank + 3) % 4, (rank + 2) % 4
+                    wo._project_sp_shard(
+                        nxt, xq_recv[nxt], sf_recv[nxt], parts[nxt], real, local
+                    )
+                    wo._project_sp_shard(
+                        prv, xq_recv[prv], sf_recv[prv], parts[prv], real, local
+                    )
+                    main_stream.wait_stream(side)
+                    joined = True
+                    wo._project_sp_shard(
+                        opp, xq_recv[opp], sf_recv[opp], parts[opp], real, local
+                    )
+                else:
+                    with torch.cuda.stream(side):
+                        sp_rows.exchange_many_into(
+                            (xq_send, xq_recv), (sf_send, sf_recv)
+                        )
+                    _run_span(own_lo, own_hi)
+                    if release_inputs is not None:
+                        release_inputs()
+                    parts = torch.empty(
+                        (world, local, self.hidden_size),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    wo._project_sp_shard(
+                        rank, xq_send[rank], sf_send[rank], parts[rank], real, local
+                    )
+                    main_stream.wait_stream(side)
+                    joined = True
+                    for peer in range(world):
+                        if peer != rank:
+                            wo._project_sp_shard(
+                                peer,
+                                xq_recv[peer],
+                                sf_recv[peer],
+                                parts[peer],
+                                real,
+                                local,
+                            )
+            finally:
+                if not joined:
+                    main_stream.wait_stream(side)
+        else:
+            _run_span(0, rows)
+            if cols_r and rows < padded:
+                columns.zero_(xq_flat[rows:])
+                columns.zero_(sf_flat[rows:])
+            if release_inputs is not None:
+                release_inputs()
+            xq_recv, sf_recv = _alloc_recv()
+            parts = torch.empty(
+                (world, local, self.hidden_size),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            if device.type == "cuda":
+                main_stream = torch.cuda.current_stream(device)
+                side = sp_prefill._side_stream(device)
+                side.wait_stream(main_stream)
+                with torch.cuda.stream(side):
+                    sp_rows.exchange_many_into(
+                        (xq_send, xq_recv), (sf_send, sf_recv)
+                    )
+                wo._project_sp_shard(
+                    rank, xq_send[rank], sf_send[rank], parts[rank], real, local
+                )
+                main_stream.wait_stream(side)
+            else:
+                sp_rows.exchange_many_into((xq_send, xq_recv), (sf_send, sf_recv))
+                wo._project_sp_shard(
+                    rank, xq_send[rank], sf_send[rank], parts[rank], real, local
+                )
+            for peer in range(world):
+                if peer != rank:
+                    wo._project_sp_shard(
+                        peer, xq_recv[peer], sf_recv[peer], parts[peer], real, local
+                    )
+
+        if then is not None:
+            then()
+        if sp_rows.unreduced:
+            return parts
+        return collectives.rank_order_sum(list(parts.unbind(0)))
 
     def _decode_is_padding(self, swa, rows: int) -> torch.Tensor | None:
         if (
@@ -2491,7 +4196,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         return masked
 
     def _shared_decode_metadata(
-        self, swa, main, rows, specs, device, *, is_padding=None
+        self, swa, main, rows, specs, device, *, offset=0, is_padding=None
     ):
         replay = self._replay_start(swa)
         is_draft = getattr(self, "is_draft", False)
@@ -2502,6 +4207,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             id(replay),
             is_draft,
             is_ced_decoder,
+            offset,
             rows,
             specs,
             id(is_padding) if is_padding is not None else None,
@@ -2520,25 +4226,143 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 torch.empty(shape, dtype=dtype, device=device)
                 for shape, dtype in specs
             )
+            offset_kw = {"offset": offset} if offset else {}
             if is_padding is None:
-                self._write_decode_metadata(metadata_buffers, swa, main, rows)
+                self._write_decode_metadata(
+                    metadata_buffers, swa, main, rows, **offset_kw
+                )
             else:
                 self._write_decode_metadata(
-                    metadata_buffers, swa, main, rows, is_padding=is_padding
+                    metadata_buffers,
+                    swa,
+                    main,
+                    rows,
+                    is_padding=is_padding,
+                    **offset_kw,
                 )
             entry = shared[key] = (swa, main, replay, is_padding, metadata_buffers)
         return entry[4]
+
+    def _shared_extend_metadata(
+        self, swa, main, rows, specs, device, *, offset=0, is_padding=None
+    ):
+        """Share eager extend metadata across contiguous layers of the same
+        cache group, reusing one allocation in place when the cache group changes."""
+        replay = self._replay_start(swa)
+        is_draft = getattr(self, "is_draft", False)
+        is_ced_decoder = getattr(self, "is_ced_decoder", False)
+        key = (
+            id(swa),
+            id(main),
+            id(replay),
+            is_draft,
+            is_ced_decoder,
+            self.swa_cache_layer.block_size,
+            self.window_size,
+            self._main_page if main is not None else 0,
+            offset,
+            rows,
+            specs,
+            device,
+            id(is_padding) if is_padding is not None else None,
+        )
+        context = get_forward_context()
+        entry = context.__dict__.get("_ds41_extend_metadata")
+        if (
+            entry is None
+            or entry[0] != key
+            or entry[1] is not swa
+            or entry[2] is not main
+            or entry[3] is not replay
+            or entry[4] is not is_padding
+        ):
+            if entry is not None and entry[5] == (specs, device):
+                metadata_buffers = entry[6]
+            else:
+                metadata_buffers = tuple(
+                    torch.empty(shape, dtype=dtype, device=device)
+                    for shape, dtype in specs
+                )
+            offset_kw = {"offset": offset} if offset else {}
+            if is_padding is None:
+                self._write_decode_metadata(
+                    metadata_buffers, swa, main, rows, **offset_kw
+                )
+            else:
+                self._write_decode_metadata(
+                    metadata_buffers,
+                    swa,
+                    main,
+                    rows,
+                    is_padding=is_padding,
+                    **offset_kw,
+                )
+            entry = context.__dict__["_ds41_extend_metadata"] = (
+                key,
+                swa,
+                main,
+                replay,
+                is_padding,
+                (specs, device),
+                metadata_buffers,
+            )
+        return entry[6]
 
     def _attend_split(
         self, q, output, positions, swa, main, owner, rows, decode_rows, *, is_padding=None
     ):
         """A mixed step's attention: its decode requests' rows on the decode plan,
-        the rest on the extend plan. Mixed steps run eagerly, so the per-row
-        metadata is an ordinary allocation shared across contiguous layers of the
-        same cache group and each plan borrows the workspace in turn (stream order
-        keeps the second from overwriting the first's scratch while it runs)."""
+        the rest on the extend plan. Mixed steps run eagerly, so decode-sized
+        steps share per-row metadata across contiguous layers of the same cache
+        group while larger steps tile extend metadata through Lane 0."""
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("V4.1 mixed-step attention is never captured")
+        if rows > self._decode_capacity:
+            decode_specs = self._attention_workspace_specs["decode"]
+            pad_kw = {"is_padding": is_padding} if is_padding is not None else {}
+            dec_meta = self._shared_decode_metadata(
+                swa, main, decode_rows, decode_specs, q.device, **pad_kw
+            )
+            dec_scratch = current_workspace_manager().get_simultaneous(
+                *self._attention_scratch_specs("decode", decode_rows)
+            )
+            swa_indices, swa_lengths, top_lengths = dec_meta[:3]
+            kwargs = {}
+            if main is not None:
+                kwargs = dict(
+                    indexed_indices=owner.topk_indices_buffer[:decode_rows],
+                    indexed_lengths=top_lengths[:decode_rows],
+                    indexed_page_table=dec_meta[3][:decode_rows],
+                )
+            self._attend(
+                "decode",
+                q[:decode_rows],
+                self._slice_mqa_output(output, 0, decode_rows),
+                scratch=list(dec_scratch),
+                positions=positions[:decode_rows],
+                swa_indices=swa_indices[:decode_rows],
+                swa_lengths=swa_lengths[:decode_rows],
+                **kwargs,
+            )
+            extend_rows = rows - decode_rows
+            if extend_rows > 0:
+                extend_tile = self._extend_tile_limit()
+                for sub_lo, sub_hi in self._extend_tile_ranges(
+                    extend_rows, extend_tile
+                ):
+                    lo, hi = decode_rows + sub_lo, decode_rows + sub_hi
+                    self._attend_extend_tile(
+                        q[lo:hi],
+                        self._slice_mqa_output(output, lo, hi),
+                        positions[lo:hi],
+                        swa,
+                        main,
+                        owner,
+                        lo,
+                        hi,
+                        pad_mask=is_padding,
+                    )
+            return
         extend_specs = tuple(
             ((rows, *shape[1:]), dtype)
             for shape, dtype in self._attention_workspace_specs["extend"]
@@ -2596,7 +4420,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             self._attend(
                 mode,
                 q[lo:hi],
-                output[lo:hi],
+                self._slice_mqa_output(output, lo, hi),
                 scratch=list(scratch),
                 positions=positions[lo:hi],
                 swa_indices=swa_indices[lo:hi],
@@ -2619,7 +4443,79 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             return self._draft_replay_start
         return None
 
-    def _write_decode_metadata(self, buffers, swa, main, rows, *, is_padding=None):
+    def _resolve_sparse_pool_main_metadata(
+        self, metadata, owner, *, rows: int, row_lo: int = 0
+    ):
+        if not self.compress_ratio:
+            return None
+        from spark_ds41.kv_offload.sparse_pool import GlobalSparseKVPool
+
+        pool = GlobalSparseKVPool.get_active_pool()
+        if pool is None:
+            raise RuntimeError(
+                "GlobalSparseKVPool must be initialized when sparse_kv_pool is enabled"
+            )
+        kv_owner = self._owner()
+        cache = get_forward_context().__dict__.setdefault(
+            "_ds41_sparse_read_meta", {}
+        )
+        if not self.is_kv_source:
+            cached = cache.get(kv_owner.prefix)
+            if cached is not None:
+                return cached
+        q_idx_meta = self._query_metadata(metadata[kv_owner.indexer.k_cache.prefix])
+        if kv_owner.layer_id == self.candidate_source_layer and hasattr(
+            kv_owner, "_candidates"
+        ):
+            remapped = pool.prepare_l20_superset(
+                q_idx_meta, kv_owner._candidates, rows, row_lo=row_lo
+            )
+        else:
+            remapped = pool.prepare_encoder_superset(
+                kv_owner.layer_id,
+                q_idx_meta,
+                owner.topk_indices_buffer,
+                rows,
+                row_lo=row_lo,
+            )
+        cache[kv_owner.prefix] = remapped
+        return remapped
+
+    def _maybe_recall_selective_kv(
+        self, main, owner, rows: int, *, row_lo: int = 0
+    ) -> None:
+        if main is None or rows <= 0 or not self.is_kv_source:
+            return
+        from spark_ds41.kv_offload.worker import SparkNVMeOffloadingWorker
+
+        worker = SparkNVMeOffloadingWorker.get_active_worker()
+        if worker is None or not worker.has_pending_selective_recall:
+            return
+        row_hi = row_lo + rows
+        if self.layer_id == self.candidate_source_layer and hasattr(
+            self, "_candidates"
+        ):
+            worker.recall_for_selected_indices(
+                main.block_table,
+                main.req_id_per_token,
+                self._candidates,
+                32,
+                row_lo=row_lo,
+                row_hi=row_hi,
+            )
+        else:
+            worker.recall_for_selected_indices(
+                main.block_table,
+                main.req_id_per_token,
+                owner.topk_indices_buffer,
+                self._main_page,
+                row_lo=row_lo,
+                row_hi=row_hi,
+            )
+
+    def _write_decode_metadata(
+        self, buffers, swa, main, rows, *, offset: int = 0, is_padding=None
+    ):
         from spark_ds41.tilelang import metadata as tl_metadata
 
         swa_indices, swa_lengths, top_lengths = buffers[:3]
@@ -2642,7 +4538,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             swa.request_positions,
         )
         if main is None:
-            tl_metadata.chunk(*common, 0, rows, is_padding=is_padding, **window)
+            tl_metadata.chunk(*common, offset, rows, is_padding=is_padding, **window)
         else:
             # The window metadata and the main page table in one launch.
             tl_metadata.decode_metadata(
@@ -2650,7 +4546,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 main.req_id_per_token,
                 main.block_table,
                 buffers[3],
-                0,
+                offset,
                 rows,
                 main.block_table.shape[1],
                 main_page=self._main_page,
@@ -2763,6 +4659,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             or getattr(self, "is_ced_decoder", False)
         ):
             return ()
+        if tp_size == 2:
+            from spark_ds41.cluster_features import get_expert_offload_config
+
+            if get_expert_offload_config().enabled:
+                return ()
         n_groups = getattr(
             self,
             "n_groups",
@@ -2821,12 +4722,53 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
 
         # The checkpoint tensors in place, no packing.
         self.wo_a.o_lora_rank = rank
+        wo_kwargs = (
+            {"use_mxfp8": False, "enable_bf16_wo_a": True}
+            if getattr(self, "_lora_needs_bf16_wo_a", False)
+            else {}
+        )
         self._wo_projection_weights = TileLangWOProjection(
-            self.wo_a, self.wo_b, groups=groups
+            self.wo_a, self.wo_b, groups=groups, **wo_kwargs
         )
         enable_sp = getattr(self._wo_projection_weights, "enable_sp", None)
         if enable_sp is not None:
-            enable_sp(self._sp_wo_rank_groups())
+            enable_sp(
+                self._sp_wo_rank_groups(),
+                full_heads=self._sp_full_heads_count() > 0,
+            )
+
+    def _alloc_attn_out(
+        self, q: torch.Tensor, *, zeros: bool = False, device=None
+    ):
+        dev = q.device if device is None else device
+        if (
+            getattr(self, "_mqa_emits_mxfp8", False)
+            and not getattr(self, "_lora_needs_bf16_wo_a", False)
+            and q.shape[1] > 0
+        ):
+            rows, heads, d = q.shape
+            if zeros:
+                v = torch.zeros((rows, heads, d), dtype=torch.float8_e4m3fn, device=dev)
+                s = torch.full((rows, heads, d // 32), 127, dtype=torch.uint8, device=dev)
+            else:
+                v = torch.empty((rows, heads, d), dtype=torch.float8_e4m3fn, device=dev)
+                s = torch.empty((rows, heads, d // 32), dtype=torch.uint8, device=dev)
+            return (v, s)
+        wo = getattr(self, "_wo_projection_weights", None)
+        if getattr(wo, "accepts_mxfp8", False) and q.shape[1] > 0:
+            rows, heads, d = q.shape
+            if zeros:
+                v = torch.zeros((rows, heads, d), dtype=torch.float8_e4m3fn, device=dev)
+                s = torch.full((rows, heads, d // 32), 127, dtype=torch.uint8, device=dev)
+            else:
+                v = torch.empty((rows, heads, d), dtype=torch.float8_e4m3fn, device=dev)
+                s = torch.empty((rows, heads, d // 32), dtype=torch.uint8, device=dev)
+            return _Mxfp8AttnOut(v, s)
+        return (
+            torch.zeros(q.shape, dtype=q.dtype, device=dev)
+            if zeros
+            else torch.empty(q.shape, dtype=q.dtype, device=dev)
+        )
 
     def _o_proj(self, o, sp_rows=None):
         """The TileLang WO projection of WO-A's input ``o``, which the attention
@@ -2836,7 +4778,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         ``o_lora`` output and projects each rank's WO-B shard on local rows into
         rank-order parts; layers without bound SP shards fall back to
         ``project_reduce_scatter``."""
-        rows, hidden = o.shape[0], self.hidden_size
+        o_first = o[0] if isinstance(o, tuple) else o
+        rows, hidden = o_first.shape[0], self.hidden_size
         if sp_rows is not None:
             if rows != sp_rows.num_tokens:
                 raise ValueError(f"V4.1 SP WO expects {sp_rows.num_tokens} rows")
@@ -2850,18 +4793,61 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 )
 
             def project(start, stop, out):
-                self._wo_projection_weights(o[start:stop], out)
+                self._wo_projection_weights(self._slice_mqa_output(o, start, stop), out)
 
             return sp_rows.project_reduce_scatter(
                 project,
                 (hidden,),
                 torch.bfloat16,
-                o.device,
+                o_first.device,
                 slices=sp_prefill.wo_slices(rows),
                 then=then,
             )
-        local = torch.empty((rows, hidden), dtype=torch.bfloat16, device=o.device)
-        self._wo_projection_weights(o, local)
+        lora = None
+        lora_rt = getattr(self, "_dsv41_lora_runtime", None)
+        if (
+            getattr(self, "_dsv41_lora_active", False)
+            and lora_rt is not None
+            and lora_rt.step_active
+        ):
+            lora = self._dsv41_lora
+        has_wo_lora = lora is not None and (
+            lora.wo_a is not None or lora.wo_b is not None
+        )
+        if (
+            not has_wo_lora
+            and rows > 0
+            and get_tensor_model_parallel_world_size() > 1
+            and self._wo_projection_weights.a.columns > 0
+        ):
+            from spark_ds41.tilelang import roce_direct
+
+            if (
+                roce_direct.is_direct_roce_allowed()
+                and rows <= roce_direct.DIRECT_ROCE_MAX_ROWS
+                and rows <= self._wo_projection_weights.b.tilelang_decode_rows
+            ):
+                comm, handle = roce_direct.prepare_direct_roce(rows * hidden * 2)
+                if handle is not None:
+                    self._wo_projection_weights(o, None, direct_roce=handle)
+                    l2_prefetch.issue(self._l2pf_ffn, rows)
+                    return roce_direct.DirectRocePending(
+                        handle=handle,
+                        rows=rows,
+                        hidden=hidden,
+                        device=o_first.device,
+                        dtype=torch.bfloat16,
+                        comm=comm,
+                        shape=(rows, hidden),
+                    )
+        local = torch.empty((rows, hidden), dtype=torch.bfloat16, device=o_first.device)
+        if has_wo_lora:
+            assert lora_rt is not None
+            self._wo_projection_weights.project_with_lora(
+                o, local, lora, lora_rt.current_rows(rows)
+            )
+        else:
+            self._wo_projection_weights(o, local)
         l2_prefetch.issue(self._l2pf_ffn, rows)
         if get_tensor_model_parallel_world_size() > 1:
             local = get_tp_group().all_reduce(local)

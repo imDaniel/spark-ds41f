@@ -944,7 +944,7 @@ def route_partials(
     shards: int,
     image_mask: bool,
     routing_mask: bool,
-    warps: int = 2,
+    warps: int = 1,
     image_ids: str | None = None,
     image_lo: int = 0,
     image_count: int = 0,
@@ -969,6 +969,133 @@ def route_partials(
     per_lane = tilelang.cdiv(tilelang.cdiv(num_experts, _WARP), _VECTOR) * _VECTOR
     rows, image_len, mask_len = T.dynamic("rows, image_len, mask_len")
     image_dtype = image_ids if image_ids is not None else T.bool
+
+    if warps == 1 and num_experts >= 192 and num_experts % 64 == 0:
+        coop_warps = num_experts // 64
+        coop_threads = coop_warps * _WARP
+
+        @T.prim_func
+        def router_partials_coop(
+            P: T.Tensor((shards, rows, num_experts), T.float32),
+            bias: T.Tensor((num_experts,), T.float32),
+            image_bias: T.Tensor((num_experts,), T.float32),
+            image_token_mask: T.Tensor((image_len,), image_dtype),
+            route_mask: T.Tensor((mask_len,), T.bool),
+            topk_idx: T.Tensor((rows, num_topk), T.int64),
+            topk_weights: T.Tensor((rows, num_topk), T.float32),
+            routed_scaling_factor: T.float32,
+        ):
+            with T.Kernel(rows, threads=coop_threads) as row:
+                pdl.chain()
+                thread = T.get_thread_binding()
+                w = thread // _WARP
+                lane = thread % _WARP
+                if routing_mask and route_mask[row] == padding:
+                    if thread < num_topk:
+                        topk_idx[row, thread] = -1
+                        topk_weights[row, thread] = 0.0
+                    T.thread_return()
+
+                unbiased = T.alloc_shared((num_experts,), T.float32)
+                w_keys = T.alloc_shared((2, coop_warps), T.int32)
+                w_idxs = T.alloc_shared((2, coop_warps), T.int32)
+                is_image = T.alloc_var(T.bool)
+                if image_mask and image_ids is not None:
+                    is_image = (image_token_mask[row] >= image_lo) & (
+                        image_token_mask[row] < image_lo + image_count
+                    )
+                elif image_mask:
+                    is_image = image_token_mask[row]
+                else:
+                    is_image = False
+
+                e0 = thread * 2
+                e1 = e0 + 1
+                s0 = T.alloc_var(T.float32)
+                s1 = T.alloc_var(T.float32)
+                b0 = T.alloc_var(T.float32)
+                b1 = T.alloc_var(T.float32)
+                s0 = P[0, row, e0]
+                s1 = P[0, row, e1]
+                b0 = image_bias[e0] if is_image else bias[e0]
+                b1 = image_bias[e1] if is_image else bias[e1]
+                for s in T.unroll(1, shards):
+                    s0 += P[s, row, e0]
+                    s1 += P[s, row, e1]
+
+                fin = T.if_then_else(T.isfinite(s0) & T.isfinite(s1), 1, 0)
+                fin = T.warp_reduce_min(fin)
+                if lane == 0:
+                    w_keys[1, w] = fin
+                T.sync_threads()
+                all_fin = T.alloc_var(T.int32, init=1)
+                for ww in T.unroll(coop_warps):
+                    if w_keys[1, ww] == 0:
+                        all_fin = 0
+                if all_fin == 0:
+                    if thread < num_topk:
+                        topk_idx[row, thread] = -1
+                        topk_weights[row, thread] = 0.0
+                    T.thread_return()
+
+                u0 = T.sqrt(T.Select(s0 > 20.0, s0, T.log1p(T.exp(s0))))
+                u1 = T.sqrt(T.Select(s1 > 20.0, s1, T.log1p(T.exp(s1))))
+                unbiased[e0] = u0
+                unbiased[e1] = u1
+                s0 = u0 + b0
+                s1 = u1 + b1
+
+                previous = T.alloc_var(T.int32, init=-1)
+                chosen_idx = T.alloc_var(T.int64, init=0)
+                for k in T.unroll(num_topk):
+                    if k != 0:
+                        if e0 == previous:
+                            s0 = -T.infinity(T.float32)
+                        if e1 == previous:
+                            s1 = -T.infinity(T.float32)
+                    best_score = T.Select(s1 > s0, s1, s0)
+                    best_idx = T.Select(s1 > s0, e1, e0)
+                    bits = T.reinterpret(best_score, T.int32)
+                    key = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+                    w_top = T.warp_reduce_max(key)
+                    w_id = T.warp_reduce_min(
+                        T.if_then_else(key == w_top, best_idx, 0x7FFFFFFF)
+                    )
+                    slot = k & 1
+                    if lane == 0:
+                        w_keys[slot, w] = w_top
+                        w_idxs[slot, w] = w_id
+                    T.sync_threads()
+                    g_key = T.alloc_var(T.int32)
+                    g_id = T.alloc_var(T.int32)
+                    g_key = w_keys[slot, 0]
+                    g_id = w_idxs[slot, 0]
+                    for ww in T.unroll(1, coop_warps):
+                        ck = w_keys[slot, ww]
+                        ci = w_idxs[slot, ww]
+                        if (ck > g_key) | ((ck == g_key) & (ci < g_id)):
+                            g_key = ck
+                            g_id = ci
+                    previous = g_id
+                    if w == 0 and lane == k:
+                        chosen_idx = g_id
+
+                if w == 0:
+                    chosen_score = T.alloc_var(T.float32, init=0.0)
+                    if lane < num_topk:
+                        chosen_score = unbiased[chosen_idx]
+                    total = T.alloc_var(T.float32)
+                    total = chosen_score
+                    for i in T.unroll(0, 5):
+                        total += T.shfl_xor(total, 1 << (4 - i))
+                    total += 1e-20
+                    if lane < num_topk:
+                        topk_idx[row, lane] = chosen_idx
+                        topk_weights[row, lane] = (
+                            chosen_score / total * routed_scaling_factor
+                        )
+
+        return router_partials_coop
 
     @T.prim_func
     def router_partials(
@@ -1165,6 +1292,7 @@ class TileLangGateRouter(TileLangRouter):
         )
         object.__setattr__(gate, "tilelang_router", self)
         self._mask_variants = _routing_mask_variants(vllm_config)
+        self._lite_moe: tuple[object, int] | None = None
 
     def _partials_kernels(self) -> dict[tuple, prepare.TileLangCall]:
         """``route_partials`` for each (input ids' dtype, routing mask) a decode
@@ -1288,10 +1416,16 @@ class TileLangGateRouter(TileLangRouter):
         input_ids: torch.Tensor | None = None,
         sp_rows=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        from .linear import _partial_specs, _scratch, partials_kernel
+        from .linear import (
+            _bf16_shape,
+            _nonempty_exc,
+            _partial_specs,
+            _scratch,
+            partials_kernel,
+        )
 
         gate = self.gate
-        x = router_logits.reshape(-1, gate.weight.shape[1])
+        x = router_logits.reshape(-1, _bf16_shape(gate)[1])
         post_gate = getattr(self, "_post_gate_hook", None)
         if post_gate is not None:
             self._post_gate_hook = None
@@ -1309,19 +1443,32 @@ class TileLangGateRouter(TileLangRouter):
             logits, _ = gate(x)
             if post_gate is not None:
                 post_gate()
-            return super()._compute_routing(
+            topk_weights, topk_ids = super()._compute_routing(
                 hidden_states,
                 logits,
                 indices_type,
                 input_ids=input_ids,
                 sp_rows=sp_rows,
             )
+            if sp_rows is None and self._lite_moe is not None:
+                hook, layer_idx = self._lite_moe
+                hook.maybe_prune(layer_idx, topk_ids, topk_weights)
+            return topk_weights, topk_ids
         if indices_type not in (None, torch.int64):
             raise ValueError(
                 f"TileLang routing writes int64 expert ids, not {indices_type}"
             )
         (partials,) = _scratch(specs, None)
-        partials_kernel(gate, x.shape[0])(x, gate.weight, partials)
+        if hasattr(gate, "packed_bf16_exponent_base"):
+            partials_kernel(gate, x.shape[0])(
+                x,
+                gate.weight,
+                _nonempty_exc(gate),
+                gate.weight_row_offsets,
+                partials,
+            )
+        else:
+            partials_kernel(gate, x.shape[0])(x, gate.weight, partials)
         if post_gate is not None:
             post_gate()
         image = self.bias_vl is not None and self.image_sentinel_lo > 0
@@ -1370,4 +1517,7 @@ class TileLangGateRouter(TileLangRouter):
             topk_weights,
             self.routed_scaling_factor,
         )
+        if sp_rows is None and self._lite_moe is not None:
+            hook, layer_idx = self._lite_moe
+            hook.maybe_prune(layer_idx, topk_ids, topk_weights)
         return topk_weights, topk_ids

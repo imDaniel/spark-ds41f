@@ -21,7 +21,8 @@ the Python side is.
 import math
 import os
 import sys
-from contextlib import suppress
+import threading
+from contextlib import contextmanager, suppress
 
 import numpy as np
 import torch
@@ -120,6 +121,18 @@ class MappedHostAllocation:
 ALL_COLUMNS = (1 << 24) - 1
 
 
+def owned_lookup_capacity(max_lookups: int, columns: int) -> int:
+    """Compact row buffer capacity for ``max_lookups`` global lookups under ``columns``."""
+    max_lookups = int(max_lookups)
+    columns = int(columns)
+    if max_lookups <= 0:
+        raise ValueError(f"Engram max_lookups must be positive: {max_lookups}")
+    if not 0 < columns <= ALL_COLUMNS:
+        raise ValueError(f"Engram reader columns must be a nonzero 24-bit mask: {columns:#x}")
+    owned_cols = bin(columns).count("1")
+    return ((max_lookups - 1) // 24 + 1) * owned_cols
+
+
 def column_compaction_map(
     offsets,
     table_rows: int,
@@ -199,6 +212,32 @@ class EngramDiskRows:
     whose early ID differs from the GPU's.
     """
 
+    _active_lock = threading.Lock()
+    _active_source_readers = 0
+
+    @classmethod
+    def has_active_demand_io(cls) -> bool:
+        """Return True while any native Engram reader has NVMe io_uring reads in flight."""
+        try:
+            mod = load()
+        except Exception:  # noqa: BLE001
+            return False
+        fn = getattr(mod, "has_active_demand_io", None)
+        return bool(fn()) if callable(fn) else False
+
+    @classmethod
+    def has_active_readers(cls) -> bool:
+        """Return True while any Disk Engram reader has registered disk table sources."""
+        with cls._active_lock:
+            if cls._active_source_readers > 0:
+                return True
+        try:
+            mod = load()
+        except Exception:  # noqa: BLE001
+            return False
+        fn = getattr(mod, "active_reader_count", None)
+        return bool(int(fn()) > 0) if callable(fn) else False
+
     def __init__(self, *, device, table_rows: int, shard_start: int, shard_end: int,
                  max_lookups: int, columns: int = ALL_COLUMNS, queue_depth: int = 512,
                  ids_timeout_s: float = 20.0,
@@ -213,6 +252,8 @@ class EngramDiskRows:
         if not 0 < self.columns <= ALL_COLUMNS:
             raise ValueError(f"Engram reader columns must be a nonzero 24-bit mask: {columns:#x}")
         self.max_lookups = int(max_lookups)
+        self.owned_cols = bin(self.columns).count("1")
+        self.max_owned_lookups = owned_lookup_capacity(self.max_lookups, self.columns)
         self.check_early = bool(check_early)
         self.timeline_enabled = bool(timeline)
         self.cache_rows = int(cache_rows)
@@ -220,12 +261,13 @@ class EngramDiskRows:
         self._reader = None
         self._ids_mlocked = False
         self._closed = False
+        self._counted_active = False
         self._allocations = []
         try:
             self.ids = torch.empty(self.max_lookups, dtype=torch.int64, pin_memory=True)
             self._ids_mlocked = mlock_memory(self.ids.data_ptr(), self.ids.nbytes)
-            self.weights = self._mapped((self.max_lookups, ROW_BYTES), torch.uint8, True)
-            self.scales = self._mapped((self.max_lookups, SCALE_BYTES), torch.uint8, True)
+            self.weights = self._mapped((self.max_owned_lookups, ROW_BYTES), torch.uint8, True)
+            self.scales = self._mapped((self.max_owned_lookups, SCALE_BYTES), torch.uint8, True)
             self.control = self._mapped((self.native.CTRL_WORDS,), torch.int32, False)
             self.control.host.zero_()
             self._control = self.control.host.numpy().view(np.uint32)
@@ -248,10 +290,17 @@ class EngramDiskRows:
         self._allocations.append(allocation)
         return allocation
 
+    def _mark_source_registered(self) -> None:
+        if not self._counted_active:
+            self._counted_active = True
+            with type(self)._active_lock:
+                type(self)._active_source_readers += 1
+
     def add_source(self, path: str, offset: int, *, scale: bool) -> None:
         """Register the table's E4M3 rows (``scale=False``) or E8M0 scale rows, which
         start at ``offset`` in the immutable file ``path``."""
         self.native.add(self._reader, str(path), int(offset), bool(scale))
+        self._mark_source_registered()
 
     def add_packed_source(
         self,
@@ -278,6 +327,7 @@ class EngramDiskRows:
         self.native.add_packed(
             self._reader, str(path), int(offset), col_start, col_end, col_delta
         )
+        self._mark_source_registered()
 
     def stage(
         self,
@@ -333,6 +383,25 @@ class EngramDiskRows:
         self.raise_if_failed()
         arr = np.ascontiguousarray(ids, dtype=np.int64).reshape(-1)
         self.native.prefetch(self._reader, arr, 60.0)
+
+    def pause_timeout(self) -> None:
+        """Suspend the reader's GPU-wait liveness clock (nestable)."""
+        if self._reader is not None:
+            self.native.pause_timeout(self._reader)
+
+    def resume_timeout(self) -> None:
+        """Resume the reader's GPU-wait liveness clock after ``pause_timeout``."""
+        if self._reader is not None:
+            self.native.resume_timeout(self._reader)
+
+    @contextmanager
+    def suspend_timeout(self):
+        """Do not count elapsed time inside this block against ``ids_timeout_s``."""
+        self.pause_timeout()
+        try:
+            yield
+        finally:
+            self.resume_timeout()
 
     def gather(self, out: torch.Tensor, ids: torch.Tensor, num_tokens: torch.Tensor) -> None:
         """Wait for the staged step's rows and dequantize the first ``num_tokens``
@@ -392,6 +461,12 @@ class EngramDiskRows:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        if getattr(self, "_counted_active", False):
+            self._counted_active = False
+            with type(self)._active_lock:
+                type(self)._active_source_readers = max(
+                    0, type(self)._active_source_readers - 1
+                )
         self._reader = None
         if torch.cuda.is_initialized():
             torch.cuda.synchronize(self.device)

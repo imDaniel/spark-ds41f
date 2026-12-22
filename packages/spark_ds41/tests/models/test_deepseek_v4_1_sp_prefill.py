@@ -640,7 +640,7 @@ def test_tilelang_experts_defer_only_a_folded_combine(monkeypatch):
     monkeypatch.setattr(tilelang_experts, "_provided_mxfp8", lambda rows: rows)
     runs = []
 
-    def run(x, ids, weights, gemm_weights, out, workspace, shared):
+    def run(x, ids, weights, gemm_weights, out, workspace, shared, **_kwargs):
         runs.append((out, shared))
         return "combine" if out is None else out
 
@@ -916,6 +916,7 @@ class _Embedding:
 
     def __init__(self, table, world):
         self.table, self.world = table, world
+        self.tp_size = world.size
 
     def forward_reduce_scatter(self, ids, padded_rows):
         owned = (ids % self.world.size == self.world.rank)[:, None]
@@ -2213,3 +2214,512 @@ def test_exchange_into_passes_send_and_recv_to_should_exchange(monkeypatch):
         ("exchange_into", True, True),
     ]
     assert torch.equal(recv, send)
+
+
+def test_sp_moe_inputs_overlaps_local_shared_and_provides_span():
+    """With replicated local SP shared weights, ``sp_moe_inputs`` runs
+    ``forward_sp_local`` between ``gather_mxfp8_async`` and ``wait_xq`` and
+    exposes the precomputed local rows + span to ``DeepseekV4MLP`` and combine."""
+    from spark_ds41.model import kernels, moe as moe_mod
+    from spark_ds41.tilelang.linear import MXFP8Rows
+
+    events: list[str] = []
+    local_rows, total_rows, hidden = 4, 15, 8
+    x = torch.randn((local_rows, hidden), dtype=torch.bfloat16)
+    x_q = MXFP8Rows(
+        x,
+        torch.zeros((local_rows, hidden), dtype=torch.float8_e4m3fn),
+        torch.zeros((local_rows, 4), dtype=torch.uint8),
+    )
+    gathered_q = MXFP8Rows(
+        torch.empty((total_rows, hidden), dtype=torch.bfloat16),
+        torch.zeros((total_rows, hidden), dtype=torch.float8_e4m3fn),
+        torch.zeros((total_rows, 4), dtype=torch.uint8),
+    )
+
+    class _FakeSPRows:
+        num_tokens = total_rows
+        world_size = 4
+        rank = 3
+        unreduced = True
+        local_rows = 4
+        start = 12
+        real_rows = 3
+
+        def can_gather_mxfp8_async(self, device):
+            return True
+
+        def gather_mxfp8_async(self, q):
+            events.append("gather_xq_start")
+
+            def _wait():
+                events.append("gather_xq_wait")
+
+            return (gathered_q,), _wait
+
+        def gather_many_async(self, *tensors):
+            events.append("gather_routes_start")
+            return tuple(tensors), (lambda: events.append("gather_routes_wait"))
+
+    local_out = torch.ones((3, hidden), dtype=torch.bfloat16)
+
+    class _FakeShared(torch.nn.Module):
+        has_sp_local_weights = True
+
+        def forward_sp_local(self, q, real_rows, local_rows=None):
+            events.append(f"local_shared:{real_rows}")
+            assert q is x_q
+            return local_out
+
+    class _FakeRouter:
+        def route_local(self, x_in, sp_rows, input_ids=None):
+            events.append("route_local")
+            return (
+                torch.ones((local_rows, 2), dtype=torch.float32),
+                torch.zeros((local_rows, 2), dtype=torch.int32),
+            )
+
+    shared_mod = _FakeShared()
+    ffn = SimpleNamespace(
+        shared_experts=shared_mod,
+        experts=SimpleNamespace(router=_FakeRouter()),
+        _zero_ffn_shard=False,
+    )
+    with kernels.sp_moe_inputs(_FakeSPRows(), x, x_q, ffn, None) as rows:
+        assert rows is gathered_q.rows
+        entry = moe_mod.provided_local_sp_shared(shared_mod)
+        assert entry is not None and entry.tensor is local_out
+        assert (entry.start, entry.stop) == (12, 15)
+        assert moe_mod.provided_local_sp_shared_span(local_out) == (12, 15)
+    assert moe_mod.provided_local_sp_shared(shared_mod) is None
+    assert moe_mod.provided_local_sp_shared_span(local_out) is None
+    assert events == [
+        "gather_xq_start",
+        "route_local",
+        "gather_routes_start",
+        "local_shared:3",
+        "gather_xq_wait",
+        "gather_routes_wait",
+    ]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 12,
+    reason="requires SM12x CUDA device",
+)
+def test_mhc_async_sinkhorn_prefill_rows_exact_bit_match():
+    """Async Sinkhorn split matches synchronous ``_finalize`` bit-for-bit at
+    prefill row counts (``M = 512``) for both ``write_bf16=True`` and ``False``."""
+    from spark_ds41.tilelang import linear, mhc
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    device = torch.device("cuda")
+    init_workspace_manager(device)
+    torch.manual_seed(7)
+    tokens, hidden = 512, 5120
+    residual = torch.randn((tokens, mhc.MULT, hidden), dtype=torch.bfloat16, device=device)
+    fn = torch.randn((mhc.MIXES, mhc.MULT * hidden), dtype=torch.float32, device=device)
+    scale = torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32, device=device)
+    base = torch.randn((mhc.MIXES,), dtype=torch.float32, device=device) * 0.1
+    norm = torch.randn((hidden,), dtype=torch.bfloat16, device=device)
+    pre_in = torch.full((tokens, mhc.MULT), 0.25, dtype=torch.float32, device=device)
+
+    def _run(use_async: bool, write_bf16: bool):
+        y = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+        yq = linear.empty_mxfp8(y)
+        post = torch.empty((tokens, mhc.MULT), dtype=torch.float32, device=device)
+        comb = torch.empty((tokens, mhc.MULT, mhc.MULT), dtype=torch.float32, device=device)
+        pre_out = torch.empty((tokens, mhc.MULT), dtype=torch.float32, device=device)
+        with mhc.async_sinkhorn(use_async):
+            mhc._mhc_pre(
+                residual,
+                fn,
+                scale,
+                base,
+                norm,
+                pre_in,
+                None,
+                y,
+                yq.values,
+                yq.scales,
+                post,
+                comb,
+                pre_out,
+                1e-6,
+                1e-6,
+                20,
+                write_bf16=write_bf16,
+            )
+            mhc.wait_sinkhorn(device)
+        return y, yq.values, yq.scales, post, comb, pre_out
+
+    ref = _run(False, True)
+    async_t = _run(True, True)
+    async_f = _run(True, False)
+    for a, b in zip(ref, async_t):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    for a, b in zip(ref[1:], async_f[1:]):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    assert torch.count_nonzero(async_f[0]) == 0
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 12,
+    reason="requires SM12x CUDA device",
+)
+def test_sp_local_shared_combine_skips_peer_shared_and_matches_reference():
+    """Deferred combine with ``shared_span`` folds local shared output on the
+    owning rank's block and rounds peer blocks directly to BF16 without reading
+    ``shared``, matching exact per-rank FP32 combine arithmetic."""
+    from spark_ds41.tilelang import moe as tl_moe
+
+    device = torch.device("cuda")
+    torch.manual_seed(11)
+    rows, hidden, topk = 19, 5120, 6
+    plan = tl_moe.MoeDispatchV41Plan(
+        num_experts=16,
+        topk=topk,
+        block_M=16,
+        hidden=hidden,
+        idx_dtype=torch.int32,
+        out_dtype=torch.float32,
+    )
+    plan.bind()
+    topk_ids = torch.randint(0, 16, (rows, topk), dtype=torch.int32, device=device)
+    topk_weights = torch.ones((rows, topk), dtype=torch.float32, device=device)
+    specs = plan.workspace_specs(rows)
+    ws = torch.empty(tl_moe.workspace_bytes(specs), dtype=torch.uint8, device=device)
+    layout = plan.dispatch(topk_ids, topk_weights, tl_moe.carve(ws, specs))
+    layout_rows = int(layout["order"].shape[0])
+    y = torch.randn((layout_rows, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    local_start, local_stop = 5, 10
+    local_shared = (
+        torch.randn((local_stop - local_start, hidden), dtype=torch.bfloat16, device=device)
+        * 0.2
+    )
+
+    out_local = torch.empty((local_stop - local_start, hidden), dtype=torch.bfloat16, device=device)
+    plan.combine(
+        y,
+        layout,
+        out_local,
+        shared=local_shared,
+        start=local_start,
+        stop=local_stop,
+        shared_offset=0,
+    )
+    out_peer = torch.empty((5, hidden), dtype=torch.bfloat16, device=device)
+    plan.combine(
+        y,
+        layout,
+        out_peer,
+        shared=None,
+        start=0,
+        stop=5,
+        allow_unshared_fold=True,
+    )
+
+    full_fp32 = torch.empty((rows, hidden), dtype=torch.float32, device=device)
+    plan.combine(y, layout, full_fp32)
+    ref_local = (full_fp32[local_start:local_stop] + local_shared.float()).to(torch.bfloat16)
+    ref_peer = full_fp32[0:5].to(torch.bfloat16)
+    assert torch.equal(out_local.view(torch.int16), ref_local.view(torch.int16))
+    assert torch.equal(out_peer.view(torch.int16), ref_peer.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 12,
+    reason="requires SM12x CUDA device",
+)
+def test_sp_local_shared_dn_round_shards_matches_tp_reduce():
+    """Full-width local ``down_proj`` with ``shards=tp_size, round_shards=True``
+    matches four TP-sharded ``down_proj`` GEMMs summed in rank order bit-for-bit."""
+    from spark_ds41.model import moe as moe_mod
+    from spark_ds41.tilelang import gemm, linear
+
+    device = torch.device("cuda")
+    torch.manual_seed(17)
+    rows, hidden, full_inter, tp_size = 137, 5120, 2304, 4
+    local_inter = full_inter // tp_size
+
+    x_bf16 = torch.randn((rows, full_inter), dtype=torch.bfloat16, device=device) * 0.25
+    x_q = linear.cast_mxfp8(x_bf16)
+
+    w_shards = [
+        torch.randn((hidden, local_inter), dtype=torch.float32, device=device).to(
+            torch.float8_e4m3fn
+        )
+        for _ in range(tp_size)
+    ]
+    sf_shards_raw = [
+        torch.randint(120, 134, (hidden // 32, local_inter // 32), dtype=torch.uint8, device=device)
+        for _ in range(tp_size)
+    ]
+    w_full = torch.cat(w_shards, dim=1).contiguous()
+    sf_full = gemm.pack_scale_words(torch.cat(sf_shards_raw, dim=1).contiguous())
+
+    out_local = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    moe_mod._sp_shared_dn_kernel(hidden, full_inter, tp_size)(
+        x_q.values[:rows],
+        w_full,
+        x_q.scales[:rows].view(torch.uint32),
+        sf_full,
+        out_local,
+    )
+
+    shard_kernel = gemm.mxfp8_gemm(
+        hidden, local_inter, block_M=128, block_N=128, block_K=64, num_stages=2, swizzle_panel=0
+    )
+    acc = torch.zeros((rows, hidden), dtype=torch.float32, device=device)
+    for r in range(tp_size):
+        sub_q = linear.cast_mxfp8(
+            x_bf16[:, r * local_inter : (r + 1) * local_inter].contiguous()
+        )
+        part = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        shard_kernel(
+            sub_q.values[:rows],
+            w_shards[r].contiguous(),
+            sub_q.scales[:rows].view(torch.uint32),
+            gemm.pack_scale_words(sf_shards_raw[r].contiguous()),
+            part,
+        )
+        acc = part.float() if r == 0 else acc + part.float()
+    ref = acc.to(torch.bfloat16)
+    assert torch.equal(out_local.view(torch.int16), ref.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 12,
+    reason="requires SM12x CUDA device",
+)
+def test_mhc_post_pre_rank_order_parts_with_addend_matches_decode():
+    """``TileLangMHC.post_pre`` (and ``post`` / ``post_collapse``) with
+    ``RankOrderParts(packed, addend=shared)`` matches decode's
+    ``routed_sum + shared`` bit-for-bit."""
+    from spark_ds41.tilelang import collectives, mhc
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    device = torch.device("cuda")
+    init_workspace_manager(device)
+    torch.manual_seed(23)
+    tokens, hidden, world = 64, 5120, 4
+    layer_mhc = mhc.TileLangMHC(
+        SimpleNamespace(
+            hc_mult=mhc.MULT,
+            hidden_size=hidden,
+            rms_norm_eps=1e-6,
+            hc_eps=1e-6,
+            hc_sinkhorn_iters=20,
+        )
+    )
+
+    packed = torch.randn((world, tokens, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    addend = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    residual = torch.randn((tokens, mhc.MULT, hidden), dtype=torch.bfloat16, device=device)
+    post_mix = torch.randn((tokens, mhc.MULT), dtype=torch.float32, device=device) * 0.2
+    res_mix = torch.randn((tokens, mhc.MULT, mhc.MULT), dtype=torch.float32, device=device) * 0.2
+    pre_in = torch.full((tokens, mhc.MULT), 0.25, dtype=torch.float32, device=device)
+    fn = torch.randn((mhc.MIXES, mhc.MULT * hidden), dtype=torch.float32, device=device)
+    scale = torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32, device=device)
+    base = torch.randn((mhc.MIXES,), dtype=torch.float32, device=device) * 0.1
+    norm = torch.randn((hidden,), dtype=torch.bfloat16, device=device)
+
+    parts = collectives.RankOrderParts(packed, addend=addend)
+    routed_sum = packed.float().sum(dim=0).to(torch.bfloat16)
+    expected_x = routed_sum + addend
+    assert torch.equal(parts.sum().view(torch.int16), expected_x.view(torch.int16))
+
+    aux_a = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    aux_b = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    res_a = layer_mhc.post_pre(
+        parts, residual, post_mix, res_mix, fn, scale, base, norm, pre_in, aux_out=aux_a
+    )
+    res_b = layer_mhc.post_pre(
+        expected_x, residual, post_mix, res_mix, fn, scale, base, norm, pre_in, aux_out=aux_b
+    )
+    for a, b in zip(res_a[:5], res_b[:5]):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    assert torch.equal(res_a[5].values.view(torch.uint8), res_b[5].values.view(torch.uint8))
+    assert torch.equal(res_a[5].scales.view(torch.uint8), res_b[5].scales.view(torch.uint8))
+    assert torch.equal(aux_a.view(torch.int16), aux_b.view(torch.int16))
+
+    post_a = layer_mhc.post(parts, residual, post_mix, res_mix)
+    post_b = layer_mhc.post(expected_x, residual, post_mix, res_mix)
+    assert torch.equal(post_a.view(torch.int16), post_b.view(torch.int16))
+
+    pc_a = layer_mhc.post_collapse(parts, residual, post_mix, res_mix, pre_in)
+    pc_b = layer_mhc.post_collapse(expected_x, residual, post_mix, res_mix, pre_in)
+    assert torch.equal(pc_a.view(torch.int16), pc_b.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 12,
+    reason="requires SM12x CUDA device",
+)
+def test_mhc_post_pre_banded_rank_order_parts_matches_unbanded():
+    """4D column-banded ``RankOrderParts`` ``(4, world, T, H // 4)`` matches 3D
+    ``RankOrderParts`` ``(world, T, H)`` bit-for-bit in ``post_pre`` (with and
+    without ``addend`` and ``aux_out``) and in ``sum()``."""
+    from spark_ds41.tilelang import collectives, mhc
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    device = torch.device("cuda")
+    init_workspace_manager(device)
+    torch.manual_seed(29)
+    tokens, hidden, world, bands = 64, 5120, 4, 5
+    band_h = hidden // bands
+    layer_mhc = mhc.TileLangMHC(
+        SimpleNamespace(
+            hc_mult=mhc.MULT,
+            hidden_size=hidden,
+            rms_norm_eps=1e-6,
+            hc_eps=1e-6,
+            hc_sinkhorn_iters=20,
+        )
+    )
+    packed_3d = (
+        torch.randn((world, tokens, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    )
+    packed_4d = (
+        packed_3d.view(world, tokens, bands, band_h)
+        .permute(2, 0, 1, 3)
+        .contiguous()
+    )
+    addend = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    residual = torch.randn(
+        (tokens, mhc.MULT, hidden), dtype=torch.bfloat16, device=device
+    )
+    post_mix = torch.randn((tokens, mhc.MULT), dtype=torch.float32, device=device) * 0.2
+    res_mix = (
+        torch.randn((tokens, mhc.MULT, mhc.MULT), dtype=torch.float32, device=device)
+        * 0.2
+    )
+    pre_in = torch.full((tokens, mhc.MULT), 0.25, dtype=torch.float32, device=device)
+    fn = torch.randn((mhc.MIXES, mhc.MULT * hidden), dtype=torch.float32, device=device)
+    scale = torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32, device=device)
+    base = torch.randn((mhc.MIXES,), dtype=torch.float32, device=device) * 0.1
+    norm = torch.randn((hidden,), dtype=torch.bfloat16, device=device)
+
+    for use_add in (False, True):
+        add = addend if use_add else None
+        p3 = collectives.RankOrderParts(packed_3d, addend=add)
+        p4 = collectives.RankOrderParts(packed_4d, addend=add)
+        assert p4.bands == bands and p4.world == world and p4.shape == (tokens, hidden)
+        assert torch.equal(p4.sum().view(torch.int16), p3.sum().view(torch.int16))
+        for use_aux in (False, True):
+            aux3 = (
+                torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+                if use_aux
+                else None
+            )
+            aux4 = (
+                torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+                if use_aux
+                else None
+            )
+            r3 = layer_mhc.post_pre(
+                p3, residual, post_mix, res_mix, fn, scale, base, norm, pre_in, aux_out=aux3
+            )
+            r4 = layer_mhc.post_pre(
+                p4, residual, post_mix, res_mix, fn, scale, base, norm, pre_in, aux_out=aux4
+            )
+            for a, b in zip(r3[:5], r4[:5]):
+                assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+            assert torch.equal(r3[5].values.view(torch.uint8), r4[5].values.view(torch.uint8))
+            assert torch.equal(r3[5].scales.view(torch.uint8), r4[5].scales.view(torch.uint8))
+            if use_aux:
+                assert torch.equal(aux3.view(torch.int16), aux4.view(torch.int16))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 12,
+    reason="requires SM12x CUDA device",
+)
+def test_banded_moe_down_and_combine_matches_full_width():
+    """4-band column-banded ``W2`` + unshared BF16 combine produces bit-exact
+    outputs matching full-width ``W2`` + unshared combine."""
+    from spark_ds41.tilelang import linear, moe as tl_moe
+
+    device = torch.device("cuda")
+    torch.manual_seed(31)
+    num_experts, hidden, inter, topk = 8, 5120, 576, 6
+    rows = 2048  # hits prefill_block_M=64 tier
+    plan = tl_moe.MoeExpertsV41Plan(
+        num_experts=num_experts,
+        hidden=hidden,
+        intermediate=inter,
+        topk=topk,
+        idx_dtypes=(torch.int32,),
+        out_dtype=torch.float32,
+        narrow_codes=True,
+        swiglu_limit=7.0,
+    )
+    for name, call in plan.kernels().items():
+        fn, args, kwargs = call
+        setattr(plan, name, fn(*args, **kwargs))
+    for dispatch in plan._dispatches():
+        dispatch.bind()
+
+    bands = tl_moe.default_moe_bands(hidden)
+    assert plan.can_run_banded(rows, bands)
+    x = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.2
+    x_q = linear.cast_mxfp8(x)
+    topk_ids = torch.randint(0, num_experts, (rows, topk), dtype=torch.int32, device=device)
+    topk_weights = torch.rand((rows, topk), dtype=torch.float32, device=device)
+    w13 = torch.randint(-128, 127, (num_experts, 2 * inter, hidden // 2), dtype=torch.int8, device=device)
+    w13_sf = torch.randint(120, 132, (num_experts, 2 * inter, hidden // 32), dtype=torch.uint8, device=device)
+    w2 = torch.randint(-128, 127, (num_experts, hidden, inter // 2), dtype=torch.int8, device=device)
+    w2_sf = torch.randint(120, 132, (num_experts, hidden, inter // 32), dtype=torch.uint8, device=device)
+    weights = plan.prepare_weights(w13, w13_sf, w2, w2_sf)
+
+    ref = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    plan.run(x_q, topk_ids, topk_weights, weights, ref, skip_shared=True)
+
+    run_band = plan.run_banded(x_q, topk_ids, topk_weights, weights, bands=bands)
+    band_h = hidden // bands
+    banded_out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    for b in range(bands):
+        cb = run_band(b)
+        part = torch.empty((rows, band_h), dtype=torch.bfloat16, device=device)
+        cb(0, rows, part)
+        banded_out[:, b * band_h : (b + 1) * band_h].copy_(part)
+
+    assert torch.equal(banded_out.view(torch.int16), ref.view(torch.int16))
+
+
+@pytest.mark.parametrize("world", [2, 3, 6, 8])
+def test_exchange_many_ring4_phased_returns_none_for_non_tp4(world):
+    """Non-TP4 shapes (TP2/TP3/TP6/TP8) safely fall back from ring4 phased exchange."""
+    sp = sp_prefill.SPRows(num_tokens=1024, world_size=world, rank=0)
+    send = torch.zeros((world, 16, 4), dtype=torch.bfloat16)
+    recv = torch.zeros_like(send)
+    assert sp.exchange_many_ring4_phased(None, (send, recv)) is None
+
+def test_exchange_many_ring4_phased_returns_none_when_pynccl_disabled(monkeypatch):
+    """Under RoCE-only (pynccl disabled), TP4 safely returns None."""
+    from spark_ds41.tilelang import collectives
+
+    class _DisabledComm:
+        disabled = True
+
+    class _DevComm:
+        pynccl_comm = _DisabledComm()
+
+    class _Group:
+        device_communicator = _DevComm()
+
+    monkeypatch.setattr(sp_prefill, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(sp_prefill, "get_tp_group", lambda: _Group())
+    monkeypatch.setattr(sp_prefill, "_tp_roce_comm", lambda: None)
+    monkeypatch.setattr(collectives, "ring4_relay", lambda: True)
+
+    sp = sp_prefill.SPRows(num_tokens=1024, world_size=4, rank=0)
+    send = torch.zeros((4, 16, 4), dtype=torch.bfloat16)
+    recv = torch.zeros_like(send)
+    assert sp.exchange_many_ring4_phased(None, (send, recv)) is None

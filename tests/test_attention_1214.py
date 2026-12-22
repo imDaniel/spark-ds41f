@@ -122,34 +122,40 @@ class Attention1214Test(unittest.TestCase):
                 tuned = "packages/spark_ds41/tests/v1/core/test_tp4_bounded_prefill.py"
                 self.assertEqual(tuned in discovered, recipe != "cluster")
                 if recipe == "qualification/prefill":
+                    base_out = Path(work) / "base"
+                    if package.get("base_tag"):
+                        spark._export_frozen_package(package["base_tag"], package["path"], base_out)
+                    else:
+                        base_out = ROOT / "packages/spark_ds41"
                     for relative in ("tilelang/wo.py", "tilelang/collectives.py", "model/attention.py",
                                      "model/sp_prefill.py", "tilelang/sparse_mla.py"):
                         self.assertEqual((output / "spark_ds41" / relative).read_bytes(),
-                                         (ROOT / "packages/spark_ds41/spark_ds41" / relative).read_bytes())
+                                         (base_out / "spark_ds41" / relative).read_bytes())
 
     def test_current_defaults_and_fork_profiles_use_the_same_1214_foundation(self):
         default = spark.read_json("config/cluster.json")
-        frozen = spark.read_json(f"{UPSTREAM}/cluster.json")
-        self.assertEqual(default["promoted_baseline"], "2026-12-14-spark-ds41f-1214")
+        current_frozen = spark.read_json("releases/spark-ds41f-1221/cluster.json")
+        self.assertEqual(default["promoted_baseline"], "2026-12-21-spark-ds41f-1221")
         self.assertEqual(default["deployment"]["branch"], "homelab/main")
         self.assertEqual(default["model"], "v41-flash-1214")
-        self.assertEqual(len(frozen["shapes"]), 16)
-        self.assertEqual(frozen.pop("upstreams_config"), f"{UPSTREAM}/upstreams.lock.json")
-        frozen["deployment"].update(
+        self.assertEqual(len(current_frozen["shapes"]), 16)
+        self.assertEqual(current_frozen.pop("upstreams_config"), "releases/spark-ds41f-1221/upstreams.lock.json")
+        current_frozen["deployment"].update(
             repository="https://github.com/imDaniel/spark-ds41f.git", branch="homelab/main"
         )
-        self.assertEqual(default, frozen)
+        self.assertEqual(default, current_frozen)
         self.assertEqual(spark.read_json("upstreams.lock.json"),
-                         spark.read_json(f"{UPSTREAM}/upstreams.lock.json"))
+                         spark.read_json("releases/spark-ds41f-1221/upstreams.lock.json"))
+        frozen = spark.read_json(f"{UPSTREAM}/cluster.json")
         for overlay in ("qualification/reference", "qualification/parameters",
                         "qualification/cluster", "qualification/bf16", "qualification/prefill"):
             arm = spark.read_cluster(f"{ARM}/{overlay}.json")
-            self.assertEqual(arm["promoted_baseline"], default["promoted_baseline"])
+            self.assertEqual(arm["promoted_baseline"], frozen["promoted_baseline"])
             self.assertIn("1214", arm["model"])
             self.assertEqual(arm["container"]["name"], "ds41f-1214-attention")
             self.assertNotIn("glp", arm)
             source = spark.read_json(arm["upstreams_config"])
-            self.assertEqual(source["generated_from_baseline"], default["promoted_baseline"])
+            self.assertEqual(source["generated_from_baseline"], frozen["promoted_baseline"])
             self.assertEqual(source["sources"]["model"]["repository"],
                              "deepseek-ai/DeepSeek-V4.1-Flash-1214")
             self.assertNotIn("tile_kernels", source["sources"])

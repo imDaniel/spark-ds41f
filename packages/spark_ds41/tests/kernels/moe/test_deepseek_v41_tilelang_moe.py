@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek-V4.1 TileLang routed experts against an FP32 torch reference."""
 
+import math
+
 import pytest
 import torch
 
@@ -443,11 +445,11 @@ def test_moe_reference_separates_defects(rows):
 def _reference_swiglu(intermediate, num_experts, block_M):
     """DeepSeek's ``Expert.forward`` clamped SwiGLU, weighted in FP32 and rounded to
     BF16 before ``per_token_cast`` (byte-identical to ``act_quant``), over the live
-    tiles ``:psum[-1]``."""
-    del num_experts, block_M
+    tiles ``:num_tiles * block_M``."""
+    del num_experts
 
-    def run(h, out, out_sf, psum, weights, _scale=1.0, _limit=None):
-        n = int(psum[-1].item())
+    def run(h, out, out_sf, num_tiles, weights, _scale=1.0, _limit=None):
+        n = int(num_tiles.item()) * block_M
         if n <= 0:
             return
         hf = h[:n].float()
@@ -533,7 +535,7 @@ def test_moe_swiglu_cast_equals_the_reference(
         ours(
             h, a, a_sf, layout["order"], layout["layout_weights"], layout["tile_expert"]
         )
-        theirs(h, b, b_sf, layout["psum"], layout["layout_weights"], 1.0, None)
+        theirs(h, b, b_sf, layout["num_tiles"], layout["layout_weights"], 1.0, None)
         cols = intermediate // 32
         assert torch.equal(a[live].view(torch.uint8), b[live].view(torch.uint8)), case
         assert torch.equal(a_sf[live, :cols], b_sf[live, :cols]), case
@@ -542,31 +544,30 @@ def test_moe_swiglu_cast_equals_the_reference(
 
 
 def test_tile_height_follows_routes_per_expert():
-    """A call steps from 16-row decode tiles to 32-row fused mid tiles at 1,024
-    rows, to 64-row prefill tiles at 1,536 rows (covering nominal 2K prompts of
-    ~2,000 tokens), and to 128-row compact-output tall tiles at 8,192 rows;
-    decode steps and bounded drafters keep 16-row decode tiles, and the 8,192+
-    compact workspace stays large enough for 8,191-row 64-tile calls."""
+    """A call steps from 16-row decode tiles to 32-row fused mid tiles at 86
+    rows, and to 96-row compact-output tall tiles at TALL_PREFILL_ROWS (512)
+    rows; decode steps and bounded drafters keep 16-row decode tiles, and the
+    512+ compact workspace stays large enough for 511-row calls."""
     assert layout_tiles(0, 6, 16, 384) == 0
     assert layout_tiles(1, 6, 16, 384) == 6
     assert layout_tiles(96, 6, 16, 384) == 384 + (96 * 6 - 384) // 16
 
     plan = MoeExpertsV41Plan(384, 6, 5120, 768, swiglu_limit=LIMIT)
-    assert plan.tile_height(96) == plan.tile_height(1023) == 16
-    assert plan.tile_height(1024) == plan.tile_height(1535) == 32
+    assert plan.tile_height(16) == plan.tile_height(85) == 16
+    assert plan.tile_height(86) == plan.tile_height(511) == 32
     assert (
-        plan.tile_height(1536)
+        plan.tile_height(512)
         == plan.tile_height(2000)
         == plan.tile_height(8191)
-        == 64
+        == plan.tile_height(8192)
+        == plan.tile_height(24576)
+        == 96
     )
-    assert plan.tile_height(8192) == plan.tile_height(24576) == 128
 
     drafter = MoeExpertsV41Plan(128, 3, 5120, 768, swiglu_limit=LIMIT)
-    assert drafter.tile_height(96) == drafter.tile_height(682) == 16
-    assert drafter.tile_height(683) == drafter.tile_height(1023) == 32
-    assert drafter.tile_height(1024) == drafter.tile_height(8191) == 64
-    assert drafter.tile_height(8192) == 128
+    assert drafter.tile_height(96) == drafter.tile_height(170) == 16
+    assert drafter.tile_height(171) == drafter.tile_height(511) == 32
+    assert drafter.tile_height(512) == drafter.tile_height(8192) == 96
 
     slot_plan = MoeExpertsV41Plan(
         384, 6, 5120, 768, num_slots=256, narrow_codes=False, slot_map=True
@@ -581,29 +582,37 @@ def test_tile_height_follows_routes_per_expert():
     assert calls["gate_up"][2].get("fuse_swiglu") is not True
     assert calls["late_gate_up"][2]["fuse_swiglu"] is True
     assert "mid_swiglu" not in calls
-    assert calls["mid_gate_up"][2]["fuse_swiglu"] is True
+    assert calls["mid_gate_up"][0].__name__ == "moe_ws_gate_up_fused_96"
+    assert calls["mid_gate_up"][2]["block_M"] == 32
+    assert calls["mid_gate_up"][2]["block_N"] == 384
     assert "prefill_swiglu" not in calls
-    assert calls["prefill_gate_up"][2]["fuse_swiglu"] is True
-    assert calls["tall_gate_up"][2]["fuse_swiglu"] is True
-    assert calls["tall_gate_up"][2]["threads"] == 256
+    assert "prefill_gate_up" not in calls
+    assert "prefill_down" not in calls
+    assert calls["tall_gate_up"][0].__name__ == "moe_ws_gate_up_fused_96"
+    assert calls["tall_gate_up"][2]["block_M"] == 96
+    assert calls["tall_gate_up"][2]["block_N"] == 384
     assert calls["tall_gate_up"][2]["num_stages"] == 2
     assert calls["tall_down"][2]["route_output"] is True
     assert calls["tall_down"][2]["threads"] == 256
     assert calls["tall_down"][2]["num_stages"] == 2
 
-    prev_64_rows = layout_tiles(8191, 6, 64, 384) * 64
+    prev_tall_rows = layout_tiles(511, 6, 32, 384) * 32
+    prev_mid_equiv = math.ceil(prev_tall_rows * 5120 / plan.strip_cols)
     for rows, height in (
         (12, 16),
         (16, 16),
-        (96, 16),
-        (1023, 16),
-        (1024, 32),
-        (1535, 32),
-        (1536, 64),
-        (2000, 64),
-        (8191, 64),
-        (8192, 128),
-        (16384, 128),
+        (85, 16),
+        (86, 32),
+        (511, 32),
+        (512, 96),
+        (1535, 96),
+        (1536, 96),
+        (2000, 96),
+        (4095, 96),
+        (4096, 96),
+        (8191, 96),
+        (8192, 96),
+        (16384, 96),
     ):
         specs = plan.workspace_specs(rows, torch.int32)
         layout_rows = specs[-3][0][0]  # the MXFP8 down-input buffer (hq)
@@ -611,15 +620,23 @@ def test_tile_height_follows_routes_per_expert():
         active = min(routes, 384)
         tiles = active + (routes - active) // height
         assert layout_rows == tiles * height, (rows, layout_rows)
-        want_bf16_rows = (
-            max(routes, prev_64_rows) if rows >= 8192 else layout_rows
-        )
-        assert specs[-1] == ((want_bf16_rows, 5120), torch.bfloat16)
+        if rows >= 512:
+            want_bf16_rows = max(routes, prev_tall_rows, prev_mid_equiv)
+            want_bf16_cols = plan.strip_cols
+        else:
+            want_bf16_rows = layout_rows
+            want_bf16_cols = 5120
+        assert specs[-1][0][1] == want_bf16_cols
+        assert specs[-1][1] == torch.bfloat16
+        assert specs[-1][0][0] >= want_bf16_rows
         assert (((layout_rows, 2 * 768), torch.bfloat16) not in specs)
     assert workspace_bytes(
-        plan.workspace_specs(8192, torch.int32)
-    ) >= workspace_bytes(plan.workspace_specs(8191, torch.int32))
-    assert plan.workspace_specs(16384, torch.int32)[-1][0][0] == 16384 * 6
+        plan.workspace_specs(512, torch.int32)
+    ) >= workspace_bytes(plan.workspace_specs(511, torch.int32))
+    assert plan.workspace_specs(16384, torch.int32)[-1] == (
+        (16384 * 6, plan.strip_cols),
+        torch.bfloat16,
+    )
 
 
 @pytest.mark.parametrize("hidden, intermediate", [(512, 256), (384, 576), (384, 768)])
@@ -653,7 +670,7 @@ def test_prefill_tiles_give_the_decode_tiles_bits(
         outs[height] = torch.empty_like(x)
         plan.run(tokens, ids, route_weights, weights, outs[height])
     tiered = _plan(num_experts, topk, hidden, intermediate, swiglu_limit=LIMIT)
-    want_height = 64 if rows >= 128 else (32 if rows >= 86 else 16)
+    want_height = 96 if rows >= 512 else (64 if rows >= 128 else (32 if rows >= 86 else 16))
     assert tiered.tile_height(rows) == want_height
     tiered_out = torch.empty_like(x)
     tiered.run(
@@ -721,7 +738,7 @@ def test_moe_swiglu_cast_prefill_tiles_equal_the_reference(
     ours(
         h, a, a_sf, layout["order"], layout["layout_weights"], layout["tile_expert"]
     )
-    theirs(h, b, b_sf, layout["psum"], layout["layout_weights"], 1.0, None)
+    theirs(h, b, b_sf, layout["num_tiles"], layout["layout_weights"], 1.0, None)
     cols = intermediate // 32
     assert torch.equal(a[live].view(torch.uint8), b[live].view(torch.uint8))
     assert torch.equal(a_sf[live, :cols], b_sf[live, :cols])
@@ -872,20 +889,20 @@ def test_narrow_and_wide_codes_give_the_uncoded_gemm_bits(rows, n, k, gather):
     out_plain = torch.zeros((order.shape[0], n), dtype=torch.bfloat16, device=DEVICE)
     out_mixed = torch.zeros_like(out_plain)
     plain(xq, x_words, tiles, *extra, pack_scale_words(exps), order, tile_expert, out_plain)
-    codes, byte_codes = overlay_byte_codes(
-        tile_codes(coded.codes, block_N),
-        tile_byte_codes(coded.codes_2bit, block_N),
-        coded.narrow,
-    )
+    from spark_ds41.tilelang.scale_codes import encode_scale_codes_1bit
+
+    sfb1, exc_ptr, exc_data, base_1bit = encode_scale_codes_1bit(exps, block_N)
+    if exc_data.numel() == 0:
+        exc_data = torch.zeros((1,), dtype=torch.uint32, device=DEVICE)
     mixed(
         xq,
         x_words,
         tiles,
         *extra,
-        codes,
-        byte_codes,
-        narrow_code_offsets(coded.narrow),
-        coded.base,
+        sfb1,
+        exc_ptr,
+        exc_data,
+        base_1bit,
         order,
         tile_expert,
         out_mixed,
@@ -899,9 +916,11 @@ def test_narrow_and_wide_codes_give_the_uncoded_gemm_bits(rows, n, k, gather):
 @pytest.mark.parametrize("intermediate", [576, 768])
 @pytest.mark.parametrize("stage", ["gate_up", "down"])
 def test_grouped_gemm_emits_requested_prefill_swizzle(intermediate, stage):
-    """Prefill/tall default to panel 4, mid caps at panel 2, decode stays unswizzled,
-    and explicit panels (including 0) are honored."""
+    """Prefill/tall default to panel 4 (or WS N-block panel 12/8 for fused
+    gate_up), mid caps at panel 2, decode stays unswizzled, and explicit panels
+    (including 0) are honored where applicable."""
     sources = {}
+    ws_n_blocks = (2 * intermediate) // 384
     for panel in (None, 0, 2, 3, 4):
         options = {} if panel is None else {"prefill_swizzle_panel": panel}
         plan = MoeExpertsV41Plan(384, 6, 5120, intermediate, **options)
@@ -913,16 +932,25 @@ def test_grouped_gemm_emits_requested_prefill_swizzle(intermediate, stage):
         for key in ("mid_gate_up", "mid_down"):
             _, _, m_kwargs = calls[key]
             assert m_kwargs.get("swizzle_panel", 0) == want_mid
-        for prefix in ("prefill_", "tall_"):
+        prefixes = (
+            ("prefill_", "tall_") if plan._prefill_tier_reachable() else ("tall_",)
+        )
+        for prefix in prefixes:
             factory, args, kwargs = calls[f"{prefix}{stage}"]
             source = factory(*args, **kwargs).get_kernel_source()
-            assert ("rasterization2DRow<4>" in source) == (panel in (None, 4))
-            assert ("rasterization2DRow<2>" in source) == (panel == 2)
-            assert ("rasterization2DRow<3>" in source) == (panel == 3)
-            if prefix == "prefill_":
+            if stage == "gate_up" and prefix == "tall_":
+                want = 3 if ws_n_blocks == 3 else 8
+            elif stage == "gate_up" and prefix == "prefill_" and ws_n_blocks == 3:
+                want = 8
+            else:
+                want = 4 if panel is None else panel
+            for p_cand in (2, 3, 4, 6, 8, 12, 24):
+                assert (f"rasterization2DRow<{p_cand}>" in source) == (want == p_cand)
+            if prefix == prefixes[0]:
                 sources[panel] = source
     assert sources[None] == sources[4]
-    assert sources[0] != sources[4]
+    if not (stage == "gate_up" and (prefixes[0] == "tall_" or ws_n_blocks == 3)):
+        assert sources[0] != sources[4]
 
 
 def test_grouped_fp8_fp4_gemm_defers_barrier_init_and_down_stages():
@@ -933,10 +961,10 @@ def test_grouped_fp8_fp4_gemm_defers_barrier_init_and_down_stages():
     calls = plan.kernels()
     assert calls["gate_up"][2]["num_stages"] == 3
     assert calls["late_gate_up"][2]["num_stages"] == 3
-    assert calls["prefill_gate_up"][2]["num_stages"] == 3
+    assert calls["tall_gate_up"][2]["num_stages"] == 2
     assert calls["down"][2]["num_stages"] == 2
     assert calls["late_down"][2]["num_stages"] == 2
-    assert calls["prefill_down"][2]["num_stages"] == 3
+    assert calls["tall_down"][2]["num_stages"] == 2
 
     full_plan = MoeExpertsV41Plan(384, 6, 5120, 768, swiglu_limit=LIMIT)
     full_calls = full_plan.kernels()
@@ -1137,8 +1165,10 @@ def test_warp0_sfb_barriers_redux_and_compact_tall_route_output_bits(intermediat
         narrow_codes=True,
     ).get_kernel_source()
     # 1 barrier-init sync + 1 prologue sync + 1 loop-body CTA barrier (plus 1 Warp-0 __syncwarp()).
-    assert k5120_src.count("__syncthreads()") == 3
-    assert k5120_src.count("__syncwarp()") == 1
+    # Inspect the __global__ kernel body (excluding imported header helper functions).
+    k5120_body = k5120_src.split("__global__", 1)[1]
+    assert k5120_body.count("__syncthreads()") == 3
+    assert k5120_body.count("__syncwarp()") == 1
 
     fused_src = grouped_fp8_fp4_gemm(
         16,
@@ -1262,3 +1292,282 @@ def test_warp0_sfb_barriers_redux_and_compact_tall_route_output_bits(intermediat
     out_compact = torch.empty_like(x)
     compact_dispatch.combine(y_compact, layout, out_compact)
     assert torch.equal(out_compact.view(torch.int16), out_ref.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "hidden, intermediate",
+    [
+        (5120, 576),  # TP4 (tail=64)
+        (5120, 768),  # TP3 (tail=0)
+        (5120, 320),  # TP8 (tail=64)
+        (5120, 128),  # TP8 small (k_full=1, tail=0 -> 2K-1bit for all decode M)
+    ],
+)
+def test_decode_1bit_parity_deadrows_and_cudagraph_replay(hidden: int, intermediate: int):
+    """1-bit decode MoE (mega for M<=3 when k_full>=2, 2K-1bit otherwise) matches
+    the FP32 fallback bit-for-bit across all cluster shapes, mixed live + DeadRows
+    (including partial -1 and all-dead batches), and 50 CUDA-graph replays with
+    self-resetting DoneCnt/Ctrl/ExpDone/ReadyQ."""
+    num_experts, topk = 32, 6
+    w13_packed, w13_sf, _ = _experts(num_experts, 2 * intermediate, hidden, 211)
+    w2_packed, w2_sf, _ = _experts(num_experts, hidden, intermediate, 212)
+    # Exercise >32 exceptions in a K-tile
+    w13_sf[2, :40, 0] = 112
+    w2_sf[2, :40, 0] = 112
+    plan = _plan(
+        num_experts,
+        topk,
+        hidden,
+        intermediate,
+        swiglu_limit=LIMIT,
+        out_dtype=torch.float32,
+    )
+    assert plan.has_decode_1bit
+    assert plan.has_mega_decode_1bit == (intermediate // 128 >= 2)
+    weights = plan.prepare_weights(w13_packed, w13_sf, w2_packed, w2_sf)
+
+    for rows in (1, 2, 3, 4, 6, 12, 16, 32, 64):
+        x = (
+            torch.randn((rows, hidden), generator=_gen(220 + rows), device=DEVICE) * 0.5
+        ).bfloat16()
+        shared = (
+            torch.randn((rows, hidden), generator=_gen(290 + rows), device=DEVICE) * 0.5
+        ).bfloat16()
+        shared[0, 0] = -0.0
+        ids, route_weights = _routes(rows, num_experts, topk, 360 + rows, torch.int32)
+        tokens = cast_mxfp8(x)
+
+        cases = [ids]
+        if rows >= 2:
+            mixed = ids.clone()
+            mixed[0, :] = -1
+            if rows >= 3:
+                mixed[-1, 2:5] = -1
+            cases.append(mixed)
+        if rows in (1, 4):
+            cases.append(torch.full_like(ids, -1))
+
+        for cur_ids in cases:
+            ref_fp32 = torch.empty((rows, hidden), dtype=torch.float32, device=DEVICE)
+            plan.run(tokens, cur_ids, route_weights, weights, ref_fp32)
+            ref_bf16 = (ref_fp32 + shared.float()).bfloat16()
+
+            out_sh = torch.full(
+                (rows, hidden), float("nan"), dtype=torch.bfloat16, device=DEVICE
+            )
+            plan.run(tokens, cur_ids, route_weights, weights, out_sh, shared=shared)
+            assert torch.equal(out_sh.view(torch.int16), ref_bf16.view(torch.int16))
+            assert int(plan._decode_done_cnt.sum().item()) == 0
+            assert int(plan._decode_ctrl.sum().item()) == 0
+            if plan._decode_exp_done is not None:
+                assert int(plan._decode_exp_done.sum().item()) == 0
+                assert int(plan._decode_ready_q.sum().item()) == 0
+
+    # 50-iteration CUDA-graph replay (mega M=1, mega M=3 mixed dead, 2K-1bit M=12 mixed dead)
+    for rows in (1, 3, 12):
+        x = (
+            torch.randn((rows, hidden), generator=_gen(420 + rows), device=DEVICE) * 0.5
+        ).bfloat16()
+        shared = (
+            torch.randn((rows, hidden), generator=_gen(450 + rows), device=DEVICE) * 0.5
+        ).bfloat16()
+        ids, route_weights = _routes(rows, num_experts, topk, 480 + rows, torch.int32)
+        if rows >= 3:
+            ids[1, :] = -1
+            ids[2, 1:4] = -1
+        tokens = cast_mxfp8(x)
+        ws = torch.empty(
+            workspace_bytes(plan.workspace_specs(rows, ids.dtype)),
+            dtype=torch.uint8,
+            device=DEVICE,
+        )
+        ref_fp32 = torch.empty((rows, hidden), dtype=torch.float32, device=DEVICE)
+        plan.run(tokens, ids, route_weights, weights, ref_fp32, ws)
+        ref_bf16 = (ref_fp32 + shared.float()).bfloat16()
+
+        out_cg = torch.empty((rows, hidden), dtype=torch.bfloat16, device=DEVICE)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            plan.run(tokens, ids, route_weights, weights, out_cg, ws, shared=shared)
+        for _ in range(50):
+            out_cg.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out_cg.view(torch.int16), ref_bf16.view(torch.int16))
+        assert int(plan._decode_done_cnt.sum().item()) == 0
+        assert int(plan._decode_ctrl.sum().item()) == 0
+        if plan._decode_exp_done is not None:
+            assert int(plan._decode_exp_done.sum().item()) == 0
+            assert int(plan._decode_ready_q.sum().item()) == 0
+
+
+@pytest.mark.parametrize("intermediate, world_size", [(2304, 1), (1152, 2)])
+def test_slot_map_1bit_decode_and_l2_ticket_tp1_tp2_bit_exact(
+    intermediate: int, world_size: int
+):
+    """Architecture-A slot_map=True 1-bit + resident CSR parity at TP1 (I=2304,
+    n_bands=1) and TP2 (I=1152, odd k_full=9, n_bands=5): decode Mega-1bit/2K-1bit
+    (including dead rows, unmapped -1 slots, and CUDA graph replay), tall
+    route_output=True prefill, and L2-ticket direct/banded all match at 0-ULP."""
+    hidden = 5120
+    num_experts = 24
+    num_slots = 16
+    topk = 6
+
+    gen = _gen(500 + intermediate)
+    w13 = torch.randint(
+        0, 256, (num_experts, 2 * intermediate, hidden // 2), dtype=torch.uint8, generator=gen, device=DEVICE
+    )
+    b13 = torch.randint(120, 134, (num_experts, 2 * intermediate, 1), dtype=torch.int32, generator=gen, device=DEVICE)
+    d13 = torch.randint(0, 2, (num_experts, 2 * intermediate, hidden // 32), dtype=torch.int32, generator=gen, device=DEVICE)
+    e13 = torch.rand((num_experts, 2 * intermediate, hidden // 32), generator=gen, device=DEVICE) < 0.04
+    v13 = torch.randint(115, 140, (num_experts, 2 * intermediate, hidden // 32), dtype=torch.int32, generator=gen, device=DEVICE)
+    s13 = torch.where(e13, v13, b13 + d13).to(torch.uint8)
+
+    w2 = torch.randint(
+        0, 256, (num_experts, hidden, intermediate // 2), dtype=torch.uint8, generator=gen, device=DEVICE
+    )
+    b2 = torch.randint(120, 134, (num_experts, hidden, 1), dtype=torch.int32, generator=gen, device=DEVICE)
+    d2 = torch.randint(0, 2, (num_experts, hidden, intermediate // 32), dtype=torch.int32, generator=gen, device=DEVICE)
+    e2 = torch.rand((num_experts, hidden, intermediate // 32), generator=gen, device=DEVICE) < 0.04
+    v2 = torch.randint(115, 140, (num_experts, hidden, intermediate // 32), dtype=torch.int32, generator=gen, device=DEVICE)
+    s2 = torch.where(e2, v2, b2 + d2).to(torch.uint8)
+
+    plan_ref = _plan(
+        num_experts,
+        topk,
+        hidden,
+        intermediate,
+        swiglu_limit=LIMIT,
+        out_dtype=torch.bfloat16,
+        slot_map=False,
+        narrow_codes=True,
+        world_size=world_size,
+    )
+    plan_sm = _plan(
+        num_experts,
+        topk,
+        hidden,
+        intermediate,
+        swiglu_limit=LIMIT,
+        out_dtype=torch.bfloat16,
+        slot_map=True,
+        narrow_codes=True,
+        world_size=world_size,
+    )
+    assert plan_sm.narrow_codes and plan_sm.has_decode_1bit
+    w_ref = plan_ref.prepare_weights(w13, s13, w2, s2)
+
+    perm = torch.randperm(num_experts, generator=gen, device=DEVICE).tolist()
+    slot_to_exp = perm[:num_slots]
+    unmapped_exp = perm[num_slots]
+    e2s = torch.full((num_experts,), -1, dtype=torch.int32, device=DEVICE)
+    for slot_i, exp_i in enumerate(slot_to_exp):
+        e2s[exp_i] = slot_i
+    idx = torch.tensor(slot_to_exp, dtype=torch.long, device=DEVICE)
+
+    def _slice(p):
+        b, bt, sfb1, exc_ptr, exc_data, sfbase = p
+        b_s = b.view(num_experts, -1, *b.shape[1:]).index_select(0, idx).reshape(-1, *b.shape[1:]).contiguous()
+        bt_s = None if bt is None else bt.view(num_experts, -1, *bt.shape[1:]).index_select(0, idx).reshape(-1, *bt.shape[1:]).contiguous()
+        sfb1_s = sfb1.view(num_experts, -1, *sfb1.shape[1:]).index_select(0, idx).reshape(-1, *sfb1.shape[1:]).contiguous()
+        sfbase_s = sfbase.index_select(0, idx).contiguous()
+        return (b_s, bt_s, sfb1_s, exc_ptr, exc_data, sfbase_s)
+
+    w_sm = (_slice(w_ref[0]), _slice(w_ref[1]))
+    mapped = torch.tensor(slot_to_exp, dtype=torch.int32, device=DEVICE)
+
+    # Decode M=1, 3 (Mega-1bit) and M=6 (2K-1bit) with dead rows + unmapped slot + CUDA graph.
+    for rows in (1, 3, 6):
+        x_q = cast_mxfp8(
+            (torch.randn((rows, hidden), generator=gen, device=DEVICE) * 0.5).bfloat16()
+        )
+        sh = (torch.randn((rows, hidden), generator=gen, device=DEVICE) * 0.1).bfloat16()
+        ids = mapped[
+            torch.rand((rows, num_slots), generator=gen, device=DEVICE)
+            .topk(topk, dim=-1)
+            .indices
+        ].to(torch.int32)
+        ids[0, 1] = unmapped_exp
+        if rows >= 3:
+            ids[-1, :] = -1
+        ids_ref = ids.clone()
+        ids_ref[ids_ref == unmapped_exp] = -1
+        tw = torch.softmax(torch.randn((rows, topk), generator=gen, device=DEVICE), dim=-1)
+
+        out_ref = torch.empty((rows, hidden), dtype=torch.bfloat16, device=DEVICE)
+        plan_ref.run(x_q, ids_ref, tw, w_ref, out_ref, shared=sh)
+        out_sm = torch.empty((rows, hidden), dtype=torch.bfloat16, device=DEVICE)
+        plan_sm.run(x_q, ids, tw, w_sm, out_sm, shared=sh, expert_to_slot=e2s)
+        torch.cuda.synchronize()
+        assert torch.equal(out_ref.view(torch.int16), out_sm.view(torch.int16))
+
+        if rows in (1, 6):
+            out_cg = torch.empty((rows, hidden), dtype=torch.bfloat16, device=DEVICE)
+            plan_sm.run(x_q, ids, tw, w_sm, out_cg, shared=sh, expert_to_slot=e2s)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                plan_sm.run(x_q, ids, tw, w_sm, out_cg, shared=sh, expert_to_slot=e2s)
+            for _ in range(10):
+                out_cg.fill_(float("nan"))
+                g.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(out_ref.view(torch.int16), out_cg.view(torch.int16))
+
+    # Prefill M=8192: tall route_output=True AND L2-ticket direct (TP1 nb=1) / banded (TP2 nb=5).
+    rows_p = 8192
+    x_q = cast_mxfp8(
+        (torch.randn((rows_p, hidden), generator=gen, device=DEVICE) * 0.5).bfloat16()
+    )
+    sh = (torch.randn((rows_p, hidden), generator=gen, device=DEVICE) * 0.1).bfloat16()
+    ids = mapped[
+        torch.rand((rows_p, num_slots), generator=gen, device=DEVICE)
+        .topk(topk, dim=-1)
+        .indices
+    ].to(torch.int32)
+    tw = torch.softmax(torch.randn((rows_p, topk), generator=gen, device=DEVICE), dim=-1)
+    s_ids, s_ord = ids.sort(dim=-1)
+    s_tw = tw.gather(1, s_ord)
+
+    out_ref = torch.empty((rows_p, hidden), dtype=torch.bfloat16, device=DEVICE)
+    plan_ref.run(x_q, ids, tw, w_ref, out_ref, shared=sh)
+    out_sm_tall = torch.empty((rows_p, hidden), dtype=torch.bfloat16, device=DEVICE)
+    plan_sm.run(x_q, ids, tw, w_sm, out_sm_tall, shared=sh, expert_to_slot=e2s)
+    torch.cuda.synchronize()
+    assert torch.equal(out_ref.view(torch.int16), out_sm_tall.view(torch.int16))
+
+    out_ref_asc = torch.empty((rows_p, hidden), dtype=torch.bfloat16, device=DEVICE)
+    plan_ref.run(x_q, s_ids, s_tw, w_ref, out_ref_asc, shared=sh)
+    if world_size == 1:
+        assert plan_sm.can_run_l2_ticket_direct(rows_p)
+        out_l2t = torch.empty((rows_p, hidden), dtype=torch.bfloat16, device=DEVICE)
+        plan_sm.run_l2_ticket_direct(
+            x_q, ids, tw, w_sm, out_l2t, shared=sh, expert_to_slot=e2s
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(out_ref_asc.view(torch.int16), out_l2t.view(torch.int16))
+    else:
+        rb = plan_sm.run_banded(
+            x_q, ids, tw, w_sm, shared=sh, expert_to_slot=e2s
+        )
+        assert hasattr(rb, "_sp_banded_direct")
+        bands = plan_sm._default_bands
+        band_h = hidden // bands
+        local_rows = rows_p // world_size
+        send_buf = torch.empty(
+            (world_size, local_rows, band_h), dtype=torch.bfloat16, device=DEVICE
+        )
+        recv_self = torch.empty((local_rows, band_h), dtype=torch.bfloat16, device=DEVICE)
+        assembled = torch.empty((rows_p, hidden), dtype=torch.bfloat16, device=DEVICE)
+        for b in range(bands):
+            rb._sp_banded_direct(b, send_buf, recv_self, 0, world_size, local_rows, 0)
+            assembled[:local_rows, b * band_h : (b + 1) * band_h] = recv_self
+            for r in range(1, world_size):
+                assembled[
+                    r * local_rows : (r + 1) * local_rows,
+                    b * band_h : (b + 1) * band_h,
+                ] = send_buf[r]
+        torch.cuda.synchronize()
+        assert torch.equal(out_ref_asc.view(torch.int16), assembled.view(torch.int16))

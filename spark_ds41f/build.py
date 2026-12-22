@@ -3,30 +3,21 @@
 from __future__ import annotations
 
 import argparse
-import ast
-import concurrent.futures
 import fcntl
-import functools
 import hashlib
 import http.client
 import json
 import os
-import random
 import re
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
-import sysconfig
 import tempfile
-import threading
 import time
 import urllib.request
-import uuid
 from pathlib import Path
-from typing import NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,8 +25,6 @@ DEFAULT_CLUSTER_CONFIG = "config/cluster.json"
 sys.path.insert(0, str(ROOT / "scripts"))
 import source_labels
 import kernel_backend
-import kernel_readiness
-import topology
 import recipe as cluster_recipe
 
 from .config import *  # noqa: F401,F403
@@ -1373,6 +1362,55 @@ def export_source(source: Path, destination: Path) -> None:
     replace_directory(temporary, destination)
 
 
+def _frozen_package_tag(pkg: dict) -> str | None:
+    """Resolve a local release tag when a historical lock targets an older frozen spark_ds41 tree."""
+    want = pkg.get("base_tree")
+    if not isinstance(want, str) or not re.fullmatch(r"[0-9a-f]{64}", want):
+        return None
+    releases_dir = ROOT / "releases"
+    if not releases_dir.is_dir():
+        return None
+    for lock_file in sorted(releases_dir.glob("*/upstreams.lock.json")):
+        try:
+            rel_lock = json.loads(lock_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        rel_pkg = rel_lock.get("sources", {}).get("spark_ds41", {})
+        if rel_pkg.get("expected_tree") != want:
+            continue
+        tag = lock_file.parent.name
+        check = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if check.returncode == 0:
+            return tag
+    return None
+
+
+def _export_frozen_package(tag: str, rel_path: str, destination: Path) -> None:
+    """Export a historical spark_ds41 tree directly from a verified local release tag."""
+    import io
+    import tarfile
+
+    raw = subprocess.run(
+        ["git", "archive", "--format=tar", tag, rel_path],
+        cwd=ROOT,
+        capture_output=True,
+        check=True,
+    ).stdout
+    with tempfile.TemporaryDirectory(prefix="spark-frozen-pkg-") as tmp:
+        stage = Path(tmp)
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+            tf.extractall(stage, filter="data")
+        extracted = stage / rel_path
+        if not extracted.is_dir():
+            raise SystemExit(f"spark_ds41: missing {rel_path} in release tag {tag}")
+        export_source(extracted, destination)
+
+
 def package_inputs(pkg: dict) -> dict:
     """Keep unpatched build identities stable. Bind both sides of a package series."""
     path = repository_config_path(pkg["path"])
@@ -1383,7 +1421,10 @@ def package_inputs(pkg: dict) -> dict:
     if not pkg.get("patch_series"):
         return record
     if actual != pkg.get("base_tree"):
-        raise SystemExit("spark_ds41: package does not match the locked base tree")
+        tag = _frozen_package_tag(pkg)
+        if tag is None:
+            raise SystemExit("spark_ds41: package does not match the locked base tree")
+        record["base_tag"] = tag
     series = repository_config_path(pkg["patch_series"])
     if not series.is_file():
         raise SystemExit("spark_ds41: missing local patch series")
@@ -1412,7 +1453,12 @@ def export_spark_package(record: dict, destination: Path) -> None:
     series = repository_config_path(record["patch_series"])
     with tempfile.TemporaryDirectory(prefix="spark-package-") as tmp:
         package = Path(tmp) / "package"
-        export_source(source, package)
+        if record.get("base_tag"):
+            _export_frozen_package(record["base_tag"], record["path"], package)
+            if tree_digest(package) != record["base_tree"]:
+                raise SystemExit("spark_ds41: frozen release tree differs from locked base_tree")
+        else:
+            export_source(source, package)
         # Never let git apply discover the parent deployment repository.
         init_disposable_git_repo(package)
         for name in read_series(series):

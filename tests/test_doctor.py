@@ -309,6 +309,122 @@ class NvmeApstTest(unittest.TestCase):
         self.assertIn("cannot read NVMe APST", warnings[0])
 
 
+class NvmePcieLinkTest(unittest.TestCase):
+    def test_gen5_x4_passes(self) -> None:
+        self.assertEqual(
+            spark.nvme_pcie_link_warnings(
+                "dgx1",
+                facts(nvme_pcie_link="nvme0|32.0 GT/s PCIe|4|32.0 GT/s PCIe|SAMSUNG MZALC4T0HBL1-00B07"),
+            ),
+            [],
+        )
+        self.assertEqual(
+            spark.nvme_pcie_link_warnings(
+                "dgx1",
+                facts(nvme_pcie_link="nvme0|32.0 GT/s|4|32.0 GT/s|"),
+            ),
+            [],
+        )
+        self.assertEqual(
+            spark.nvme_pcie_link_warnings(
+                "dgx1",
+                facts(nvme_pcie_link="nvme0|64.0 GT/s PCIe|4|64.0 GT/s PCIe|GEN6-SSD"),
+            ),
+            [],
+        )
+
+    def test_gen4_drive_warns_non_fatally(self) -> None:
+        warnings = spark.nvme_pcie_link_warnings(
+            "dgx1",
+            facts(nvme_pcie_link="nvme0|16.0 GT/s PCIe|4|16.0 GT/s PCIe|GEN4-1TB"),
+        )
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], spark.Warn)
+        errors, split_warnings = spark.split_findings(warnings)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(split_warnings), 1)
+        msg = warnings[0]
+        self.assertIn("nvme0 (GEN4-1TB)", msg)
+        self.assertIn("PCIe Gen4 (16.0 GT/s x4)", msg)
+        self.assertIn("below PCIe Gen5 (32.0 GT/s x4)", msg)
+        self.assertIn("model loading", msg)
+        self.assertIn("disk-resident Engram", msg)
+        self.assertIn("TP1/TP2 expert/vision offloading", msg)
+        self.assertIn("drive max is PCIe Gen4 (16.0 GT/s)", msg)
+        self.assertIn("upgrading to a PCIe Gen5 x4 NVMe drive", msg)
+        # Survives live warning summarization without being misclassified.
+        summarized = spark.summarize_live_warnings(warnings)
+        self.assertEqual(summarized, warnings)
+
+    def test_gen5_drive_trained_down_to_gen4_warns(self) -> None:
+        warnings = spark.nvme_pcie_link_warnings(
+            "dgx2",
+            facts(nvme_pcie_link="nvme0|16.0 GT/s PCIe|4|32.0 GT/s PCIe|SAMSUNG MZALC4T0HBL1-00B07"),
+        )
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], spark.Warn)
+        self.assertIn("PCIe Gen4 (16.0 GT/s x4)", warnings[0])
+        self.assertIn("drive supports PCIe Gen5 (32.0 GT/s) but trained down", warnings[0])
+
+    def test_gen3_link_warns(self) -> None:
+        warnings = spark.nvme_pcie_link_warnings(
+            "dgx3",
+            facts(nvme_pcie_link="nvme0|8.0 GT/s PCIe|4|8.0 GT/s PCIe|OLD-NVME"),
+        )
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], spark.Warn)
+        self.assertIn("PCIe Gen3 (8.0 GT/s x4)", warnings[0])
+        self.assertIn("below PCIe Gen5 (32.0 GT/s x4)", warnings[0])
+        self.assertIn("drive max is PCIe Gen3 (8.0 GT/s)", warnings[0])
+
+    def test_narrow_gen5_link_width_warns(self) -> None:
+        warnings = spark.nvme_pcie_link_warnings(
+            "dgx4",
+            facts(nvme_pcie_link="nvme0|32.0 GT/s PCIe|2|32.0 GT/s PCIe|SAMSUNG MZALC4T0HBL1-00B07"),
+        )
+        self.assertEqual(len(warnings), 1)
+        self.assertIsInstance(warnings[0], spark.Warn)
+        self.assertIn("PCIe Gen5 (32.0 GT/s x2)", warnings[0])
+        self.assertIn("narrower than PCIe Gen5 (32.0 GT/s x4)", warnings[0])
+
+    def test_missing_and_non_nvme_sysfs_handled_gracefully(self) -> None:
+        self.assertEqual(spark.nvme_pcie_link_warnings("dgx1", facts()), [])
+        self.assertEqual(spark.nvme_pcie_link_warnings("dgx1", facts(nvme_pcie_link="")), [])
+        self.assertEqual(
+            spark.nvme_pcie_link_warnings("dgx1", facts(nvme_pcie_link="nvme0|Unknown speed|||")),
+            [],
+        )
+        self.assertEqual(
+            spark.nvme_pcie_link_warnings("dgx1", facts(nvme_pcie_link="nvme0||||")),
+            [],
+        )
+        # Multiple controllers: only the slower controller warns.
+        warnings = spark.nvme_pcie_link_warnings(
+            "dgx1",
+            facts(
+                nvme_pcie_link=(
+                    "nvme0|32.0 GT/s PCIe|4|32.0 GT/s PCIe|FAST-GEN5,"
+                    "nvme1|16.0 GT/s PCIe|4|16.0 GT/s PCIe|SLOW-GEN4"
+                )
+            ),
+        )
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("nvme1 (SLOW-GEN4)", warnings[0])
+        self.assertNotIn("nvme0", warnings[0])
+
+    def test_query_reads_nvme_pcie_sysfs(self) -> None:
+        query = spark.HOST_FACTS_QUERY
+        for needle in (
+            "nvme_pcie_link=",
+            "/sys/class/nvme/nvme[0-9]*",
+            "current_link_speed",
+            "current_link_width",
+            "max_link_speed",
+            "transport",
+        ):
+            self.assertIn(needle, query)
+
+
 class IdleServicesTest(unittest.TestCase):
     def test_idle_services_are_reported_with_their_fix(self) -> None:
         problems = spark.idle_service_warnings(
@@ -1265,10 +1381,10 @@ class GLPTest(unittest.TestCase):
         self.assertEqual(spark.glp_problems(cluster), [])
 
     def test_a_profile_without_steering_passes(self) -> None:
-        self.assertEqual(spark.glp_problems(spark.read_cluster(FIXTURE)), [])
+        self.assertEqual(spark.glp_problems(spark.read_cluster(FIXTURE, "tp4-ring")), [])
 
     def test_steering_by_hand_is_reported(self) -> None:
-        cluster = spark.read_cluster(FIXTURE)
+        cluster = spark.read_cluster(FIXTURE, "tp4-ring")
         cluster["environment"]["WEIGHTLESS_STEER_PATH"] = "/glp/vector.gguf"
         self.assertIn("without a glp block", spark.glp_problems(cluster)[0])
 
@@ -1368,6 +1484,23 @@ class GLPReaderTest(unittest.TestCase):
             "/glp/vector.gguf: glp.spec_version is 3; this reader implements version 1"))
         self.assertIn("would not start, the stock model name included", problems[0])
         self.assertEqual(calls[2], ("sh", "-c", f"head -c 65536 {self.GLP} | base64 -w0"))
+
+    def test_a_v4_vector_refusal_reports_v4_fields(self) -> None:
+        v4 = {
+            "glp.mode": "project",
+            "glp.spec_version": 4,
+            "glp.hook_point": "hc_fold_pre_engram",
+            "glp.rank": 2,
+            "glp.clamp": "relu",
+            "glp.stream_convention": "mean",
+        }
+        problems, _ = self.head(1, self.REFUSAL, self.gguf(v4))
+        self.assertEqual(len(problems), 1)
+        self.assertIn(
+            "(glp.spec_version 4, glp.hook_point 'hc_fold_pre_engram', "
+            "glp.rank 2, glp.clamp 'relu', glp.stream_convention 'mean')",
+            problems[0],
+        )
 
     def test_a_refusal_without_readable_metadata_still_fails(self) -> None:
         problems, _ = self.head(1, "ValueError: /glp/vector.gguf: not a GGUF file\n", b"\0" * 64)
@@ -1724,8 +1857,18 @@ class QualifiedRecipeProblemsTest(unittest.TestCase):
             wrong_tp4["serve_args"] = wrong_tp4["serve_args"] + ["--disable-log-requests"]
             warnings = spark.qualified_recipe_problems(wrong_tp4, self._nodes("tp4-ring"), cur_lock)
             self.assertEqual(len(warnings), 2)
-            self.assertTrue(any("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES='4194304', expected qualified '2097152'" in w for w in warnings))
+            self.assertTrue(any("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES='4194304', expected qualified '16777216'" in w for w in warnings))
             self.assertTrue(any("serve_args differ from qualified profile" in w for w in warnings))
+
+        # sparknet >= 0.7.0 upstreams the poll-busy cutoff with 0 local patches.
+        v070_lock = copy.deepcopy(spark.read_json("upstreams.lock.json"))
+        v070_lock["sources"]["sparknet"]["version"] = "0.7.0"
+        v070_lock["sources"]["sparknet"]["patch_series"] = None
+        v070_lock["sources"]["sparknet"]["patch_count"] = 0
+        wrong_tp4_v070 = copy.deepcopy(spark.read_cluster("config/cluster.json", "tp4-ring"))
+        wrong_tp4_v070["environment"]["SPARKNET_ROCE_MAX_COLLECTIVE_BYTES"] = "4194304"
+        warnings = spark.qualified_recipe_problems(wrong_tp4_v070, self._nodes("tp4-ring"), v070_lock)
+        self.assertTrue(any("SPARKNET_ROCE_MAX_COLLECTIVE_BYTES='4194304', expected qualified '16777216'" in w for w in warnings))
 
     def test_profiler_arm_is_not_serve_args_drift(self) -> None:
         import copy
@@ -1798,7 +1941,10 @@ class ArtifactDownloadTest(unittest.TestCase):
         from unittest import mock
 
         base_glp = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1209/cluster.json"), "tp4-ring")
-        base_stock = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), "tp4-ring")
+        base_1221 = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), "tp4-ring")
+        self.assertIn("glp", base_1221)
+        self.assertIn("lora", base_1221)
+        base_stock = spark.cluster_recipe.without_lora(spark.cluster_recipe.without_glp(base_1221))
         downloaded: list[tuple[str, list[str]]] = []
         state = {"model_ok": False, "glp_ok": False}
 
@@ -1809,8 +1955,8 @@ class ArtifactDownloadTest(unittest.TestCase):
             return [] if state["glp_ok"] else [f"{node['name']}: GLP steering file is missing"]
 
         def fake_ssh(_nodes, _node, *cmd):
-            if cmd[:2] == ("test", "-f"):
-                return subprocess.CompletedProcess(cmd, 0 if state["glp_ok"] else 1, "", "")
+            if cmd[:2] in (("test", "-f"), ("test", "-e"), ("python3", "-c")):
+                return subprocess.CompletedProcess(cmd, 0 if state["glp_ok"] else 2, "", "")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         def fake_dl(_c, _n, node, hf_args, *, min_free_gib, label):
@@ -1885,7 +2031,8 @@ class ArtifactDownloadTest(unittest.TestCase):
         self.assertIsNone(default)
         self.assertEqual(len(captured_scripts), 2)
         default_script = captured_scripts.pop()
-        self.assertIn("--entrypoint hf spark-ds41f:1214", default_script)
+        default_image = spark.read_json("config/cluster.json")["container"]["image"]
+        self.assertIn(f"--entrypoint hf {default_image}", default_script)
         self.assertNotIn("HF_TOKEN=$HF_TOKEN", default_script)
         self.assertIsNone(err)
         self.assertEqual(len(captured_scripts), 1)
@@ -1894,6 +2041,615 @@ class ArtifactDownloadTest(unittest.TestCase):
             captured_scripts[0],
         )
         self.assertNotIn("spark-ds41f:candidate-82 hf download", captured_scripts[0])
+
+    def test_download_pinned_artifacts_warns_when_optional_glp_download_fails(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        base_glp = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1209/cluster.json"), "tp3-triangle")
+        tp3_nodes = {
+            "ssh_user": "swank",
+            "nodes": [
+                {"name": "dgx1", "rank": 0, "head": True},
+                {"name": "dgx2", "rank": 1},
+                {"name": "dgx3", "rank": 2},
+            ],
+        }
+        model_ok: set[str] = set()
+
+        def fake_dl(_c, _n, node, _hf_args, *, min_free_gib, label):
+            if label.startswith("model"):
+                model_ok.add(node["name"])
+                return None
+            return f"{node['name']}: failed to download {label}: 403 Access denied. This repository requires approval"
+
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(
+                spark,
+                "node_model_problems",
+                side_effect=lambda _c, _n, node: [] if node["name"] in model_ok else [f"{node['name']}: missing model"],
+            ),
+            mock.patch.object(
+                spark,
+                "node_glp_problems",
+                side_effect=lambda _c, _n, node: [f"{node['name']}: GLP steering file is missing or unreadable: /glp"],
+            ),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 2, "", ""),
+            ),
+            mock.patch.object(spark, "_run_node_hf_download", side_effect=fake_dl),
+        ):
+            findings = spark.download_pinned_artifacts(base_glp, tp3_nodes)
+        self.assertEqual(model_ok, {"dgx1", "dgx2", "dgx3"})
+        errors, warnings = spark.split_findings(findings)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 3)
+        for warning in warnings:
+            self.assertIn("GLP steering is optional", warning)
+            self.assertIn("Responsible Use Agreement", warning)
+            self.assertIn("hf auth login", warning)
+        self.assertEqual(spark.report_doctor(errors, warnings, live=False), 0)
+
+    def test_run_node_hf_download_explains_gated_repo_traceback(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        cluster = {"container": {"image": "spark-ds41f:1221"}, "host": {"home": "/home/swank"}}
+        nodes = {"ssh_user": "swank", "nodes": [{"name": "dgx2", "rank": 1}]}
+        gated_stderr = (
+            "Traceback (most recent call last):\n"
+            "  File \"/usr/lib/hf.py\", line 10, in <module>\n"
+            "huggingface_hub.errors.GatedRepoError: 401 Client Error.\n"
+            "Cannot access gated repo for url https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40/resolve/55159143/glp.gguf.\n"
+            "Access to model msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40 is restricted. Please log in.\n"
+            "  raise GatedRepoError(message, response)\n"
+        )
+        with (
+            mock.patch.object(spark, "_node_free_gib", return_value=500.0),
+            mock.patch.object(
+                spark,
+                "remote_shell",
+                return_value=subprocess.CompletedProcess(["ssh"], 1, "", gated_stderr),
+            ),
+        ):
+            err = spark._run_node_hf_download(
+                cluster,
+                nodes,
+                nodes["nodes"][0],
+                [
+                    "hf",
+                    "download",
+                    "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40",
+                    "glp.dsv41-flash-1214-GLP-40-L1-39.gguf",
+                    "--revision",
+                    "551591433fca0920816fa1b7508518a468fa4f03",
+                ],
+                min_free_gib=1.0,
+                label="GLP vector (glp.dsv41-flash-1214-GLP-40-L1-39.gguf)",
+            )
+        assert err is not None
+        self.assertIn("GatedRepoError", err)
+        self.assertIn("Responsible Use Agreement", err)
+        self.assertIn("https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40", err)
+        self.assertIn("hf auth login", err)
+
+    def test_download_pinned_artifacts_copies_verified_glp_from_head_to_unauthenticated_peer(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        base_glp = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), "tp4-ring")
+        base_glp = spark.cluster_recipe.without_lora(base_glp)
+        two_nodes = {
+            "ssh_user": "swank",
+            "nodes": [
+                {"name": "dgx1", "rank": 0, "head": True},
+                {"name": "dgx2", "rank": 1},
+            ],
+        }
+        has_glp = {"dgx1"}
+
+        def fake_glp_probs(_c, _n, node):
+            if node["name"] in has_glp:
+                return []
+            return [f"{node['name']}: GLP steering file is missing or unreadable: /glp"]
+
+        def fake_dl(_c, _n, node, _hf_args, *, min_free_gib, label):
+            return f"{node['name']}: failed to download {label}: 401 Client Error: GatedRepo"
+
+        def fake_copy(_c, _n, src, dst, _repo):
+            if src["name"] == "dgx1":
+                has_glp.add(dst["name"])
+                return True
+            return False
+
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(spark, "node_glp_problems", side_effect=fake_glp_probs),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 2, "", ""),
+            ),
+            mock.patch.object(spark, "_run_node_hf_download", side_effect=fake_dl),
+            mock.patch.object(spark, "_copy_hf_repo_from_peer", side_effect=fake_copy),
+        ):
+            findings = spark.download_pinned_artifacts(base_glp, two_nodes)
+        self.assertEqual(findings, [])
+        self.assertEqual(has_glp, {"dgx1", "dgx2"})
+
+    def test_hf_gate_checks_distinguish_unaccepted_agreement_no_token_and_authorized(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        cluster = spark.cluster_recipe.resolve(spark.read_json("config/cluster.json"), "tp4-ring")
+        nodes = {"ssh_user": "swank", "nodes": [{"name": "dgx1", "rank": 0, "head": True, "management_ip": "10.0.1.71"}]}
+
+        # 1. Logged in (has_token=True), Responsible Use Agreement NOT clicked (HTTP 403 GatedRepo):
+        #    download_pinned_artifacts skips spawning hf download and warns to tick the agreement.
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(spark, "node_lora_problems", return_value=[]),
+            mock.patch.object(
+                spark,
+                "node_glp_problems",
+                return_value=["dgx1: GLP steering file is missing or unreadable: /glp"],
+            ),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 2, "", ""),
+            ),
+            mock.patch.object(
+                spark,
+                "probe_hf_repo_gate",
+                return_value={
+                    "status": "agreement_not_accepted",
+                    "http_status": 403,
+                    "has_token": True,
+                    "error_code": "GatedRepo",
+                },
+            ),
+            mock.patch.object(
+                spark,
+                "_run_node_hf_download",
+                side_effect=AssertionError("hf download must not run when gate agreement is unaccepted"),
+            ),
+        ):
+            findings = spark.download_pinned_artifacts(cluster, nodes)
+        errors, warnings = spark.split_findings(findings)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("logged in, but the gated agreement", warnings[0])
+        self.assertIn("Responsible Use Agreement", warnings[0])
+        self.assertIn("https://huggingface.co/msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40", warnings[0])
+
+        # 2. Explicit check_pinned_hf_gates (--check-gates) reports model+LoRA OK and warns on unclicked GLP gate.
+        def fake_gate(_c, _n, _node, repo):
+            if "msuiche" in repo:
+                return {"status": "agreement_not_accepted", "http_status": 403, "has_token": True}
+            return {"status": "authorized", "http_status": 200, "has_token": True}
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 0, "", ""),
+            ),
+            mock.patch.object(spark, "probe_hf_repo_gate", side_effect=fake_gate),
+            contextlib.redirect_stdout(buf),
+        ):
+            gate_findings = spark.check_pinned_hf_gates(cluster, nodes)
+        gate_errors, gate_warnings = spark.split_findings(gate_findings)
+        self.assertEqual(gate_errors, [])
+        self.assertEqual(len(gate_warnings), 1)
+        self.assertIn("logged in, but the gated agreement", gate_warnings[0])
+        self.assertIn("Hugging Face gate OK for model", buf.getvalue())
+        self.assertIn("Hugging Face gate OK for LoRA adapter", buf.getvalue())
+
+        # 3. Missing token (no_token) vs rejected token (invalid_token) messages.
+        no_tok = spark.format_hf_gate_problem(
+            "dgx1", "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40", "GLP vector",
+            {"status": "no_token", "http_status": 401, "has_token": False},
+        )
+        assert no_tok is not None
+        self.assertIn("no Hugging Face token is configured on dgx1", no_tok)
+        bad_tok = spark.format_hf_gate_problem(
+            "dgx1", "msuiche/DeepSeek-V4.1-Flash-1214-msuiche-cyber-GLP-L40", "GLP vector",
+            {"status": "invalid_token", "http_status": 401, "has_token": True},
+        )
+        assert bad_tok is not None
+        self.assertIn("was rejected (HTTP 401)", bad_tok)
+
+    def test_download_pinned_artifacts_errors_on_glp_sha256_mismatch(self) -> None:
+        from unittest import mock
+
+        base_glp = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1209/cluster.json"), "tp4-ring")
+        single_node = {"ssh_user": "swank", "nodes": [{"name": "dgx1", "rank": 0, "head": True}]}
+        downloaded: list[list[str]] = []
+
+        def fake_dl(_c, _n, _node, hf_args, *, min_free_gib, label):
+            downloaded.append(list(hf_args))
+            return None
+
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(
+                spark,
+                "node_glp_problems",
+                return_value=["dgx1: /glp has sha256 deadbeef, expected 24e97d41"],
+            ),
+            mock.patch.object(spark, "_run_node_hf_download", side_effect=fake_dl),
+        ):
+            findings = spark.download_pinned_artifacts(base_glp, single_node)
+        self.assertEqual(downloaded, [])
+        errors, warnings = spark.split_findings(findings)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(warnings, [])
+        self.assertEqual(spark.report_doctor(errors, warnings, live=False), 1)
+
+    def test_download_pinned_artifacts_errors_on_glp_ssh_and_reader_failures(self) -> None:
+        from unittest import mock
+
+        base_glp = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1209/cluster.json"), "tp4-ring")
+        single_node = {"ssh_user": "swank", "nodes": [{"name": "dgx1", "rank": 0, "head": True}]}
+        for finding in (
+            "dgx1: cannot check the GLP steering file: ssh timeout",
+            "dgx1: img cannot read the GLP steering file /glp: bad header",
+        ):
+            downloaded: list[list[str]] = []
+            with (
+                mock.patch.object(spark, "site_node_problems", return_value=[]),
+                mock.patch.object(spark, "node_model_problems", return_value=[]),
+                mock.patch.object(spark, "node_glp_problems", return_value=[finding]),
+                mock.patch.object(
+                    spark,
+                    "_run_node_hf_download",
+                    side_effect=lambda *_a, **_kw: downloaded.append(["called"]) or None,
+                ),
+            ):
+                findings = spark.download_pinned_artifacts(base_glp, single_node)
+            self.assertEqual(downloaded, [])
+            errors, warnings = spark.split_findings(findings)
+            self.assertEqual(errors, [finding])
+            self.assertEqual(warnings, [])
+
+    def test_download_pinned_artifacts_errors_when_downloaded_glp_is_corrupt(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        base_glp = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1209/cluster.json"), "tp4-ring")
+        single_node = {"ssh_user": "swank", "nodes": [{"name": "dgx1", "rank": 0, "head": True}]}
+        state = {"downloaded": False}
+
+        def fake_dl(_c, _n, _node, _hf_args, *, min_free_gib, label):
+            state["downloaded"] = True
+            return None
+
+        def fake_glp_probs(_c, _n, _node):
+            if not state["downloaded"]:
+                return ["dgx1: GLP steering file is missing or unreadable: /glp; run hf"]
+            return ["dgx1: GLP steering file /glp has sha256 deadbeef, not glp.sha256 24e97d41"]
+
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(spark, "node_glp_problems", side_effect=fake_glp_probs),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 2, "", ""),
+            ),
+            mock.patch.object(spark, "_run_node_hf_download", side_effect=fake_dl),
+        ):
+            findings = spark.download_pinned_artifacts(base_glp, single_node)
+        errors, warnings = spark.split_findings(findings)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("has sha256 deadbeef", errors[0])
+        self.assertEqual(warnings, [])
+
+    def test_download_pinned_artifacts_errors_on_existing_unreadable_glp(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        base_glp = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1209/cluster.json"), "tp4-ring")
+        single_node = {"ssh_user": "swank", "nodes": [{"name": "dgx1", "rank": 0, "head": True}]}
+        downloaded: list[list[str]] = []
+
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(
+                spark,
+                "node_glp_problems",
+                return_value=["dgx1: GLP steering file is missing or unreadable: /glp"],
+            ),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 0, "", ""),
+            ),
+            mock.patch.object(
+                spark,
+                "_run_node_hf_download",
+                side_effect=lambda *_a, **_kw: downloaded.append(["called"]) or None,
+            ),
+        ):
+            findings = spark.download_pinned_artifacts(base_glp, single_node)
+        self.assertEqual(downloaded, [])
+        errors, warnings = spark.split_findings(findings)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(warnings, [])
+        self.assertEqual(spark.report_doctor(errors, warnings, live=False), 1)
+
+    def test_download_pinned_artifacts_errors_on_inaccessible_glp_parent(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        base_glp = spark.cluster_recipe.resolve(spark.read_json("releases/spark-ds41f-1209/cluster.json"), "tp4-ring")
+        single_node = {"ssh_user": "swank", "nodes": [{"name": "dgx1", "rank": 0, "head": True}]}
+        downloaded: list[list[str]] = []
+
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(
+                spark,
+                "node_glp_problems",
+                return_value=["dgx1: GLP steering file is missing or unreadable: /glp"],
+            ),
+            mock.patch.object(
+                spark,
+                "run_ssh",
+                side_effect=lambda _n, _node, *cmd: subprocess.CompletedProcess(cmd, 3, "", ""),
+            ),
+            mock.patch.object(
+                spark,
+                "_run_node_hf_download",
+                side_effect=lambda *_a, **_kw: downloaded.append(["called"]) or None,
+            ),
+        ):
+            findings = spark.download_pinned_artifacts(base_glp, single_node)
+        self.assertEqual(downloaded, [])
+        errors, warnings = spark.split_findings(findings)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(warnings, [])
+        self.assertEqual(spark.report_doctor(errors, warnings, live=False), 1)
+
+
+class LoRADoctorTest(unittest.TestCase):
+    """LoRA / ultra block validation, container validator command, host checks, and --download."""
+
+    REV = "51d564197d509291d07c404eba56d9143664ee7b"
+    PINNED_SHA = "7ba2fd567fc7762c1901c3928c497668542931a5713c1f4b2b6ed0a77693b1a1"
+    IMAGE = "spark-ds41f:exp-ultra-model-selector-r1"
+
+    def _cluster_with_lora(self, lora_cfg: dict, *, with_glp: bool = False, with_lite: bool = True) -> dict:
+        base = spark.read_cluster("experiments/2026-12-20-ultra-model-selector/tp4.json")
+        if not with_lite:
+            base = spark.cluster_recipe.without_lite(base)
+        sets: dict[str, object] = {"lora": lora_cfg}
+        if with_glp:
+            sets["glp"] = {
+                "served_model_name": "deepseek-v4.1-flash-weightless",
+                "repo": "example-org/ds41-glp",
+                "revision": "a" * 40,
+                "file": "vector.gguf",
+                "sha256": "c" * 64,
+            }
+        cluster = spark.cluster_recipe.overlay({"extends": {}, "set": sets}, base)
+        cluster["host"]["home"] = "/home/swank"
+        return cluster
+
+    def test_lora_problems_validates_fields_ordering_and_handwritten_env(self) -> None:
+        import copy
+
+        local = self._cluster_with_lora(
+            {
+                "served_model_name": "deepseek-v4.1-flash-ultra",
+                "path": "{home}/adapters/clean",
+                "generation_defaults": {"temperature": 0.5, "top_p": 0.9},
+            },
+            with_glp=True,
+            with_lite=True,
+        )
+        self.assertEqual(spark.lora_problems(local), [])
+
+        hf = self._cluster_with_lora(
+            {
+                "served_model_name": "deepseek-v4.1-flash-ultra",
+                "repo": "JordiHugging/DeepSeek-V4.1-Flash-1214-TinyERC2",
+                "revision": self.REV,
+                "sha256": self.PINNED_SHA,
+            }
+        )
+        self.assertEqual(spark.lora_problems(hf), [])
+
+        # Without a lora block, stock profile passes, but hand-written env or /lora mount fails.
+        stock = spark.cluster_recipe.without_lora(hf)
+        self.assertEqual(spark.lora_problems(stock), [])
+        stock["environment"]["VLLM_DS41_LORA_DIR"] = "/lora"
+        self.assertIn("without a lora block", spark.lora_problems(stock)[0])
+        stock["environment"].pop("VLLM_DS41_LORA_DIR")
+        stock["container"]["mounts"].append(["/host/lora", "/lora", "ro"])
+        self.assertIn("without a lora block", spark.lora_problems(stock)[0])
+
+        # Wrong ordering relative to stock, glp, or lite is reported.
+        bad_order = copy.deepcopy(local)
+        args = bad_order["serve_args"]
+        at = args.index("--served-model-name") + 1
+        args[at : at + 4] = [
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-ultra",
+            "deepseek-v4.1-flash-weightless",
+            "deepseek-v4.1-flash-lite",
+        ]
+        self.assertIn("must follow glp.served_model_name", spark.lora_problems(bad_order)[0])
+
+        args[at : at + 4] = [
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-weightless",
+            "deepseek-v4.1-flash-ultra",
+            "deepseek-v4.1-flash-lite",
+        ]
+        self.assertIn("must follow lite.served_model_name", spark.lora_problems(bad_order)[0])
+
+        args[at : at + 4] = [
+            "deepseek-v4.1-flash-ultra",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-weightless",
+            "deepseek-v4.1-flash-lite",
+        ]
+        self.assertIn("after the stock name", spark.lora_problems(bad_order)[0])
+
+        # Malformed repo/revision/sha256.
+        bad_fields = copy.deepcopy(hf)
+        bad_fields["lora"].update(repo="no-slash", revision="not-hex", sha256="bad-sha")
+        problems = spark.lora_problems(bad_fields)
+        self.assertTrue(any("lora.repo" in p for p in problems))
+        self.assertTrue(any("lora.revision" in p for p in problems))
+        self.assertTrue(any("lora.sha256" in p for p in problems))
+
+    def test_node_lora_problems_verifies_pinned_sha256_and_downloads(self) -> None:
+        import contextlib
+        import io
+        import subprocess
+        from unittest import mock
+
+        cluster = self._cluster_with_lora(
+            {
+                "served_model_name": "deepseek-v4.1-flash-ultra",
+                "repo": "JordiHugging/DeepSeek-V4.1-Flash-1214-TinyERC2",
+                "revision": self.REV,
+                "sha256": self.PINNED_SHA,
+            }
+        )
+        expected_hub = "/home/swank/.cache/huggingface/hub"
+        expected_rel = f"models--JordiHugging--DeepSeek-V4.1-Flash-1214-TinyERC2/snapshots/{self.REV}"
+        expected_dir = f"{expected_hub}/{expected_rel}"
+        expected_weights = f"{expected_dir}/adapter_model.safetensors"
+        cmd = spark.lora_reader_command(cluster, expected_dir)
+        self.assertEqual(
+            cmd,
+            [
+                "docker", "run", "--rm", "--pull=never", "--network=none",
+                "--entrypoint=/usr/bin/timeout",
+                "--volume", f"{expected_hub}:/lora:ro",
+                self.IMAGE,
+                "--signal=TERM", "--kill-after=10s", "120s",
+                "python3", "-m", "spark_ds41.model.lora", f"/lora/{expected_rel}",
+            ],
+        )
+
+        calls: list[tuple[str, ...]] = []
+
+        def good_ssh(_nodes, _node, *argv):
+            calls.append(argv)
+            if argv[0] == "sha256sum":
+                return subprocess.CompletedProcess(argv, 0, f"{self.PINNED_SHA}  {expected_weights}\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(spark, "run_ssh", good_ssh):
+            self.assertEqual(spark.node_lora_problems(cluster, {}, {"name": "dgx1", "head": True}), [])
+            self.assertEqual(
+                calls,
+                [("test", "-d", expected_dir), ("sha256sum", expected_weights), tuple(cmd)],
+            )
+            calls.clear()
+            self.assertEqual(spark.node_lora_problems(cluster, {}, {"name": "dgx2", "head": False}), [])
+            self.assertEqual(
+                calls,
+                [("test", "-d", expected_dir), ("sha256sum", expected_weights)],
+            )
+
+        # Mismatched sha256 on any rank is a hard error and download_pinned_artifacts refuses to overwrite it.
+        wrong_sha = "0" * 64
+
+        def mismatch_ssh(_nodes, _node, *argv):
+            if argv[0] == "test":
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[0] == "sha256sum":
+                return subprocess.CompletedProcess(argv, 0, f"{wrong_sha}  {expected_weights}\n", "")
+            raise AssertionError("reader should not run after sha256 mismatch")
+
+        with mock.patch.object(spark, "run_ssh", mismatch_ssh):
+            probs = spark.node_lora_problems(cluster, {}, {"name": "dgx2", "head": False})
+            self.assertEqual(len(probs), 1)
+            self.assertIn(f"has sha256 {wrong_sha}, not lora.sha256 {self.PINNED_SHA}", probs[0])
+            self.assertIn(f"remove {expected_dir} and run hf download", probs[0])
+
+        single_node = {"ssh_user": "swank", "nodes": [{"name": "dgx1", "rank": 0, "head": True}]}
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(spark, "node_glp_problems", return_value=[]),
+            mock.patch.object(spark, "run_ssh", mismatch_ssh),
+            mock.patch.object(
+                spark, "_run_node_hf_download", side_effect=AssertionError("must not download on sha256 mismatch")
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            dl_probs = spark.download_pinned_artifacts(cluster, single_node)
+        self.assertEqual(len(dl_probs), 1)
+        self.assertIn(f"has sha256 {wrong_sha}", dl_probs[0])
+
+        # Missing adapter directory triggers hf download and verifies cleanly afterward.
+        state = {"present": False}
+        downloaded: list[list[str]] = []
+
+        def dl_ssh(_nodes, _node, *argv):
+            if argv[:2] == ("test", "-d"):
+                return subprocess.CompletedProcess(argv, 0 if state["present"] else 1, "", "")
+            if argv[0] == "sha256sum":
+                return subprocess.CompletedProcess(argv, 0, f"{self.PINNED_SHA}  {expected_weights}\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        def fake_dl(_c, _n, _node, hf_args, *, min_free_gib, label):
+            downloaded.append(list(hf_args))
+            state["present"] = True
+            return None
+
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(spark, "node_glp_problems", return_value=[]),
+            mock.patch.object(spark, "run_ssh", dl_ssh),
+            mock.patch.object(spark, "_run_node_hf_download", fake_dl),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(spark.download_pinned_artifacts(cluster, single_node), [])
+        self.assertEqual(
+            downloaded,
+            [["hf", "download", "JordiHugging/DeepSeek-V4.1-Flash-1214-TinyERC2", "--revision", self.REV]],
+        )
+
+        # Failed download of an absent optional LoRA downgrades to Warn (matching GLP).
+        def absent_ssh(_nodes, _node, *argv):
+            if argv[:2] == ("test", "-d"):
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            mock.patch.object(spark, "site_node_problems", return_value=[]),
+            mock.patch.object(spark, "node_model_problems", return_value=[]),
+            mock.patch.object(spark, "node_glp_problems", return_value=[]),
+            mock.patch.object(spark, "run_ssh", absent_ssh),
+            mock.patch.object(
+                spark, "_run_node_hf_download", return_value="dgx1: failed to download LoRA adapter: offline"
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            warn_findings = spark.download_pinned_artifacts(cluster, single_node)
+        self.assertEqual(len(warn_findings), 1)
+        self.assertIsInstance(warn_findings[0], spark.Warn)
+        self.assertIn("LoRA adapter is optional", warn_findings[0])
 
 
 if __name__ == "__main__":

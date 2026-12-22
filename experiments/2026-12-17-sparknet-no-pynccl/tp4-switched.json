@@ -1,0 +1,24 @@
+{
+  "notes": "Fail-closed SparkNet RoCE-only transport (one-shot + L2-cached DirectMesh v0.9.3, VLLM_DISABLE_PYNCCL=1, zero PyNCCL initialization or fallback).",
+  "extends": {
+    "config": "releases/spark-ds41f-1214/cluster.json",
+    "shape": "tp4-switched"
+  },
+  "set": {
+    "upstreams_config": "experiments/2026-12-17-sparknet-no-pynccl/upstreams.lock.json",
+    "environment": {
+      "SPARKNET_ROCE_DIRECT_MESH_MB": "512",
+      "VLLM_DISABLE_PYNCCL": "1",
+      "SPARKNET_ROCE_ALLGATHER_MAX_BYTES": "4194304",
+      "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES": "16777216"
+    },
+    "container": {
+      "image": "spark-ds41f:exp-sparknet-no-pynccl-r5",
+      "expected_labels": {
+        "local.spark-ds41f.spark_ds41.tree": "ec4d110a5f86d077290e7e551802729ed8d453d2849da9876b18506bd17bf71c",
+        "local.spark-ds41f.sparknet.tree": "6cafe6e6184b4f009799ffc692eb3958ae8b1c8a",
+        "local.spark-ds41f.vllm.tree": "36c486d4e117492986c9157cd31748ac1ae7d94e"
+      }
+    }
+  }
+}

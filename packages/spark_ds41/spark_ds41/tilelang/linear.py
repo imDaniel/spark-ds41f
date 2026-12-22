@@ -44,6 +44,7 @@ from .gemm import (
     SPLIT_DECODE_ROWS,
     SPLIT_FP8,
     TILE_CONTIGUOUS_FP8,
+    TILE_WEIGHT_K,
     WIDE_DECODE,
     bf16_gemm,
     bf16_gemm_partials,
@@ -55,14 +56,13 @@ from .gemm import (
     fp8_prefill_config,
     mxfp8_gemm,
     mxfp8_gemm_decode,
-    mxfp8_gemm_rope_mxfp4_decode,
     mxfp8_gemm_partials,
+    mxfp8_gemm_prefill_wide,
+    mxfp8_gemm_rope_mxfp4_decode,
     pack_scale_words,
     pack_weight_tiles,
-    packed_bf16_gemm,
     packed_bf16_gemm_partials,
     packed_bf16_gemm_splitk,
-    packed_bf16_gemm_two,
     packed_bf16_unpack,
     pick_block_K,
     scale_words,
@@ -226,12 +226,24 @@ def partials_kernel(layer: nn.Module, rows: int):
     return layer.tilelang_partials[PARTIAL_ROW_TILES[-1]]
 
 
+def _nonempty_exc(layer: nn.Module) -> torch.Tensor:
+    entries = layer.weight_exception_entries
+    if entries.numel() > 0:
+        return entries
+    dummy = getattr(layer, "_tilelang_empty_exc_i32", None)
+    if dummy is None or dummy.device != layer.weight.device:
+        dummy = torch.zeros(1, dtype=torch.int32, device=layer.weight.device)
+        layer._tilelang_empty_exc_i32 = dummy
+    return dummy
+
+
 def _partial_specs(layer: nn.Module, rows: int):
     """FP32 split-K partials of a BF16 projection's decode rows, if it splits."""
     shards = layer.tilelang_shards
     if shards == 1 or rows > layer.tilelang_split_rows:
         return ()
-    return (((shards, rows, layer.weight.shape[0]), torch.float32),)
+    n, _ = _bf16_shape(layer)
+    return (((shards, rows, n), torch.float32),)
 
 
 def _spec_bytes(specs) -> int:
@@ -468,17 +480,36 @@ def _block32_split_mxfp8(
 def _bf16_linear(
     layer, x: torch.Tensor, out: torch.Tensor, scratch: torch.Tensor | None
 ) -> None:
-    n, k = layer.weight.shape
+    n, k = _bf16_shape(layer)
     if x.ndim != 2:
         rows = x.numel() // k
         x, out = x.reshape(rows, k), out.view(rows, n)
     else:
         rows = x.shape[0]
+    packed = hasattr(layer, "packed_bf16_exponent_base")
     specs = _partial_specs(layer, rows)
     if specs:
         (partials,) = _scratch(specs, scratch)
-        partials_kernel(layer, rows)(x, layer.weight, partials)
+        if packed:
+            partials_kernel(layer, rows)(
+                x,
+                layer.weight,
+                _nonempty_exc(layer),
+                layer.weight_row_offsets,
+                partials,
+            )
+        else:
+            partials_kernel(layer, rows)(x, layer.weight, partials)
         layer.tilelang_reduce(partials, out)
+    elif packed:
+        (weight_scratch,) = _scratch((((n, k), torch.bfloat16),), scratch)
+        layer.tilelang_unpack(
+            layer.weight,
+            _nonempty_exc(layer),
+            layer.weight_row_offsets,
+            weight_scratch,
+        )
+        layer.tilelang_gemm(x, weight_scratch, out)
     else:
         layer.tilelang_gemm(x, layer.weight, out)
 
@@ -564,22 +595,42 @@ def project_bf16_partials(layer: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Project ``x`` through a BF16 layer, returning 3D FP32 split-K ``partials``
     (``[shards, rows, N]``) at decode sizes so a fused consumer (``norm_rope_write_index_keys``)
     reduces the shards in registers without launching ``splitk_reduce``."""
-    n, k = layer.weight.shape
+    n, k = _bf16_shape(layer)
     rows = x.numel() // k if x.ndim != 2 else x.shape[0]
     if x.ndim != 2:
         x = x.reshape(rows, k)
+    packed = hasattr(layer, "packed_bf16_exponent_base")
     scratch = current_preallocated_workspace()
     specs = _partial_specs(layer, rows)
     if specs:
         (partials,) = _scratch(specs, scratch)
-        partials_kernel(layer, rows)(x, layer.weight, partials)
+        if packed:
+            partials_kernel(layer, rows)(
+                x,
+                layer.weight,
+                _nonempty_exc(layer),
+                layer.weight_row_offsets,
+                partials,
+            )
+        else:
+            partials_kernel(layer, rows)(x, layer.weight, partials)
         return partials
     out = torch.empty(
         (rows, n),
         dtype=getattr(layer, "out_dtype", torch.bfloat16),
         device=x.device,
     )
-    layer.tilelang_gemm(x, layer.weight, out)
+    if packed:
+        (weight_scratch,) = _scratch((((n, k), torch.bfloat16),), scratch)
+        layer.tilelang_unpack(
+            layer.weight,
+            _nonempty_exc(layer),
+            layer.weight_row_offsets,
+            weight_scratch,
+        )
+        layer.tilelang_gemm(x, weight_scratch, out)
+    else:
+        layer.tilelang_gemm(x, layer.weight, out)
     return out
 
 
@@ -623,6 +674,57 @@ def _block32_kernels(
         if groups == 1 and (n, k) in TILE_CONTIGUOUS_FP8
         else {}
     )
+    wide_prefill_wqb = (
+        groups == 1
+        and not tile_kw
+        and part >= 3072
+        and part % 256 == 0
+        and k == 1536
+    )
+    wide_prefill_medk = (
+        groups == 1
+        and not tile_kw
+        and part >= 2048
+        and part % 256 == 0
+        and k in (1280, 2048)
+    )
+    wide_prefill = (
+        groups == 1
+        and not tile_kw
+        and part >= 4096
+        and part % 128 == 0
+        and k <= 1024
+        and k % 64 == 0
+    )
+    if wide_prefill or wide_prefill_wqb or wide_prefill_medk:
+        wide_k = pick_block_K(k, 128)
+        use_128x256 = wide_prefill_medk or (
+            wide_prefill_wqb and part != 12288
+        )
+        # Small-K wide outputs (e.g. se_down 5120x576, K%128!=0) run faster with
+        # 128x128x64 4-stage swap_grid=True (-1.3 to -2.2 ms/20L, 0-ULP bit-exact).
+        use_128x128_k64 = wide_prefill and wide_k == 64
+        prefill_call = prepare.call(
+            mxfp8_gemm_prefill_wide,
+            part,
+            k,
+            block_M=128 if (use_128x256 or use_128x128_k64) else 256,
+            block_N=256 if use_128x256 else 128,
+            block_K=wide_k,
+            num_stages=4 if use_128x128_k64 else (2 if wide_k == 128 else 3),
+            threads=256,
+            m_tiles_per_cta=1,
+            swap_grid=wide_prefill_wqb or use_128x128_k64,
+        )
+    else:
+        prefill_call = prepare.call(
+            mxfp8_gemm,
+            part,
+            k,
+            **fp8_prefill_config(part, k, groups),
+            groups=groups,
+            **tile_kw,
+        )
     out = {
         "decode": {
             block_M: prepare.call(
@@ -636,25 +738,29 @@ def _block32_kernels(
             )
             for block_M in heights
         },
-        "prefill": prepare.call(
-            mxfp8_gemm,
-            part,
-            k,
-            **fp8_prefill_config(part, k, groups),
-            groups=groups,
-            **tile_kw,
-        ),
+        "prefill": prefill_call,
     }
     if rope_mxfp4 is not None:
         head_dim, rope_dim = rope_mxfp4
+        rope_bk = pick_block_K(k)
+        rope_kw = (
+            {
+                "block_N": 32,
+                "num_stages": min(4, k // rope_bk),
+                "threads": 128,
+            }
+            if part % 32 == 0 and k >= 256 and k // rope_bk >= 2
+            else {}
+        )
         out["decode_rope_mxfp4"] = prepare.call(
             mxfp8_gemm_rope_mxfp4_decode,
             part,
             k,
             head_dim=head_dim,
             rope_dim=rope_dim,
-            block_K=pick_block_K(k),
+            block_K=rope_bk,
             padded_rows=True,
+            **rope_kw,
             **tile_kw,
         )
     return out
@@ -862,9 +968,27 @@ def _block32_scale_words(layer, *, split_override: dict | None = None) -> None:
         and groups == 1
         and not getattr(layer, "tilelang_weight_packed", False)
     ):
+        if getattr(layer.weight, "_tilelang_weight_packed", False):
+            layer.tilelang_weight = layer.weight.data.view(
+                rows * (cols // TILE_WEIGHT_K), TILE_WEIGHT_K
+            )
+            layer.tilelang_weight_packed = True
+            return
         packed = pack_weight_tiles(layer.weight)
-        layer.weight.data = packed.view(rows, cols)
-        layer.tilelang_weight = packed
+        if (
+            getattr(layer.weight, "_direct_arena_backed", False)
+            and layer.weight.is_contiguous()
+        ):
+            # Overwrite the parameter's slice inside model._direct_weight_arena
+            # in place so the arena does not pin a dead unpacked duplicate while
+            # the packed copy lives in a separate CUDA allocation.
+            layer.weight.data.copy_(packed.view(rows, cols))
+            layer.weight._tilelang_weight_packed = True
+            layer.tilelang_weight = layer.weight.data.view(packed.shape)
+            del packed
+        else:
+            layer.weight.data = packed.view(rows, cols)
+            layer.tilelang_weight = packed
         layer.tilelang_weight_packed = True
     elif not getattr(layer, "tilelang_weight_packed", False):
         layer.tilelang_weight = layer.weight[:logical_n]
@@ -969,12 +1093,39 @@ class TileLangBlock32Rows:
         return _apply_block32(self, x)
 
 
+class _GroupedBlock32Shard:
+    """One TP rank's contiguous row slice of ``TileLangGroupedBlock32Rows``."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        weight_scale_inv: torch.Tensor,
+        *,
+        mxfp8_input: bool,
+        split_override: dict | None,
+    ):
+        self.weight = weight
+        self.weight_scale_inv = weight_scale_inv
+        self.tilelang_mxfp8_input = mxfp8_input
+        self._split_override = split_override
+        _block32_scale_words(self, split_override=split_override)
+
+    def declare_kernels(self) -> None:
+        _declare_block32(self, split_override=self._split_override)
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return _apply_block32(self, x)
+
+
 class TileLangGroupedBlock32Rows:
     """Multiple matching ``TileLangBlock32Rows`` stacked along N in one GEMM.
 
     Concatenating identically shaped context-KV weights along N preserves each
     output tile's exact reduction order when using the per-layer ``SPLIT_FP8``
     schedule, while eliminating repeated activation reads and kernel launches.
+    At TP > 1 decode (``rows <= DECODE_ROWS`` outside SP prefill), each rank
+    projects its contiguous N/TP slice with the identical split-K schedule and
+    gathers the columns in one collective (bit-exact with full projection).
     """
 
     def __init__(self, projections: list[TileLangBlock32Rows]):
@@ -993,14 +1144,47 @@ class TileLangGroupedBlock32Rows:
         self.tilelang_mxfp8_input = all(
             getattr(p, "tilelang_mxfp8_input", False) for p in projections
         )
-        _block32_scale_words(self, split_override=SPLIT_FP8.get((part_n, k)))
+        split_override = SPLIT_FP8.get((part_n, k))
+        _block32_scale_words(self, split_override=split_override)
+        self._tp_shard: _GroupedBlock32Shard | None = None
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+            model_parallel_is_initialized,
+        )
+
+        total_n = int(self.weight.shape[0])
+        if model_parallel_is_initialized():
+            tp_size = get_tensor_model_parallel_world_size()
+            if tp_size > 1 and total_n % (tp_size * 32) == 0:
+                tp_rank = get_tensor_model_parallel_rank()
+                shard_n = total_n // tp_size
+                r0 = tp_rank * shard_n
+                r1 = r0 + shard_n
+                self._tp_shard = _GroupedBlock32Shard(
+                    self.weight[r0:r1],
+                    self.weight_scale_inv[r0 // 32 : r1 // 32],
+                    mxfp8_input=self.tilelang_mxfp8_input,
+                    split_override=split_override,
+                )
 
     def declare_kernels(self) -> None:
         """Declare kernels for the stacked N projection using the slice's split-K."""
         k = self.weight.shape[1]
         _declare_block32(self, split_override=SPLIT_FP8.get((self.part_n, k)))
+        if self._tp_shard is not None:
+            self._tp_shard.declare_kernels()
 
     def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if self._tp_shard is not None:
+            from spark_ds41.model import sp_prefill
+            from vllm.distributed import tensor_model_parallel_all_gather
+
+            rows = x.shape[0] if x.ndim == 2 else x.numel() // self.weight.shape[1]
+            if rows <= DECODE_ROWS and sp_prefill.current() is None:
+                local_out = self._tp_shard(x)
+                full_out = tensor_model_parallel_all_gather(local_out, dim=-1)
+                return full_out.split(self.slices, dim=-1)
         return _apply_block32(self, x).split(self.slices, dim=-1)
 
 
@@ -1011,9 +1195,10 @@ def _out_dtype(layer: nn.Module) -> str:
 
 def _bf16_kernels(layer: nn.Module) -> dict:
     """Every kernel of a BF16 projection of ``layer.weight``, as calls."""
-    n, k = layer.weight.shape
+    n, k = _bf16_shape(layer)
     out_dtype = _out_dtype(layer)
     shards = bf16_shards(n, k)
+    packed_base = getattr(layer, "packed_bf16_exponent_base", None)
     router = getattr(layer, "tilelang_router", None)
     bounded_router = router is not None and router.max_rows is not None
     kernels = {}
@@ -1021,10 +1206,25 @@ def _bf16_kernels(layer: nn.Module) -> dict:
         kernels["gemm"] = prepare.call(
             bf16_gemm, n, k, out_dtype=out_dtype, shards=shards
         )
+        if packed_base is not None:
+            kernels["unpack"] = prepare.call(packed_bf16_unpack, n, k, packed_base)
     if shards > 1:
         max_rows = router.max_rows if bounded_router else None
         kernels["partials"] = {
-            block_M: prepare.call(bf16_gemm_partials, n, k, shards, block_M=block_M)
+            block_M: (
+                prepare.call(
+                    packed_bf16_gemm_partials,
+                    n,
+                    k,
+                    shards,
+                    packed_base,
+                    block_M=block_M,
+                    threads=256 if block_M == 16 else 128,
+                    evict_first=True,
+                )
+                if packed_base is not None
+                else prepare.call(bf16_gemm_partials, n, k, shards, block_M=block_M)
+            )
             for i, block_M in enumerate(PARTIAL_ROW_TILES)
             if i == 0 or max_rows is None or max_rows > PARTIAL_ROW_TILES[i - 1]
         }
@@ -1039,7 +1239,7 @@ class TileLangLinearMethod(UnquantizedLinearMethod):
     """BF16 weights, BF16 or FP32 output (``layer.out_dtype``)."""
 
     def declare_layer_kernels(self, layer: nn.Module) -> None:
-        n, k = layer.weight.shape
+        n, k = _bf16_shape(layer)
         layer.tilelang_shards = bf16_shards(n, k)
         layer.tilelang_split_rows = BF16_SPLIT_ROWS.get((n, k), DECODE_ROWS)
 
@@ -1050,15 +1250,24 @@ class TileLangLinearMethod(UnquantizedLinearMethod):
         prepare.declare(lambda: _calls(_bf16_kernels(layer)), bind=bind)
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
-        """The checkpoint weight is used as loaded."""
+        """Pack router BF16 weights losslessly into 12-bit storage when eligible."""
+        if (
+            getattr(layer, "tilelang_router", None) is not None
+            and getattr(layer, "pack_bf16", True)
+        ):
+            n, k = _bf16_shape(layer)
+            shards = bf16_shards(n, k)
+            if shards > 1:
+                pack_bf16_layer(layer, shards)
 
     def apply(
         self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
         if bias is not None:
             raise ValueError("V4.1 native projections require bias-free weights")
+        n, _ = _bf16_shape(layer)
         out = torch.empty(
-            (*x.shape[:-1], layer.weight.shape[0]),
+            (*x.shape[:-1], n),
             dtype=getattr(layer, "out_dtype", torch.bfloat16),
             device=x.device,
         )
@@ -1084,7 +1293,15 @@ class TileLangLinearMethod(UnquantizedLinearMethod):
         return out
 
     def get_workspace_size(self, layer, num_tokens: int) -> int:
-        return _spec_bytes(_partial_specs(layer, num_tokens))
+        rows = min(num_tokens, layer.tilelang_split_rows)
+        decode_bytes = _spec_bytes(_partial_specs(layer, rows))
+        if (
+            hasattr(layer, "packed_bf16_exponent_base")
+            and num_tokens > layer.tilelang_split_rows
+        ):
+            n, k = _bf16_shape(layer)
+            return max(decode_bytes, _spec_bytes((((n, k), torch.bfloat16),)))
+        return decode_bytes
 
 
 class TileLangScaledLinearMethod(TileLangLinearMethod):

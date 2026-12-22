@@ -58,6 +58,8 @@ ENV_ROCE_AUX_EFFICIENCY = "VLLM_ROCE_AUX_EFFICIENCY_CORES"
 ENV_CONTAINER_CPUSET = "VLLM_CONTAINER_CPUSET"
 ENV_SPARKNET_PROXY_CPU = "SPARKNET_ROCE_PROXY_CPU"
 ENV_SPARKNET_PP_PROXY_CPU = "SPARKNET_ROCE_PP_PROXY_CPU"
+ENV_SPARKNET_MESH_WORKER_CPU = "SPARKNET_ROCE_MESH_WORKER_CPU"
+ENV_SPARKNET_MESH_RELAY_CPU = "SPARKNET_ROCE_MESH_RELAY_CPU"
 ENV_PP_SPARKNET_P2P = "VLLM_PP_SPARKNET_P2P"
 ENV_ENGRAM_CPU_AFFINITY = "SPARK_DS41F_ENGRAM_CPU_AFFINITY"
 _SYMBOLIC_PROXY_VALUES = {"", "big", "fast", "auto", "dedicated"}
@@ -89,6 +91,8 @@ class CpuAffinityPlan:
     engram_cpus: tuple[int, ...] = ()
     compile_cpus: tuple[int, ...] = ()
     ipc_cpus: tuple[int, ...] = ()
+    mesh_worker_cpus: tuple[int, ...] = ()
+    mesh_relay_cpus: tuple[int, ...] = ()
 
 
 def parse_cpu_list(spec: str) -> list[int]:
@@ -484,6 +488,8 @@ def partition_cpu_affinity(
     use_eff_aux = _is_aux_efficiency_enabled(vllm_config=vllm_config)
     cluster0_fast_cpus: tuple[int, ...] = ()
     pp_proxy_cpus: tuple[int, ...] = ()
+    mesh_worker_cpus: tuple[int, ...] = ()
+    mesh_relay_cpus: tuple[int, ...] = ()
     engram_cpus: tuple[int, ...] = ()
     ipc_cpus: tuple[int, ...] = ()
 
@@ -532,33 +538,64 @@ def partition_cpu_affinity(
         else:
             cluster0_fast_cpus = pool_below_ec
 
+        # Dedicated Cluster-1 X925 core for DirectMesh async collective worker
+        # (`sparknet-mesh`, CPU 16 on GB10 when PP=2 is off) and relay thread
+        # (`sparknet-relay`, CPU 15 on GB10; parked at 0% CPU during decode).
+        if len(cluster1_extra) >= 2:
+            mesh_worker_cpus = (cluster1_extra[-1],)
+            mesh_relay_cpus = (cluster1_extra[0],)
+        elif len(cluster1_extra) == 1:
+            mesh_worker_cpus = (cluster1_extra[0],)
+            mesh_relay_cpus = (
+                (cluster0_fast_cpus[-1],) if cluster0_fast_cpus else cluster1_extra
+            )
+        elif cluster0_fast_cpus:
+            mesh_worker_cpus = (cluster0_fast_cpus[-1],)
+            mesh_relay_cpus = (
+                (cluster0_fast_cpus[-2],)
+                if len(cluster0_fast_cpus) >= 2
+                else mesh_worker_cpus
+            )
+
         if use_eff_aux and aux_eff_cpus:
             # Multi-node GB10 (`--cpuset-cpus=0-9,15-19` or `0-19`):
             # - ipc_cpus -> dedicated Cluster-1 X925 (15,), sharing the 16 MiB L3
             #   with Worker_TP* (18) and EngineCore (17) for WorkerAsyncOutp & ZMQbg/IO
             # - worker_aux_cpus -> Cluster-0 A725 efficiency cores (0..4)
-            # - engram_cpus -> dedicated Cluster-0 X925 (5,)
-            # - api_server_cpus -> dedicated Cluster-0 X925 (6..9), keeping all 4
-            #   threads on 3.9 GHz P-cores and completely outside Cluster 1's 16 MiB L3!
+            # - engram_cpus -> disjoint Cluster-0 X925 P-cores (5..6) for Disk
+            #   Engram io_uring lanes (completely outside Cluster 1's L3!)
+            # - api_server_cpus -> disjoint Cluster-0 X925 P-cores (7..9) for
+            #   API server & renderer workers, avoiding c=32 TTFT jitter when
+            #   Disk Engram is active.
             worker_aux_cpus = tuple(aux_eff_cpus)
-            engram_cpus = cluster0_fast_cpus[:1]
-            if len(cluster0_fast_cpus) >= 2:
+            if len(cluster0_fast_cpus) >= 5:
+                engram_cpus = cluster0_fast_cpus[:2]
+                api_server_cpus = cluster0_fast_cpus[2:]
+                if cluster1_extra:
+                    ipc_cpus = (cluster1_extra[0],)
+            elif len(cluster0_fast_cpus) >= 2:
+                engram_cpus = cluster0_fast_cpus[:1]
                 api_server_cpus = cluster0_fast_cpus[1:]
                 if cluster1_extra:
                     ipc_cpus = (cluster1_extra[0],)
             else:
+                engram_cpus = cluster0_fast_cpus[:1]
                 api_server_cpus = cluster1_extra or cluster0_fast_cpus
         elif use_eff_aux and not aux_eff_cpus and len(cluster0_fast_cpus) >= 3:
             # Fast-only container (`tp1` or `--cpuset-cpus=5-9,15-19`):
             # Keep Cluster 1's 16 MiB L3 isolated for serving (`worker_main`,
             # `engine_core`, `proxy`, and `ipc_cpus` on spare Cluster-1 core 15) and
-            # partition Cluster-0 X925 (5..9) cleanly into:
-            # - engram_cpus = (5,)
+            # partition Cluster-0 X925 (5..9) into disjoint roles:
+            # - engram_cpus = (5, 7) (or (5,) if < 5 Cluster-0 P-cores)
             # - worker_aux_cpus = (6,)
-            # - api_server_cpus = (7, 8, 9)
-            engram_cpus = (cluster0_fast_cpus[0],)
+            # - api_server_cpus = (8, 9) (or (7, ...) if < 5 Cluster-0 P-cores)
             worker_aux_cpus = (cluster0_fast_cpus[1],)
-            api_server_cpus = cluster0_fast_cpus[2:]
+            if len(cluster0_fast_cpus) >= 5:
+                engram_cpus = (cluster0_fast_cpus[0], cluster0_fast_cpus[2])
+                api_server_cpus = cluster0_fast_cpus[3:]
+            else:
+                engram_cpus = (cluster0_fast_cpus[0],)
+                api_server_cpus = cluster0_fast_cpus[2:]
             if cluster1_extra:
                 ipc_cpus = (cluster1_extra[0],)
         else:
@@ -620,6 +657,8 @@ def partition_cpu_affinity(
         engram_cpus=engram_cpus,
         compile_cpus=compile_cpus,
         ipc_cpus=ipc_cpus,
+        mesh_worker_cpus=mesh_worker_cpus,
+        mesh_relay_cpus=mesh_relay_cpus,
     )
 
 
@@ -652,6 +691,16 @@ def configure_worker_cpu_affinity(
     raw_pp_proxy = os.environ.get(ENV_SPARKNET_PP_PROXY_CPU, "").strip()
     if raw_pp_proxy.lower() in _SYMBOLIC_PROXY_VALUES and plan.pp_proxy_cpus:
         os.environ[ENV_SPARKNET_PP_PROXY_CPU] = format_cpu_list(plan.pp_proxy_cpus)
+
+    raw_mesh_worker = os.environ.get(ENV_SPARKNET_MESH_WORKER_CPU, "").strip()
+    if raw_mesh_worker.lower() in _SYMBOLIC_PROXY_VALUES and plan.mesh_worker_cpus:
+        os.environ[ENV_SPARKNET_MESH_WORKER_CPU] = format_cpu_list(
+            plan.mesh_worker_cpus
+        )
+
+    raw_mesh_relay = os.environ.get(ENV_SPARKNET_MESH_RELAY_CPU, "").strip()
+    if raw_mesh_relay.lower() in _SYMBOLIC_PROXY_VALUES and plan.mesh_relay_cpus:
+        os.environ[ENV_SPARKNET_MESH_RELAY_CPU] = format_cpu_list(plan.mesh_relay_cpus)
 
     engram_target = plan.engram_cpus or plan.cluster0_fast_cpus or plan.worker_aux_cpus
     if ENV_ENGRAM_CPU_AFFINITY not in os.environ and engram_target:
@@ -770,6 +819,8 @@ def apply_worker_thread_affinity(
     ipc_target = plan.ipc_cpus or aux_target
     nccl_target = plan.nccl_proxy_cpus or aux_target
     pp_proxy_target = plan.pp_proxy_cpus or plan.proxy_cpus or aux_target
+    mesh_worker_target = plan.mesh_worker_cpus or plan.cluster0_fast_cpus[-1:] or aux_target
+    mesh_relay_target = plan.mesh_relay_cpus or mesh_worker_target
     expert_writer_target = (
         (plan.cluster0_fast_cpus[1],)
         if len(plan.cluster0_fast_cpus) >= 2
@@ -796,6 +847,12 @@ def apply_worker_thread_affinity(
             elif comm == "sparknet-p2p":
                 target = pp_proxy_target
                 key = f"sparknet-p2p:{tid}"
+            elif comm == "sparknet-mesh":
+                target = mesh_worker_target
+                key = f"sparknet-mesh:{tid}"
+            elif comm == "sparknet-relay":
+                target = mesh_relay_target
+                key = f"sparknet-relay:{tid}"
             elif tid == main_tid:
                 target = main_target
                 key = f"worker-main:{tid}"

@@ -78,6 +78,7 @@ def _run_breakable_slot_cache(
     lookahead_hidden: torch.Tensor,
     pre_staged_topk: int = 0,
     pre_staged_la_rows: int = 0,
+    direct_roce=None,
 ) -> None:
     from spark_ds41.tilelang.linear import MXFP8Rows, provide_mxfp8
 
@@ -100,6 +101,7 @@ def _run_breakable_slot_cache(
                 lookahead_hidden=lookahead_hidden,
                 pre_staged_topk=bool(pre_staged_topk),
                 pre_staged_la_rows=int(pre_staged_la_rows),
+                **({"direct_roce": direct_roce} if direct_roce is not None else {}),
             )
     finally:
         if deferred_se is not None:
@@ -228,6 +230,10 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
     # output's rows ``start:stop`` into ``out`` (the exchange's blocks).
     defer_combine: bool = False
     deferred_combine: Callable[[int, int, torch.Tensor], None] | None = None
+    separate_shared_reduce: bool = False
+    _last_shared_out: torch.Tensor | None = None
+    _direct_roce_handle = None
+    _direct_roce_fired: bool = False
     _is_zero_shard: bool = False
     _slot_cache = None
     _next_lookahead = None
@@ -342,6 +348,12 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
         if max_rows is None:
             max_rows = getattr(layer, "_router_max_rows", None)
         global_pool = slot_cfg.get("global_pool") if slot_cfg is not None else None
+        try:
+            from vllm.distributed import get_tensor_model_parallel_world_size
+
+            tp_world_size = int(get_tensor_model_parallel_world_size())
+        except Exception:
+            tp_world_size = None
         plan_kw = (
             {
                 "num_slots": int(
@@ -349,7 +361,6 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                     if global_pool is not None
                     else slot_cfg["num_slots"]
                 ),
-                "narrow_codes": False,
                 "slot_map": True,
             }
             if slot_cfg is not None
@@ -368,6 +379,7 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
             if idx_dtype is not None
             else (torch.int32, torch.int64),
             max_rows=max_rows,
+            world_size=tp_world_size,
             **plan_kw,
         )
         if slot_cfg is not None:
@@ -434,8 +446,14 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                         self._slot_cache.w2_tails,
                     )
                     self._bases = (self._slot_cache.w13_base, self._slot_cache.w2_base)
-                    self._codes_2bit = (None, None)
-                    self._narrow = (None, None)
+                    self._codes_2bit = (
+                        self._slot_cache.w13_exc_ptr,
+                        self._slot_cache.w2_exc_ptr,
+                    )
+                    self._narrow = (
+                        self._slot_cache.w13_exc_data,
+                        self._slot_cache.w2_exc_data,
+                    )
                     self.quant_config._w1.scale = layer.w13_weight_scale
                     self.quant_config._w2.scale = layer.w2_weight_scale
 
@@ -531,8 +549,14 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
             replace_parameter(layer, "w2_weight_scale", self._slot_cache.w2_codes)
             self._tails = (self._slot_cache.w13_tails, self._slot_cache.w2_tails)
             self._bases = (self._slot_cache.w13_base, self._slot_cache.w2_base)
-            self._codes_2bit = (None, None)
-            self._narrow = (None, None)
+            self._codes_2bit = (
+                self._slot_cache.w13_exc_ptr,
+                self._slot_cache.w2_exc_ptr,
+            )
+            self._narrow = (
+                self._slot_cache.w13_exc_data,
+                self._slot_cache.w2_exc_data,
+            )
             self.quant_config._w1.scale = layer.w13_weight_scale
             self.quant_config._w2.scale = layer.w2_weight_scale
             torch.cuda.empty_cache()
@@ -643,10 +667,13 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
             )
             if M > prot_rows:
                 aligned_off = (nbytes + 255) // 256 * 256
-                nbytes = (
-                    aligned_off
-                    + M * int(topk) * int(self._plan.hidden) * torch.bfloat16.itemsize
-                )
+                hidden = int(self._plan.hidden)
+                # Always size trailing per-route BF16 staging space so multi-wave
+                # prefills reduce routes in exact k=0..topk-1 slot order (0-ULP
+                # bit-identical across cache residency and wave splits) while
+                # keeping plan.workspace_specs 2-stripped.
+                trailing_bytes = M * int(topk) * hidden * torch.bfloat16.itemsize
+                nbytes = aligned_off + trailing_bytes
         itemsize = self.workspace_dtype(self.output_dtype).itemsize
         return (0,), ((nbytes + itemsize - 1) // itemsize,), (M, K)
 
@@ -712,6 +739,13 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
             assert self.fold_shared, "only a folded combine is deferred"
         slot_cache = getattr(self, "_slot_cache", None)
         if slot_cache is not None:
+            direct_handle = getattr(self, "_direct_roce_handle", None)
+            use_direct_roce = (
+                direct_handle is not None
+                and not self.defer_combine
+                and not getattr(slot_cache, "nowait_decode", False)
+                and not self._plan._uses_column_strips(int(topk_ids.shape[0]))
+            )
             if (
                 not self.defer_combine
                 and not getattr(slot_cache, "nowait_decode", False)
@@ -739,8 +773,12 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                 ):
                     enq_cap = getattr(next_la[0], "enqueue_captured_gpu", None)
                     if callable(enq_cap):
+                        la_max_rows = max(
+                            24,
+                            int(getattr(slot_cache.pool, "prefill_protect_rows", 24)),
+                        )
                         pre_staged_la_rows = int(
-                            enq_cap(hidden_states, max_pred_rows=8)
+                            enq_cap(hidden_states, max_pred_rows=la_max_rows)
                         )
                 _run_breakable_slot_cache(
                     slot_cache,
@@ -756,9 +794,18 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                     hidden_states,
                     pre_staged_topk,
                     pre_staged_la_rows,
+                    direct_handle if use_direct_roce else None,
                 )
+                if use_direct_roce:
+                    self._direct_roce_fired = True
                 combine = None
             else:
+                # Never enable rank-local banded exchange under expert_offload:
+                # single-wave (cold_exps <= prefill_wave -> project_exchange_banded)
+                # vs multi-wave (combine_stripped -> project_reduce_scatter) depends
+                # on each rank's independent slot cache residency and can deadlock
+                # RoCE collective sequence numbers across TP ranks.
+                use_banded_slot = False
                 combine = slot_cache.run(
                     self._plan,
                     _provided_mxfp8(hidden_states),
@@ -769,17 +816,127 @@ class TileLangExperts(mk.FusedMoEExpertsModular):
                     shared,
                     next_lookahead=getattr(self, "_next_lookahead", None),
                     lookahead_hidden=hidden_states,
+                    allow_banded=use_banded_slot,
+                    **({"direct_roce": direct_handle} if use_direct_roce else {}),
                 )
+                if use_banded_slot and hasattr(combine, "_sp_banded_direct"):
+                    run_band_slot = combine
+
+                    def _banded_combine_slot(start, stop, rows_out):
+                        raise RuntimeError(
+                            "banded deferred combine must run through project_exchange_banded"
+                        )
+
+                    _banded_combine_slot._sp_banded_run = run_band_slot
+                    _banded_combine_slot._sp_banded_count = bands_s
+                    combine = _banded_combine_slot
+                if use_direct_roce:
+                    self._direct_roce_fired = True
         else:
-            combine = self._plan.run(
-                _provided_mxfp8(hidden_states),
-                topk_ids,
-                topk_weights,
-                weights,
-                None if self.defer_combine else output,
-                workspace,
-                shared,
-            )
+            separate = bool(getattr(self, "separate_shared_reduce", False))
+            use_banded = False
+            bands = _kernels().default_moe_bands(int(output.shape[-1]))
+            if self.defer_combine:
+                from spark_ds41.model import sp_prefill
+
+                from spark_ds41.tilelang.moe import DECODE_1BIT_MAX_ROWS
+
+                rows = int(topk_ids.shape[0])
+                hidden = int(output.shape[-1])
+                prefer_1bit = (
+                    bool(getattr(self._plan, "has_decode_1bit", False))
+                    and rows <= DECODE_1BIT_MAX_ROWS
+                    and hasattr(self._plan, "decode_w13_1bit")
+                )
+                use_banded = (
+                    not prefer_1bit
+                    and sp_prefill.can_project_exchange_banded_current(
+                        bands, hidden, output.dtype
+                    )
+                    and bool(
+                        getattr(self._plan, "can_run_banded", lambda *_: False)(
+                            rows, bands
+                        )
+                    )
+                )
+            if use_banded:
+                run_band = self._plan.run_banded(
+                    _provided_mxfp8(hidden_states),
+                    topk_ids,
+                    topk_weights,
+                    weights,
+                    workspace,
+                    bands=bands,
+                    shared=None if separate else shared,
+                )
+
+                def _banded_combine(start, stop, rows_out):
+                    raise RuntimeError(
+                        "banded deferred combine must run through project_exchange_banded"
+                    )
+
+                _banded_combine._sp_banded_run = run_band
+                _banded_combine._sp_banded_count = bands
+                combine = _banded_combine
+            elif separate:
+                combine = self._plan.run(
+                    _provided_mxfp8(hidden_states),
+                    topk_ids,
+                    topk_weights,
+                    weights,
+                    None if self.defer_combine else output,
+                    workspace,
+                    None,
+                    skip_shared=True,
+                    defer_out=output if self.defer_combine else None,
+                )
+            else:
+                direct_handle = getattr(self, "_direct_roce_handle", None)
+                if (
+                    direct_handle is not None
+                    and not self.defer_combine
+                    and output.dtype == torch.bfloat16
+                ):
+                    combine = self._plan.run(
+                        _provided_mxfp8(hidden_states),
+                        topk_ids,
+                        topk_weights,
+                        weights,
+                        output,
+                        workspace,
+                        shared,
+                        direct_roce=direct_handle,
+                    )
+                    self._direct_roce_fired = True
+                elif (
+                    not self.defer_combine
+                    and output.dtype == torch.bfloat16
+                    and getattr(
+                        self._plan, "can_run_l2_ticket_direct", lambda *_: False
+                    )(int(topk_ids.shape[0]))
+                ):
+                    combine = self._plan.run_l2_ticket_direct(
+                        _provided_mxfp8(hidden_states),
+                        topk_ids,
+                        topk_weights,
+                        weights,
+                        output,
+                        workspace,
+                        shared,
+                    )
+                else:
+                    combine = self._plan.run(
+                        _provided_mxfp8(hidden_states),
+                        topk_ids,
+                        topk_weights,
+                        weights,
+                        None if self.defer_combine else output,
+                        workspace,
+                        shared,
+                        defer_out=output if self.defer_combine else None,
+                    )
+        if getattr(self, "separate_shared_reduce", False) and not self.defer_combine:
+            self._last_shared_out = shared() if callable(shared) else shared
         if self.defer_combine:
             self.deferred_combine = combine
 

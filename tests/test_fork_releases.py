@@ -43,8 +43,13 @@ class SiteReleaseTest(unittest.TestCase):
                 replay = recipe.overlay(arm, base)
                 self.assertEqual(replay["container"]["image"], f"spark-ds41f:{archived}")
                 with patch.object(config, "read_json", wraps=config.read_json) as opened:
-                    with self.assertRaisesRegex(SystemExit, "unsets glp|typed feature config conflicts"):
-                        config.read_cluster(path)
+                    if archived == "1030":
+                        resolved = config.read_cluster(path)
+                        self.assertEqual(resolved["container"]["image"],
+                                         load("config/cluster.json")["container"]["image"])
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "unsets glp|typed feature config conflicts"):
+                            config.read_cluster(path)
                 self.assertEqual({c.args[0] for c in opened.call_args_list},
                                  {path, "config/cluster.json"})
 

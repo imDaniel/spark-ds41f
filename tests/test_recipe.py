@@ -152,7 +152,8 @@ class RecipeTest(unittest.TestCase):
 
     def test_the_recipe_keeps_no_old_live_name(self):
         """No old name is left."""
-        text = json.dumps(self.recipe)
+        # Exempt the upstream Hugging Face GLP GGUF filename (glp.dsv41-flash-1214-GLP-40-L1-39.gguf).
+        text = json.dumps(self.recipe).replace("glp.dsv41-flash-1214-", "glp.ds41-flash-1214-")
         for old in ("spark3", "SPARK3_", "kkref", "karmic", "dsv41-", "vllm-r5o", "PYTHONPATH"):
             self.assertNotIn(old, text)
         self.assertEqual(self.recipe["container"]["name"], "spark-ds41f")
@@ -358,8 +359,7 @@ class RecipeTest(unittest.TestCase):
         different = {key for key in set(tp3["environment"]) | set(tp4["environment"])
                      if tp3["environment"].get(key) != tp4["environment"].get(key)}
         allowed = {key for key in different if key.startswith("NCCL_")} | {
-            "SPARKNET_ROCE_ALLGATHER_MAX_BYTES",
-            "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES",
+            "SPARKNET_ROCE_DIRECT_MESH_MB",
         }
         self.assertEqual(different, allowed)
         for name, entry in self.recipe["shapes"].items():
@@ -370,7 +370,7 @@ class RecipeTest(unittest.TestCase):
         self.assertEqual(recipe.capture_sizes(96)[-6:], [56, 64, 72, 80, 88, 96])
         values = recipe.values(self.recipe, recipe.shape_entry(self.recipe, "tp4-ring"))
         self.assertEqual(values["max_cudagraph_capture_size"], "192")
-        self.assertEqual(values["long_prefill_token_threshold"], "16192")
+        self.assertEqual(values["long_prefill_token_threshold"], "18432")
         self.assertEqual(values["tensor_parallel_size"], "4")
         self.assertEqual(values["engram_on_disk"], "true")
         self.assertEqual(values["engram_table_memory"], "disk")
@@ -425,26 +425,28 @@ class RecipeTest(unittest.TestCase):
             return [size for size in ladder if size <= max_size]
 
         piecewise_24 = [1, 2, 3, 4, 6, 8, 12, 16, 20, 24]
-        triangle = piecewise_24 + [28, 32, 40, 48]
+        piecewise_32 = piecewise_24 + [28, 32]
+        triangle = piecewise_32 + [40, 48]
+        piecewise_64 = triangle + [56, 64]
         triangle_16 = triangle + list(range(56, 97, 8))
         tp4_ladder = triangle + list(range(56, 193, 8))
         expected = {
-            "tp4-ring": ("32", "192", tp4_ladder, "16192", "FULL_AND_PIECEWISE"),
-            "tp4-switched": ("32", "192", tp4_ladder, "16192", "FULL_AND_PIECEWISE"),
-            "tp5-switched": ("32", "192", tp4_ladder, "32576", "FULL_AND_PIECEWISE"),
-            "tp6-switched": ("32", "192", tp4_ladder, "24384", "FULL_AND_PIECEWISE"),
-            "tp7-switched": ("32", "192", tp4_ladder, "32576", "FULL_AND_PIECEWISE"),
-            "tp8-switched": ("32", "192", tp4_ladder, "32576", "FULL_AND_PIECEWISE"),
-            "tp3-triangle": ("16", "96", triangle_16, "6048", "FULL_AND_PIECEWISE"),
-            "tp3-switched": ("16", "96", triangle_16, "6048", "FULL_AND_PIECEWISE"),
-            "tp3-triangle-4k": ("8", "48", triangle, "4048", "FULL_AND_PIECEWISE"),
-            "tp2-direct": ("4", "24", piecewise_24, "8168", "PIECEWISE"),
-            "tp2-switched": ("4", "24", piecewise_24, "8168", "PIECEWISE"),
-            "tp1": ("4", "24", piecewise_24, "8168", "PIECEWISE"),
-            "pp2-tp2-ring": ("32", "192", tp4_ladder, "16192", "FULL_AND_PIECEWISE"),
-            "pp2-tp2-switched": ("32", "192", tp4_ladder, "16192", "FULL_AND_PIECEWISE"),
-            "pp2-tp3-switched": ("32", "192", tp4_ladder, "24384", "FULL_AND_PIECEWISE"),
-            "pp2-tp4-switched": ("32", "192", tp4_ladder, "32576", "FULL_AND_PIECEWISE"),
+            "tp4-ring": ("32", "192", tp4_ladder, "18432", "FULL_AND_PIECEWISE"),
+            "tp4-switched": ("32", "192", tp4_ladder, "16384", "FULL_AND_PIECEWISE"),
+            "tp5-switched": ("32", "192", tp4_ladder, "32768", "FULL_AND_PIECEWISE"),
+            "tp6-switched": ("32", "192", tp4_ladder, "24576", "FULL_AND_PIECEWISE"),
+            "tp7-switched": ("32", "192", tp4_ladder, "32768", "FULL_AND_PIECEWISE"),
+            "tp8-switched": ("32", "192", tp4_ladder, "32768", "FULL_AND_PIECEWISE"),
+            "tp3-triangle": ("16", "96", triangle_16, "15360", "FULL_AND_PIECEWISE"),
+            "tp3-switched": ("16", "96", triangle_16, "15360", "FULL_AND_PIECEWISE"),
+            "tp3-triangle-4k": ("8", "48", triangle, "4096", "FULL_AND_PIECEWISE"),
+            "tp2-direct": ("8", "64", piecewise_64, "16384", "PIECEWISE"),
+            "tp2-switched": ("8", "64", piecewise_64, "16384", "PIECEWISE"),
+            "tp1": ("4", "32", piecewise_32, "4096", "PIECEWISE"),
+            "pp2-tp2-ring": ("32", "192", tp4_ladder, "16384", "FULL_AND_PIECEWISE"),
+            "pp2-tp2-switched": ("32", "192", tp4_ladder, "16384", "FULL_AND_PIECEWISE"),
+            "pp2-tp3-switched": ("32", "192", tp4_ladder, "24576", "FULL_AND_PIECEWISE"),
+            "pp2-tp4-switched": ("32", "192", tp4_ladder, "32768", "FULL_AND_PIECEWISE"),
         }
         self.assertEqual(set(self.recipe["shapes"]), set(expected))
         for name, (streams, largest, ladder, threshold, mode) in expected.items():
@@ -474,7 +476,7 @@ class RecipeTest(unittest.TestCase):
             self.assertEqual(argument(resolved, "--max-cudagraph-capture-size"), "36", name)
             self.assertEqual(ladder, [1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 28, 32, 36], name)
             self.assertEqual(argument(resolved, "--long-prefill-token-threshold"),
-                             {"tp3-triangle": "6108", "tp3-triangle-4k": "4060"}[name], name)
+                             {"tp3-triangle": "15420", "tp3-triangle-4k": "4108"}[name], name)
             self.assertEqual(recipe.capture_problems(resolved), ([], []), name)
         # Every stream count from 1 to 32, at every draft count up to 7, ends where it should.
         for drafts in range(8):
@@ -536,15 +538,15 @@ class RecipeTest(unittest.TestCase):
     def test_each_shape_pins_its_prefill_budget(self):
         """Each shape's long-prefill budget is its own sweep's answer: changing one must not move
         another. The threshold is the budget less streams x (1 + drafts)."""
-        expected = {"tp4-ring": ("16384", "16192"), "tp4-switched": ("16384", "16192"),
-                    "tp5-switched": ("32768", "32576"), "tp6-switched": ("24576", "24384"),
-                    "tp7-switched": ("32768", "32576"), "tp8-switched": ("32768", "32576"),
-                    "tp3-triangle": ("6144", "6048"), "tp3-switched": ("6144", "6048"),
-                    "tp3-triangle-4k": ("4096", "4048"),
-                    "tp2-direct": ("8192", "8168"), "tp2-switched": ("8192", "8168"),
-                    "tp1": ("8192", "8168"),
-                    "pp2-tp2-ring": ("16384", "16192"), "pp2-tp2-switched": ("16384", "16192"),
-                    "pp2-tp3-switched": ("24576", "24384"), "pp2-tp4-switched": ("32768", "32576")}
+        expected = {"tp4-ring": ("18624", "18432"), "tp4-switched": ("16576", "16384"),
+                    "tp5-switched": ("32960", "32768"), "tp6-switched": ("24768", "24576"),
+                    "tp7-switched": ("32960", "32768"), "tp8-switched": ("32960", "32768"),
+                    "tp3-triangle": ("15456", "15360"), "tp3-switched": ("15456", "15360"),
+                    "tp3-triangle-4k": ("4144", "4096"),
+                    "tp2-direct": ("16448", "16384"), "tp2-switched": ("16448", "16384"),
+                    "tp1": ("4128", "4096"),
+                    "pp2-tp2-ring": ("16576", "16384"), "pp2-tp2-switched": ("16576", "16384"),
+                    "pp2-tp3-switched": ("24768", "24576"), "pp2-tp4-switched": ("32960", "32768")}
         self.assertEqual(set(self.recipe["shapes"]), set(expected))
         for name, budget in expected.items():
             values = recipe.values(self.recipe, recipe.shape_entry(self.recipe, name))
@@ -685,22 +687,26 @@ class RecipeTest(unittest.TestCase):
             "NCCL_RMA_DISABLE": "1",
             "NCCL_RUNTIME_CONNECT": "1",
             "SPARKNET_ROCE_ALLGATHER_MAX_BYTES": "4194304",
-            "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES": "4194304",
+            "SPARKNET_ROCE_MAX_COLLECTIVE_BYTES": "16777216",
         }
-        for base_switched in ("tp3-switched", "tp4-switched"):
-            self.assertEqual(
-                self.recipe["shapes"][base_switched].get("environment"),
-                switched_base_env,
-                base_switched,
-            )
+        self.assertEqual(
+            self.recipe["shapes"]["tp3-switched"].get("environment"),
+            switched_base_env,
+            "tp3-switched",
+        )
+        self.assertEqual(
+            self.recipe["shapes"]["tp4-switched"].get("environment"),
+            {**switched_base_env, "SPARKNET_ROCE_DIRECT_MESH_MB": "416"},
+            "tp4-switched",
+        )
         self.assertEqual(
             self.recipe["shapes"]["tp2-switched"].get("environment"),
             switched_base_env,
             "tp2-switched",
         )
         self.assertEqual(
-            self.recipe["shapes"]["tp2-switched"]["expert_offload"]["global_slots"],
-            9600,
+            recipe.shape_entry(self.recipe, "tp2-switched")["expert_offload"]["global_slots"],
+            10240,
         )
         switched_shapes = (
             "tp2-switched",
@@ -730,24 +736,31 @@ class RecipeTest(unittest.TestCase):
                 else:
                     self.assertNotIn(key, env, (name, key))
         tp4_env = resolved_envs["tp4-switched"]
-        for name in ("tp5-switched", "tp6-switched", "tp7-switched"):
-            self.assertEqual(resolved_envs[name], tp4_env, name)
-        self.assertEqual(
-            resolved_envs["tp8-switched"],
-            {
-                **tp4_env,
-                "SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES": "1048576",
-            },
-            "tp8-switched",
-        )
+        expected_mesh = {
+            "tp5-switched": "640",
+            "tp6-switched": "608",
+            "tp7-switched": "704",
+            "tp8-switched": "800",
+        }
+        for name, mesh_mb in expected_mesh.items():
+            self.assertEqual(
+                resolved_envs[name],
+                {**tp4_env, "SPARKNET_ROCE_DIRECT_MESH_MB": mesh_mb},
+                name,
+            )
         self.assertEqual(resolved_envs["tp3-switched"], tp4_env)
         tp2_resolved = recipe.resolve(self.recipe, "tp2-switched")
         tp2_additional = json.loads(
             tp2_resolved["serve_args"][tp2_resolved["serve_args"].index("--additional-config") + 1]
         )
-        self.assertAlmostEqual(tp2_additional["dead_rows_tau"], 0.30)
+        self.assertAlmostEqual(tp2_additional["dead_rows_tau"], 0.25)
         self.assertEqual(resolved_envs["tp2-switched"]["VLLM_USE_BREAKABLE_CUDAGRAPH"], "1")
-        tp2_diff = {"SPARK_DS41F_DSPARK_DEAD_ROWS_TAU", "VLLM_USE_BREAKABLE_CUDAGRAPH"}
+        tp2_diff = {
+            "SPARK_DS41F_DSPARK_DEAD_ROWS_TAU",
+            "VLLM_USE_BREAKABLE_CUDAGRAPH",
+            "SPARKNET_ROCE_ALLREDUCE_DISPATCH_MAX_BYTES",
+            "SPARKNET_ROCE_DIRECT_MESH_MB",
+        }
         self.assertEqual(
             {k: v for k, v in resolved_envs["tp2-switched"].items()
              if not k.startswith("VLLM_DS41_EXPERT_") and k not in tp2_diff},
@@ -1068,6 +1081,41 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
         )
         self.assertNotIn("--additional-config", stripped_all["serve_args"])
 
+    def test_sink_secondary_gate_renders_and_clears(self):
+        base = recipe.resolve(load(self.CANDIDATE_82), "tp4-ring")
+        with_secondary = recipe.overlay(
+            {
+                "extends": {},
+                "set": {
+                    "sink": {
+                        "enabled": True,
+                        "threshold": 70000.0,
+                        "low_threshold": 40000.0,
+                        "bos_cos_threshold": 0.7,
+                    }
+                },
+            },
+            base,
+        )
+        self.assertEqual(
+            self._additional(with_secondary)["sink"],
+            {
+                "enabled": True,
+                "threshold": 70000.0,
+                "low_threshold": 40000.0,
+                "bos_cos_threshold": 0.7,
+            },
+        )
+        cleared = recipe.overlay(
+            {
+                "extends": {},
+                "unset": ["sink.low_threshold", "sink.bos_cos_threshold"],
+            },
+            with_secondary,
+        )
+        self.assertNotIn("low_threshold", self._additional(cleared)["sink"])
+        self.assertNotIn("bos_cos_threshold", self._additional(cleared)["sink"])
+
     def test_typed_feature_validation_and_legacy_env_conflicts(self):
         base = recipe.resolve(load(self.CANDIDATE_82), "tp4-ring")
         invalid_overlays = (
@@ -1111,6 +1159,13 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
             {"sink": {"max_retries": -1}},
             {"sink": {"max_retries": False}},
             {"sink": {"enabled": False, "rejection": True}},
+            {"sink": {"low_threshold": 0, "bos_cos_threshold": 0.7}},
+            {"sink": {"low_threshold": 40000}},
+            {"sink": {"bos_cos_threshold": 0.7}},
+            {"sink": {"low_threshold": 40000, "bos_cos_threshold": 0.0}},
+            {"sink": {"low_threshold": 40000, "bos_cos_threshold": 1.1}},
+            {"sink": {"threshold": 70000, "low_threshold": 70000, "bos_cos_threshold": 0.7}},
+            {"sink": {"threshold": 70000, "low_threshold": 80000, "bos_cos_threshold": 0.7}},
             {"host": {"display_carveout_weights": "0"}},
             {"host": {"roce_aux_efficiency_cores": 1}},
             {"speculative": {"dead_rows_tau": -0.1}},
@@ -1172,6 +1227,8 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
             "rejection": True,
             "column": 4,
             "threshold": 0.35,
+            "low_threshold": 0.2,
+            "bos_cos_threshold": 0.75,
             "max_retries": 2,
         }
         with_shape_override["shapes"]["tp1"]["sink"] = None
@@ -1181,7 +1238,15 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
         self.assertEqual(self._additional(tp4_default)["sink"], {"enabled": False})
         self.assertEqual(
             self._additional(tp3_overridden)["sink"],
-            {"enabled": True, "rejection": True, "column": 4, "threshold": 0.35, "max_retries": 2},
+            {
+                "enabled": True,
+                "rejection": True,
+                "column": 4,
+                "threshold": 0.35,
+                "low_threshold": 0.2,
+                "bos_cos_threshold": 0.75,
+                "max_retries": 2,
+            },
         )
         self.assertNotIn("sink", self._additional(tp1_unset))
 
@@ -1214,6 +1279,636 @@ class TypedFeaturesRecipeTest(unittest.TestCase):
             SystemExit, "typed feature config conflicts with legacy environment variables: VLLM_SINK_REJECTION"
         ):
             recipe.resolve(bad_recipe, "tp4-ring")
+
+
+class OverlayValidationAndDraftsTest(unittest.TestCase):
+    def test_overlay_set_drafts_updates_speculative_and_capture_ladder(self):
+        base = recipe.resolve(load("config/cluster.json"), "tp4-switched")
+        arm = recipe.overlay({"extends": {}, "set": {"drafts": 7}}, base)
+        self.assertNotIn("drafts", arm)
+        args = arm["serve_args"]
+        spec = json.loads(args[args.index("--speculative-config") + 1])
+        comp = json.loads(args[args.index("--compilation-config") + 1])
+        streams = int(args[args.index("--max-num-seqs") + 1])
+        batched = int(args[args.index("--max-num-batched-tokens") + 1])
+        expected_rows = streams * (1 + 7)
+        self.assertEqual(spec["num_speculative_tokens"], 7)
+        self.assertEqual(int(args[args.index("--max-cudagraph-capture-size") + 1]), expected_rows)
+        self.assertEqual(comp["cudagraph_capture_sizes"], recipe.capture_sizes(expected_rows))
+        self.assertEqual(int(args[args.index("--long-prefill-token-threshold") + 1]), batched - expected_rows)
+        self.assertEqual(recipe.capture_problems(arm), ([], []))
+
+    def test_overlay_set_drafts_zero_strips_speculative_and_shrinks_capture(self):
+        base = recipe.resolve(load("config/cluster.json"), "tp4-switched")
+        arm = recipe.overlay({"extends": {}, "set": {"drafts": 0}}, base)
+        args = arm["serve_args"]
+        streams = int(args[args.index("--max-num-seqs") + 1])
+        self.assertNotIn("--speculative-config", args)
+        self.assertEqual(int(args[args.index("--max-cudagraph-capture-size") + 1]), streams)
+        self.assertEqual(recipe.capture_problems(arm), ([], []))
+
+    def test_overlay_set_drafts_respects_explicit_serve_options_and_rejects_conflicts(self):
+        base = recipe.resolve(load("config/cluster.json"), "tp4-switched")
+        arm = recipe.overlay(
+            {
+                "extends": {},
+                "set": {"drafts": 7},
+                "serve_options": {"--long-prefill-token-threshold": "4096"},
+            },
+            base,
+        )
+        args = arm["serve_args"]
+        self.assertEqual(args[args.index("--long-prefill-token-threshold") + 1], "4096")
+        for bad_set in (
+            {"drafts": -1},
+            {"drafts": True},
+            {"drafts": "7"},
+            {"drafts": 7, "speculative": False},
+            {"drafts": 7, "speculative": {"num_speculative_tokens": 5}},
+        ):
+            with self.assertRaises(SystemExit, msg=f"expected refusal for {bad_set!r}"):
+                recipe.overlay({"extends": {}, "set": bad_set}, base)
+
+    def test_overlay_set_sizing_renders_flags_and_rejects_unknown_keys(self):
+        base = recipe.resolve(load("config/cluster.json"), "tp4-switched")
+        arm = recipe.overlay(
+            {"extends": {}, "set": {"sizing": {"max_num_seqs": 8, "max_num_batched_tokens": 12288}}},
+            base,
+        )
+        self.assertNotIn("sizing", arm)
+        args = arm["serve_args"]
+        drafts = json.loads(args[args.index("--speculative-config") + 1])["num_speculative_tokens"]
+        expected_rows = 8 * (1 + drafts)
+        self.assertEqual(args[args.index("--max-num-seqs") + 1], "8")
+        self.assertEqual(args[args.index("--max-num-batched-tokens") + 1], "12288")
+        self.assertEqual(int(args[args.index("--max-cudagraph-capture-size") + 1]), expected_rows)
+        self.assertEqual(int(args[args.index("--long-prefill-token-threshold") + 1]), 12288 - expected_rows)
+        self.assertEqual(recipe.capture_problems(arm), ([], []))
+        with self.assertRaises(SystemExit):
+            recipe.overlay({"extends": {}, "set": {"sizing": {"bogus_key": 1}}}, base)
+
+    def test_overlay_set_fails_closed_on_unknown_keys(self):
+        base = recipe.resolve(load("config/cluster.json"), "tp4-switched")
+        for bad_key in ("env", "cudagraph_mode", "shapes", "default_shape", "unknown_knob"):
+            with self.assertRaises(SystemExit, msg=f"expected refusal for set.{bad_key}") as ctx:
+                recipe.overlay({"extends": {}, "set": {bad_key: {}}}, base)
+            if bad_key == "env":
+                self.assertIn("environment", str(ctx.exception))
+
+    def test_tilelang_prefill_r10_arms_render_dynamic_seven_drafts(self):
+        spark = load_spark()
+        for rel, expected_drafts in (
+            ("experiments/2026-12-18-tilelang-prefill/tp4-switched.json", 5),
+            ("experiments/2026-12-18-tilelang-prefill/tp4.json", 5),
+            ("experiments/2026-12-18-tilelang-prefill/tp4-d7.json", 7),
+        ):
+            arm = spark.read_cluster(rel)
+            args = arm["serve_args"]
+            spec = json.loads(args[args.index("--speculative-config") + 1])
+            self.assertEqual(spec["num_speculative_tokens"], expected_drafts)
+            self.assertNotIn("drafts", arm)
+            self.assertEqual(recipe.capture_problems(arm), ([], []))
+
+    def test_kv_offload_renders_transfer_config_and_fails_closed(self):
+        promoted = recipe.resolve(load("config/cluster.json"), "tp4-ring")
+        self.assertIn("--kv-transfer-config", promoted["serve_args"])
+        base = recipe.overlay({"extends": {}, "set": {"kv_offload": False}}, promoted)
+        self.assertNotIn("--kv-transfer-config", base["serve_args"])
+
+        # Enable via overlay with defaults.
+        arm = recipe.overlay(
+            {"extends": {}, "set": {"kv_offload": {"enabled": True, "backend": "spark_nvme"}}},
+            base,
+        )
+        args = arm["serve_args"]
+        self.assertIn("--kv-transfer-config", args)
+        kv_cfg = json.loads(args[args.index("--kv-transfer-config") + 1])
+        self.assertEqual(kv_cfg["kv_connector"], "SparkNVMeKVConnector")
+        self.assertEqual(kv_cfg["kv_connector_module_path"], "spark_ds41.kv_offload.connector")
+        self.assertEqual(kv_cfg["kv_role"], "kv_both")
+        self.assertEqual(kv_cfg["kv_load_failure_policy"], "recompute")
+        self.assertEqual(
+            kv_cfg["kv_connector_extra_config"],
+            {
+                "min_offload_tokens": 4096,
+                "nvme_capacity_gb": 64,
+                "nvme_ring_dir": "/cache/ds41_kv_nvme",
+                "spec_module_path": "spark_ds41.kv_offload.spec",
+                "spec_name": "SparkNVMeOffloadingSpec",
+            },
+        )
+
+        # Override capacity / QD / eviction / expert-IO deferral via chained overlay.
+        arm2 = recipe.overlay(
+            {
+                "extends": {},
+                "set": {
+                    "kv_offload": {
+                        "capacity_gb": 32,
+                        "write_qd": 2,
+                        "read_qd": 32,
+                        "eviction_policy": "leaf_first",
+                        "defer_stores_during_expert_io": True,
+                    }
+                },
+            },
+            arm,
+        )
+        kv_cfg2 = json.loads(arm2["serve_args"][arm2["serve_args"].index("--kv-transfer-config") + 1])
+        self.assertEqual(kv_cfg2["kv_connector_extra_config"]["nvme_capacity_gb"], 32)
+        self.assertEqual(kv_cfg2["kv_connector_extra_config"]["nvme_write_qd"], 2)
+        self.assertEqual(kv_cfg2["kv_connector_extra_config"]["nvme_read_qd"], 32)
+        self.assertEqual(kv_cfg2["kv_connector_extra_config"]["nvme_eviction_policy"], "leaf_first")
+        self.assertIs(kv_cfg2["kv_connector_extra_config"]["nvme_defer_stores_during_expert_io"], True)
+
+        # Disabling via false / null / enabled=false removes --kv-transfer-config cleanly.
+        for disable in (False, None, {"enabled": False}):
+            off = recipe.overlay({"extends": {}, "set": {"kv_offload": disable}}, arm)
+            self.assertNotIn("--kv-transfer-config", off["serve_args"])
+
+        # Fail-closed on unsupported keys or bad values.
+        for bad in (
+            {"backend": "cpu"},
+            {"capacity_gb": 0},
+            {"min_offload_tokens": -1},
+            {"failure_policy": "ignore"},
+            {"eviction_policy": "fifo"},
+            {"defer_stores_during_expert_io": "true"},
+            {"bogus": 1},
+            True,
+        ):
+            with self.assertRaises(SystemExit, msg=f"expected refusal for kv_offload={bad!r}"):
+                recipe.overlay({"extends": {}, "set": {"kv_offload": bad}}, base)
+
+
+class LiteRecipeTest(unittest.TestCase):
+    """``lite`` renders the co-served fast model selector and typed --additional-config."""
+
+    GLP_CANDIDATE = "experiments/2026-10-28-glp-dual-serving/cluster.json"
+    LITE_NAME = "deepseek-v4.1-flash-lite"
+    STEERED_NAME = "deepseek-v4.1-flash-weightless"
+
+    def _served_names(self, cluster: dict) -> list[str]:
+        args = cluster["serve_args"]
+        start = args.index("--served-model-name") + 1
+        end = start
+        while end < len(args) and not args[end].startswith("--"):
+            end += 1
+        return args[start:end]
+
+    def _additional(self, cluster: dict) -> dict:
+        if "--additional-config" not in cluster["serve_args"]:
+            return {}
+        return json.loads(argument(cluster, "--additional-config"))
+
+    def test_lite_true_and_typed_overlay_render_beside_stock_and_glp(self):
+        base = recipe.resolve(load(self.GLP_CANDIDATE), "tp4-ring")
+        self.assertEqual(self._served_names(base), ["deepseek-v4.1-flash", self.STEERED_NAME])
+        self.assertNotIn("lite", self._additional(base))
+
+        enabled = recipe.overlay({"extends": {}, "set": {"lite": True}}, base)
+        self.assertEqual(
+            self._served_names(enabled),
+            ["deepseek-v4.1-flash", self.STEERED_NAME, self.LITE_NAME],
+        )
+        self.assertEqual(
+            self._additional(enabled)["lite"],
+            {
+                "enabled": True,
+                "served_model_name": self.LITE_NAME,
+                "reasoning_effort": "low",
+                "thinking_token_budget": 512,
+                "generation_defaults": {"temperature": 0.0},
+                "moe": True,
+                "relax_acceptance": True,
+                "dead_rows_tau": True,
+                "gcouple_scale": True,
+            },
+        )
+
+        # Speculative drafter quantization is configurable and stripped from --speculative-config.
+        dq_off = recipe.overlay(
+            {"extends": {}, "set": {"speculative": {"draft_quantization": False}}},
+            enabled,
+        )
+        self.assertIs(self._additional(dq_off)["draft_quantization"], False)
+        self.assertNotIn(
+            "draft_quantization",
+            json.loads(argument(dq_off, "--speculative-config")),
+        )
+        dq_obj = recipe.overlay(
+            {
+                "extends": {},
+                "set": {
+                    "speculative": {
+                        "draft_quantization": {
+                            "enabled": True,
+                            "lm_head": "mxfp4",
+                            "markov_head": "mxfp8",
+                        }
+                    }
+                },
+            },
+            dq_off,
+        )
+        self.assertIs(self._additional(dq_obj)["draft_quantization"], True)
+
+        # Stripping optional GLP keeps stock + lite intact without touching lite config.
+        no_glp = recipe.without_glp(enabled)
+        self.assertEqual(self._served_names(no_glp), ["deepseek-v4.1-flash", self.LITE_NAME])
+        self.assertEqual(self._additional(no_glp)["lite"], self._additional(enabled)["lite"])
+
+        # Customizing fields and clearing optional budget/tau preserves remaining defaults.
+        tuned = recipe.overlay(
+            {
+                "extends": {},
+                "set": {
+                    "lite": {
+                        "served_model_name": "ds41-fast",
+                        "reasoning_effort": "none",
+                        "thinking_token_budget": None,
+                        "speculative": {
+                            "relax_top_k": 2,
+                            "dead_rows_tau": None,
+                            "gcouple_scale": None,
+                        },
+                        "moe": {"anchor_top_k": 5, "draft_top_k": 4},
+                    }
+                },
+            },
+            enabled,
+        )
+        self.assertEqual(
+            self._served_names(tuned),
+            ["deepseek-v4.1-flash", self.STEERED_NAME, "ds41-fast"],
+        )
+        tuned_lite = self._additional(tuned)["lite"]
+        self.assertEqual(tuned_lite["served_model_name"], "ds41-fast")
+        self.assertEqual(tuned_lite["reasoning_effort"], "none")
+        self.assertNotIn("thinking_token_budget", tuned_lite)
+        self.assertEqual(tuned_lite["speculative"]["relax_top_k"], 2)
+        self.assertNotIn("dead_rows_tau", tuned_lite["speculative"])
+        self.assertNotIn("gcouple_scale", tuned_lite["speculative"])
+        self.assertEqual(tuned_lite["moe"]["anchor_top_k"], 5)
+        self.assertEqual(tuned_lite["moe"]["draft_top_k"], 4)
+
+        # Disabling via false, null, enabled=false, unset, or without_lite removes all served/runtime traces.
+        for disabled, drops_key in (
+            (recipe.overlay({"extends": {}, "set": {"lite": False}}, tuned), False),
+            (recipe.overlay({"extends": {}, "set": {"lite": None}}, tuned), False),
+            (recipe.overlay({"extends": {}, "set": {"lite": {"enabled": False}}}, tuned), False),
+            (recipe.overlay({"extends": {}, "unset": ["lite"]}, tuned), True),
+            (recipe.without_lite(tuned), True),
+        ):
+            if drops_key:
+                self.assertNotIn("lite", disabled)
+            self.assertEqual(self._served_names(disabled), ["deepseek-v4.1-flash", self.STEERED_NAME])
+            self.assertNotIn("lite", self._additional(disabled))
+
+    def test_lite_resolves_per_shape_and_rejects_invalid_configs_and_legacy_env(self):
+        raw = json.loads(json.dumps(load("config/cluster.json")))
+        raw["glp"] = load(self.GLP_CANDIDATE)["glp"]
+        raw["lite"] = True
+        raw["shapes"]["tp3-triangle"]["lite"] = {
+            "reasoning_effort": "none",
+            "thinking_token_budget": 256,
+            "moe": {"anchor_top_k": 5, "draft_top_k": 3},
+        }
+        raw["shapes"]["tp1"]["lite"] = False
+
+        tp4 = recipe.resolve(raw, "tp4-ring")
+        tp3 = recipe.resolve(raw, "tp3-triangle")
+        tp1 = recipe.resolve(raw, "tp1")
+
+        self.assertIn(self.LITE_NAME, self._served_names(tp4))
+        self.assertEqual(self._additional(tp4)["lite"]["reasoning_effort"], "low")
+        self.assertEqual(self._additional(tp3)["lite"]["reasoning_effort"], "none")
+        self.assertEqual(self._additional(tp3)["lite"]["thinking_token_budget"], 256)
+        self.assertEqual(self._additional(tp3)["lite"]["moe"]["anchor_top_k"], 5)
+        self.assertNotIn(self.LITE_NAME, self._served_names(tp1))
+        self.assertNotIn("lite", self._additional(tp1))
+
+        invalid_sets = (
+            {"lite": "fast"},
+            {"lite": 1},
+            {"lite": {"unknown": 1}},
+            {"lite": {"enabled": 1}},
+            {"lite": {"served_model_name": ""}},
+            {"lite": {"served_model_name": "--bad"}},
+            {"lite": {"served_model_name": "deepseek-v4.1-flash"}},
+            {"lite": {"served_model_name": self.STEERED_NAME}},
+            {"lite": {"reasoning_effort": "extreme"}},
+            {"lite": {"thinking_token_budget": 8}},
+            {"lite": {"thinking_token_budget": True}},
+            {"lite": {"generation_defaults": {"temperature": -0.1}}},
+            {"lite": {"generation_defaults": {"top_p": 0.0}}},
+            {"lite": {"generation_defaults": {"top_k": -2}}},
+            {"lite": {"generation_defaults": {"unknown": 1}}},
+            {"lite": {"speculative": {"relax_top_k": 1}}},
+            {"lite": {"speculative": {"relax_top_k": 17}}},
+            {"lite": {"speculative": {"relax_max_gap": -0.1}}},
+            {"lite": {"speculative": {"relax_max_gap": 0.2, "think_relax_max_gap": 0.5}}},
+            {"lite": {"speculative": {"anti_repeat_window": 4096}}},
+            {"lite": {"speculative": {"dead_rows_tau": -0.1}}},
+            {"lite": {"speculative": {"gcouple_scale": -0.1}}},
+            {"lite": {"speculative": {"gcouple_scale": 2.5}}},
+            {"lite": {"speculative": {"cert_sampled": True}}},
+            {"lite": {"speculative": {"cert_max_rows": 16}}},
+            {"lite": {"speculative": {"unknown": 1}}},
+            {"lite": {"speculative": False, "relax_acceptance": True}},
+            {"lite": {"relax_acceptance": False, "speculative": {"relax_acceptance": True}}},
+            {"speculative": {"draft_quantization": "bad"}},
+            {"speculative": {"draft_quantization": {"lm_head": "fp8"}}},
+            {"speculative": {"draft_quantization": {"markov_head": "fp4"}}},
+            {"speculative": {"draft_quantization": {"unknown": 1}}},
+            {"lite": {"moe": {"anchor_top_k": 0}}},
+            {"lite": {"moe": {"anchor_top_k": 7}}},
+            {"lite": {"moe": {"anchor_top_k": 3, "draft_top_k": 4}}},
+            {"lite": {"moe": {"min_top_k": 4, "draft_top_k": 3, "anchor_top_k": 4}}},
+            {"lite": {"moe": {"min_weight_share": 0.8}}},
+            {"lite": {"moe": {"preserve_first_layers": 21, "preserve_last_layers": 20}}},
+            {"lite": {"moe": {"unknown": 1}}},
+            {"environment": {"VLLM_DS41_LITE": "1"}},
+            {"environment": {"VLLM_DS41_LITE_MODEL": "fast"}},
+            {"environment": {"SPARK_DS41F_LITE": "1"}},
+            {"environment": {"SPARK_DS41F_LITE_MODEL": "fast"}},
+            {"environment": {"SPARK_DS41F_GCOUPLE": "0.8"}},
+            {"environment": {"SPARK_DS41F_CERT_SAMPLED": "1"}},
+            {"environment": {"SPARK_DS41F_CERT_MAX_ROWS": "16"}},
+        )
+        for bad_set in invalid_sets:
+            with self.subTest(bad_set=bad_set), self.assertRaises(SystemExit):
+                recipe.overlay({"extends": {}, "set": bad_set}, tp4)
+
+        # Site settings must not accept model-selector blocks.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config").mkdir()
+            (root / recipe.SITE_FILE).write_text(
+                json.dumps({"shape": "tp4-ring", "set": {"lite": True}})
+            )
+            with self.assertRaises(SystemExit):
+                recipe.site_settings(root)
+
+    def test_doctor_validates_lite_consistency_and_candidate_profiles(self):
+        spark = load_spark()
+        for rel in (
+            "experiments/2026-12-20-lite-model-selector/tp4.json",
+            "experiments/2026-12-20-lite-model-selector/tp4-switched.json",
+            "experiments/2026-12-20-lite-model-selector/tp3-triangle.json",
+            "experiments/2026-12-20-lite-model-selector/tp3.json",
+            "experiments/2026-12-20-lite-model-selector/tp1.json",
+        ):
+            with self.subTest(profile=rel):
+                cluster = spark.read_cluster(rel)
+                self.assertIn(self.LITE_NAME, self._served_names(cluster))
+                self.assertEqual(spark.lite_problems(cluster), [])
+
+        tampered = json.loads(
+            json.dumps(spark.read_cluster("experiments/2026-12-20-lite-model-selector/tp4.json"))
+        )
+        tampered["serve_args"].remove(self.LITE_NAME)
+        self.assertTrue(any("served_model_name" in p for p in spark.lite_problems(tampered)))
+
+
+class UltraAndLoRARecipeTest(unittest.TestCase):
+    REV = "51d564197d509291d07c404eba56d9143664ee7b"
+    SHA = "7ba2fd567fc7762c1901c3928c497668542931a15713c1f4b2b6ed0a77693b1a1"[:64]
+    TINYERC2_SHA = "7ba2fd567fc7762c1901c3928c497668542931a5713c1f4b2b6ed0a77693b1a1"
+    GLP_BLOCK = {
+        "served_model_name": "deepseek-v4.1-flash-weightless",
+        "repo": "example-org/ds41-glp",
+        "revision": "a" * 40,
+        "file": "vector.gguf",
+        "sha256": "c" * 64,
+    }
+
+    @staticmethod
+    def _served_names(cluster: dict) -> list[str]:
+        args = cluster["serve_args"]
+        start = args.index("--served-model-name") + 1
+        end = start
+        while end < len(args) and not args[end].startswith("--"):
+            end += 1
+        return args[start:end]
+
+    def test_ultra_preset_in_recipe_shape_and_overlay(self):
+        base_recipe = load("config/cluster.json")
+        self.assertIs(base_recipe["ultra"], True)
+        base_recipe.pop("glp", None)
+        base_recipe.pop("lite", None)
+        resolved = recipe.resolve(base_recipe, "tp4-ring")
+        self.assertNotIn("ultra", resolved)
+        self.assertEqual(resolved["lora"], recipe.DEFAULT_ULTRA_LORA)
+        self.assertEqual(resolved["lora"]["repo"], "JordiHugging/DeepSeek-V4.1-Flash-1214-TinyERC2")
+        self.assertEqual(resolved["lora"]["revision"], self.REV)
+        self.assertEqual(resolved["lora"]["sha256"], self.TINYERC2_SHA)
+        self.assertEqual(
+            self._served_names(resolved),
+            ["deepseek-v4.1-flash", "deepseek-v4.1-flash-ultra"],
+        )
+        self.assertEqual(
+            resolved["environment"][recipe.LORA_DIR],
+            f"/lora/models--JordiHugging--DeepSeek-V4.1-Flash-1214-TinyERC2/snapshots/{self.REV}",
+        )
+        self.assertEqual(resolved["environment"][recipe.LORA_MODEL], "deepseek-v4.1-flash-ultra")
+        self.assertNotIn(recipe.LORA_GEN_DEFAULTS, resolved["environment"])
+        self.assertIn(
+            [
+                "{home}/.cache/huggingface/hub",
+                "/lora",
+                "ro",
+            ],
+            resolved["container"]["mounts"],
+        )
+
+        # Per-shape override can disable or customize ultra.
+        per_shape = load("config/cluster.json")
+        per_shape.pop("glp", None)
+        per_shape.pop("lite", None)
+        per_shape["ultra"] = True
+        per_shape["shapes"]["tp1"]["ultra"] = False
+        per_shape["shapes"]["tp3-triangle"]["ultra"] = {
+            "generation_defaults": {"temperature": 0.7, "top_p": 0.95}
+        }
+        tp1 = recipe.resolve(per_shape, "tp1")
+        self.assertNotIn("lora", tp1)
+        self.assertEqual(self._served_names(tp1), ["deepseek-v4.1-flash"])
+        tp3 = recipe.resolve(per_shape, "tp3-triangle")
+        self.assertEqual(
+            json.loads(tp3["environment"][recipe.LORA_GEN_DEFAULTS]),
+            {"temperature": 0.7, "top_p": 0.95},
+        )
+
+        # Overlay preset customization: local path drops default repo/revision/sha256,
+        # and new repo/revision drops TinyERC2's sha256 unless explicitly pinned.
+        local_ultra = recipe.overlay(
+            {"extends": {}, "set": {"ultra": {"path": "{home}/adapters/custom"}}},
+            tp1,
+        )
+        self.assertEqual(
+            local_ultra["lora"],
+            {"served_model_name": "deepseek-v4.1-flash-ultra", "path": "{home}/adapters/custom"},
+        )
+        other_rev = "b" * 40
+        other_hf = recipe.overlay(
+            {"extends": {}, "set": {"ultra": {"revision": other_rev}}},
+            tp1,
+        )
+        self.assertEqual(other_hf["lora"]["revision"], other_rev)
+        self.assertNotIn("sha256", other_hf["lora"])
+
+        # Disabling via ultra: false, ultra: null, ultra.enabled: false, or unset: ["ultra"].
+        for disabler in (
+            {"extends": {}, "set": {"ultra": False}},
+            {"extends": {}, "set": {"ultra": None}},
+            {"extends": {}, "set": {"ultra": {"enabled": False}}},
+            {"extends": {}, "unset": ["ultra"]},
+        ):
+            with self.subTest(disabler=disabler):
+                cleared = recipe.overlay(disabler, resolved)
+                self.assertNotIn("lora", cleared)
+                self.assertEqual(self._served_names(cleared), ["deepseek-v4.1-flash"])
+                self.assertNotIn(recipe.LORA_DIR, cleared["environment"])
+                self.assertNotIn(recipe.LORA_MODEL, cleared["environment"])
+                self.assertNotIn("/lora", [m[1] for m in cleared["container"]["mounts"]])
+
+    def test_four_endpoint_isolation_and_independent_stripping(self):
+        rec = load("config/cluster.json")
+        rec["glp"] = self.GLP_BLOCK
+        rec["lite"] = True
+        rec["ultra"] = True
+        four = recipe.resolve(rec, "tp4-ring")
+        expected_four = [
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-weightless",
+            "deepseek-v4.1-flash-lite",
+            "deepseek-v4.1-flash-ultra",
+        ]
+        self.assertEqual(self._served_names(four), expected_four)
+
+        # Replacing container.mounts in a child overlay preserves model, /glp/vector.gguf, and /lora mounts
+        # and keeps canonical --served-model-name ordering.
+        remounted = recipe.overlay(
+            {"extends": {}, "set": {"container": {"mounts": [["{checkout}/cache", "/cache", "rw"]]}}},
+            four,
+        )
+        self.assertEqual(self._served_names(remounted), expected_four)
+        mount_targets = [m[1] for m in remounted["container"]["mounts"]]
+        self.assertIn(recipe.GLP_TARGET, mount_targets)
+        self.assertIn(recipe.LORA_TARGET, mount_targets)
+
+        no_glp = recipe.without_glp(four)
+        self.assertEqual(
+            self._served_names(no_glp),
+            ["deepseek-v4.1-flash", "deepseek-v4.1-flash-lite", "deepseek-v4.1-flash-ultra"],
+        )
+        no_lite = recipe.without_lite(four)
+        self.assertEqual(
+            self._served_names(no_lite),
+            ["deepseek-v4.1-flash", "deepseek-v4.1-flash-weightless", "deepseek-v4.1-flash-ultra"],
+        )
+        no_lora = recipe.without_lora(four)
+        self.assertEqual(
+            self._served_names(no_lora),
+            ["deepseek-v4.1-flash", "deepseek-v4.1-flash-weightless", "deepseek-v4.1-flash-lite"],
+        )
+
+    def test_ultra_rejects_conflicts_collisions_handwritten_env_and_bad_fields(self):
+        rec = load("config/cluster.json")
+        rec["glp"] = self.GLP_BLOCK
+        rec["lite"] = True
+        rec.pop("ultra", None)
+        base = recipe.resolve(rec, "tp4-ring")
+
+        # Cannot set both ultra and lora in the same block.
+        both = load("config/cluster.json")
+        both["ultra"] = True
+        both["lora"] = {"served_model_name": "x", "path": "/a"}
+        with self.assertRaisesRegex(SystemExit, "both ultra and lora"):
+            recipe.resolve(both, "tp4-ring")
+        with self.assertRaisesRegex(SystemExit, "both ultra and lora"):
+            recipe.overlay(
+                {"extends": {}, "set": {"ultra": True, "lora": {"served_model_name": "x", "path": "/a"}}},
+                base,
+            )
+
+        # Handwritten LoRA env vars or /lora mount rejected.
+        for key in (recipe.LORA_DIR, recipe.LORA_MODEL, recipe.LORA_GEN_DEFAULTS):
+            with self.subTest(env=key), self.assertRaisesRegex(SystemExit, "does not set them itself"):
+                recipe.overlay({"extends": {}, "set": {"environment": {key: "/lora"}}}, base)
+        with self.assertRaisesRegex(SystemExit, "does not set them itself"):
+            recipe.overlay(
+                {"extends": {}, "set": {"container": {"mounts": [["/host/a", "/lora", "ro"]]}}},
+                base,
+            )
+
+        # Collisions with stock, glp, or lite names rejected.
+        for colliding in (
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-weightless",
+            "deepseek-v4.1-flash-lite",
+        ):
+            with self.subTest(colliding=colliding), self.assertRaisesRegex(SystemExit, "collides"):
+                recipe.overlay(
+                    {"extends": {}, "set": {"ultra": {"served_model_name": colliding}}},
+                    base,
+                )
+
+        bad_sets = (
+            {"ultra": "yes"},
+            {"ultra": {"enabled": "true"}},
+            {"ultra": {"unknown_key": 1}},
+            {"lora": {"served_model_name": "", "path": "/a"}},
+            {"lora": {"served_model_name": "--bad", "path": "/a"}},
+            {"lora": {"served_model_name": "has space", "path": "/a"}},
+            {"lora": {"served_model_name": "a"}},
+            {"lora": {"served_model_name": "a", "path": "/a", "repo": "o/r", "revision": self.REV}},
+            {"lora": {"served_model_name": "a", "repo": "no-slash", "revision": self.REV}},
+            {"lora": {"served_model_name": "a", "repo": "o/r", "revision": "short"}},
+            {"lora": {"served_model_name": "a", "path": "/a", "sha256": "short"}},
+            {"lora": {"served_model_name": "a", "path": "/a", "sha256": "Z" * 64}},
+            {"lora": {"served_model_name": "a", "path": "/a", "generation_defaults": {"temperature": -0.1}}},
+            {"lora": {"served_model_name": "a", "path": "/a", "generation_defaults": {"top_p": 1.5}}},
+            {"lora": {"served_model_name": "a", "path": "/a", "generation_defaults": {"min_p": -0.1}}},
+            {"lora": {"served_model_name": "a", "path": "/a", "generation_defaults": {"bad_key": 1}}},
+        )
+        for bad_set in bad_sets:
+            with self.subTest(bad_set=bad_set), self.assertRaises(SystemExit):
+                recipe.overlay({"extends": {}, "set": bad_set}, base)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config").mkdir()
+            (root / recipe.SITE_FILE).write_text(
+                json.dumps({"shape": "tp4-ring", "set": {"ultra": True}})
+            )
+            with self.assertRaises(SystemExit):
+                recipe.site_settings(root)
+
+    def test_ultra_candidate_profiles_resolve_and_pass_doctor_checks(self):
+        spark = load_spark()
+        for rel in (
+            "experiments/2026-12-20-ultra-model-selector/tp4.json",
+            "experiments/2026-12-20-ultra-model-selector/tp4-switched.json",
+            "experiments/2026-12-20-ultra-model-selector/tp3-triangle.json",
+            "experiments/2026-12-20-ultra-model-selector/tp3.json",
+            "experiments/2026-12-20-ultra-model-selector/tp2-direct.json",
+            "experiments/2026-12-20-ultra-model-selector/tp1.json",
+        ):
+            with self.subTest(profile=rel):
+                cluster = spark.read_cluster(rel)
+                self.assertEqual(
+                    self._served_names(cluster),
+                    [
+                        "deepseek-v4.1-flash",
+                        "deepseek-v4.1-flash-weightless",
+                        "deepseek-v4.1-flash-lite",
+                        "deepseek-v4.1-flash-ultra",
+                    ],
+                )
+                self.assertEqual(spark.lite_problems(cluster), [])
+                self.assertEqual(spark.lora_problems(cluster), [])
 
 
 if __name__ == "__main__":

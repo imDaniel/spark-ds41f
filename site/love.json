@@ -1,6 +1,60 @@
 {
   "posts": [
     {
+      "url": "https://x.com/tqyy586/status/2135304457936327136",
+      "name": "tqyy",
+      "avatar": "https://pbs.twimg.com/profile_images/2131949004280008704/dOy3IpYX_x96.jpg",
+      "text": "DeepSeek-V4.1-Flash-1214 创作网络小说 AI 味很重，生成常常是模板式的，文字能提供的情绪价值不足\n\n我比较喜欢 Gemini 的文风，想把它往那个方向调整\n\n我看到了 @christopherowen 的spark-ds41f 外挂 lora，又找到了 JordiPosthumus/ExamReflex的仓库改造用于dgx训练\n\ngithub.com/LECYWZA/spark-…",
+      "media": ["https://pbs.twimg.com/tweet_video_thumb/HaIgD6haUAA8SFY?format=jpg&name=small"],
+      "video": true
+    },
+    {
+      "url": "https://x.com/TomBaker_AI/status/2134742104282644860",
+      "name": "Tom Baker - Automate Already",
+      "avatar": "https://pbs.twimg.com/profile_images/2115028484611350528/-hOlDD-g_x96.jpg",
+      "text": "More fun with @christopherowen 's Deepseek 4.1 Flash build on 2 Sparks. I had it build an animation of an object moving through the Milk Way, then the Solar System, finally to Earth. Came out pretty good.",
+      "media": ["https://pbs.twimg.com/amplify_video_thumb/2134741672814596097/img/CDSiNbB7mGlWMirH?format=jpg&name=small"],
+      "video": true
+    },
+    {
+      "url": "https://x.com/ivanfioravanti/status/2134646671560622468",
+      "name": "Ivan Fioravanti",
+      "avatar": "https://pbs.twimg.com/profile_images/2084888225986826240/-XeooHyq_x96.jpg",
+      "text": "Voxel Art Benchmarks are boring?\nNo problem, I've enabled WebVR 😎\n\nNavigate your creations with your Vision Pro, Meta Quest, Meta VR, Steam VR or whatever!\n\nHere on Vision Pro! I'll tweak future prompts to create more immersive worlds.\n\nRepo updated here: github.com/ivanfioravanti…\n\nLook at the voxel hands in VR! 🤣\nHave fun!",
+      "media": ["https://pbs.twimg.com/amplify_video_thumb/2134646489339117568/img/Ij9Mm4I-_50s2yLV?format=jpg&name=small"],
+      "video": true
+    },
+    {
+      "url": "https://x.com/ivanfioravanti/status/2134612275478827360",
+      "name": "Ivan Fioravanti",
+      "avatar": "https://pbs.twimg.com/profile_images/2084888225986826240/-XeooHyq_x96.jpg",
+      "text": "Studio mode is great!\nDeepSeek v4.1 Flash 1214 really shined here!\n\nIt took:\n- 4xDGX Sparks\n- 6M output tokens\n- 14 hours wall time\n\nBut the result is incredible!",
+      "media": ["https://pbs.twimg.com/amplify_video_thumb/2134566756731555840/img/Jy6n_evtI5FJeSfn?format=jpg&name=small"],
+      "video": true
+    },
+    {
+      "url": "https://x.com/ivanfioravanti/status/2134517903324336608",
+      "name": "Ivan Fioravanti",
+      "avatar": "https://pbs.twimg.com/profile_images/2084888225986826240/-XeooHyq_x96.jpg",
+      "text": "Voxel Art Benchmark keeps improving!\nAdded possibility to review and compare past runs!.\n\nLook at these marvels created by DeepSeek V4.1 Flash 1214!\n\nTime to test other models now!\n\nRepo: github.com/ivanfioravanti…",
+      "media": ["https://pbs.twimg.com/amplify_video_thumb/2134425304022011904/img/_EWSkuYCJJiPFSaV?format=jpg&name=small"],
+      "video": true
+    },
+    {
+      "url": "https://x.com/LittleNonsuch/status/2134483674876064067",
+      "name": "Context Bandit",
+      "avatar": "https://pbs.twimg.com/profile_images/1340316150413074434/7AvtUipb_x96.jpg",
+      "text": "DeepSeek v4.1 Flash 1214 on @christopherowen's amazing recipe (& the TinyERC2 adapter) made this Rabbit themed chess set to 3D print in essentially one shot, with the following:\n\n\"Design an easy-to-print chess set that has a medieval rabbit theme.\"\n\nIncredible power at home now!",
+      "media": ["https://pbs.twimg.com/media/HZ8zv4eXwAAjduI?format=jpg&name=small"]
+    },
+    {
+      "url": "https://x.com/TomBaker_AI/status/2134474767528874213",
+      "name": "Tom Baker - Automate Already",
+      "avatar": "https://pbs.twimg.com/profile_images/2115028484611350528/-hOlDD-g_x96.jpg",
+      "text": "My oh my, what is Deepseek 4.1 Flash cooking up now I wonder....stay tuned. @christopherowen have I said thank you enough??",
+      "media": ["https://pbs.twimg.com/media/HZ8teP2WUAAO-SI?format=jpg&name=small"]
+    },
+    {
       "url": "https://x.com/tenhkspark/status/2134036292002546160",
       "name": "ten",
       "avatar": "https://pbs.twimg.com/profile_images/2123267896357089280/DWjTf8x3_x96.jpg",
@@ -119,6 +173,22 @@
       ]
     },
     {
+      "url": "https://x.com/kevintheo/status/2121668168259113077",
+      "name": "Kevin Theo",
+      "avatar": "https://pbs.twimg.com/profile_images/1023324410898522113/KC14QOsC_x96.jpg",
+      "text": "16 agents ran 34 Python tasks on release 1025 and on release 1107 of the vLLM build by @christopherowen. On 1025, 3 attempts hit the output token limit in each of the 3 runs. On 1107 it was 0, 0 and 1 attempt, and none in the run shown in the film.\n\nIn the run shown the longest attempt on 1025 took 126 seconds and set the run time. In that run, 24 of 34 tasks were solved on 1025 and 25 of 34 on 1107. Last weekend the medians of 3 runs per release were 83 seconds on 1107 and 150 seconds on 1025.\n\nSame setup as Wednesday, 4 DGX Sparks with DeepSeek V4.1 Flash from @deepseek_ai, thinking off, greedy decoding, 2 attempts at most.\n\nThe limits are 1 night, 3 runs per release, thinking off and unit tests only. The answers differ between the releases, so this does not say why the times differ.",
+      "media": ["https://pbs.twimg.com/ext_tw_video_thumb/2121667986666786816/pu/img/CBT2sgg8Kxe1D-qO?format=jpg&name=small"],
+      "video": true
+    },
+    {
+      "url": "https://x.com/ivanfioravanti/status/2121642924991558122",
+      "name": "Ivan Fioravanti",
+      "avatar": "https://pbs.twimg.com/profile_images/2084888225986826240/-XeooHyq_x96.jpg",
+      "text": "Round two (Open models here): same prompt, three more models. \"A Christmas tree that decorates itself\"\n\nEach one built everything in code with a single agent in its own Herdr pane.\n\nDeepSeek V4.1 Flash ⏱ 1 hr 44 min 💰 $0 (DGX @christopherowen recipe) …\n\nDS4.1 did a great job but the star on top 🤔",
+      "media": ["https://pbs.twimg.com/amplify_video_thumb/2121642679146545152/img/lZEd5TlaKX-QoYUA?format=jpg&name=small"],
+      "video": true
+    },
+    {
       "url": "https://x.com/degen128/status/2121254208775278864",
       "name": "degen128",
       "avatar": "https://pbs.twimg.com/profile_images/1594991148183044096/6O339-ks_x96.jpg",
@@ -160,6 +230,14 @@
       "avatar": "https://pbs.twimg.com/profile_images/1920516371558854656/u2GBjw-y_x96.jpg",
       "text": "@christopherowen'e configs is king for prefill on 4x DGX sparks. …",
       "media": ["https://pbs.twimg.com/media/HWklCAQbgAA8jRD?format=jpg&name=small"]
+    },
+    {
+      "url": "https://x.com/ivanfioravanti/status/2119091307503079739",
+      "name": "Ivan Fioravanti",
+      "avatar": "https://pbs.twimg.com/profile_images/2084888225986826240/-XeooHyq_x96.jpg",
+      "text": "Here DSv4.1 Flash recipe by @christopherowen in action!\n\nDeepSeek Harness with a basic prompt: \"Use Blender MCP to create animation of a lighthouse in the middle of a storm.\" 🤯\n\nAvg speed: 73 t/s\nTime:  49 mins\nTokens: ~22M - 300K output\nCache Hit: 99%\nContext used: 295K\n\nGive it a try!",
+      "media": ["https://pbs.twimg.com/amplify_video_thumb/2119090845496287232/img/B7YEHE50BxGKYMQ-?format=jpg&name=small"],
+      "video": true
     },
     {
       "url": "https://x.com/zengjiajun_eth/status/2116180828283875516",

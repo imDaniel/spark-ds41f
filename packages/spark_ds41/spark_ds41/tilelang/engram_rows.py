@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """TileLang wait for and gather of a step's Engram rows from mapped host memory.
 
-The Engram disk reader (``engram_rows/_reader.c``) puts each of this rank's lookups'
-E4M3 row and E8M0 scales in mapped host buffers, in lookup order (token-major, 24
-heads), and publishes the step in the control block. Two kernels on the forward's
+The Engram disk reader (``engram_rows/_reader.c``) puts each of this rank's owned
+lookups' E4M3 row and E8M0 scales in mapped host buffers, compacted to this rank's
+owned hash columns (token-major, ``popcount(columns)`` columns per token), and
+publishes the step in the control block. Two kernels on the forward's
 stream:
 - the wait: one thread waits until the rows of the step this stream staged are
   published, bounded by the control block's timeout. A timed-out wait, or a reader
@@ -29,7 +30,7 @@ import tilelang
 import tilelang.language as T
 import torch
 
-from spark_ds41.tilelang import prepare
+from spark_ds41.tilelang import pdl, prepare
 
 HEADS = 24
 ROW = 256
@@ -187,6 +188,7 @@ __device__ __forceinline__ void engram_wait_rows_step(void *control, int total_c
 __device__ __forceinline__ void engram_release_rows_cta(void *control, int total_ctas) {
     unsigned *ctrl = (unsigned *)control;
     if (total_ctas <= 1) {
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
         unsigned staged;
         asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(staged) : "l"(&engram_gpu_sync[ENGRAM_SYNC_STAGED]) : "memory");
         asm volatile("st.release.sys.global.u32 [%0], %1;"
@@ -195,11 +197,12 @@ __device__ __forceinline__ void engram_release_rows_cta(void *control, int total
     }
     unsigned limit = (unsigned)(total_ctas - 1);
     unsigned prev;
-    asm volatile("atom.inc.release.gpu.global.u32 %0, [%1], %2;"
+    asm volatile("atom.inc.acq_rel.gpu.global.u32 %0, [%1], %2;"
                  : "=r"(prev)
                  : "l"(&engram_gpu_sync[ENGRAM_SYNC_RETIRED]), "r"(limit)
                  : "memory");
     if (prev == limit) {
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
         unsigned my_step, staged;
         asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(my_step) : "l"(&engram_gpu_sync[ENGRAM_SYNC_READY]) : "memory");
         asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(staged) : "l"(&engram_gpu_sync[ENGRAM_SYNC_STAGED]) : "memory");
@@ -209,24 +212,30 @@ __device__ __forceinline__ void engram_release_rows_cta(void *control, int total
     }
 }
 
+__device__ __forceinline__ void engram_fence_sys() {
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+}
+
 // One-shot streaming loads (L2::evict_first) for step row IDs and mapped-host
 // E4M3 rows / E8M0 scales: each slot is consumed once by a single thread, so
 // streaming keeps mapped-host reads from evicting resident weights in the 24 MB L2.
+// Marked volatile with memory clobber so nvcc/ptxas cannot hoist mapped-host
+// reads above engram_wait_rows_step / __syncthreads().
 __device__ __forceinline__ long long engram_ld_cs_s64(const void *ptr) {
     long long val;
-    asm("ld.global.cs.s64 %0, [%1];" : "=l"(val) : "l"(ptr));
+    asm volatile("ld.global.cs.s64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
     return val;
 }
 
 __device__ __forceinline__ unsigned int engram_ld_cs_u8(const void *ptr) {
     unsigned int val;
-    asm("ld.global.cs.u8 %0, [%1];" : "=r"(val) : "l"(ptr));
+    asm volatile("ld.global.cs.u8 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
     return val;
 }
 
 __device__ __forceinline__ unsigned int engram_ld_cs_u32(const void *ptr) {
     unsigned int val;
-    asm("ld.global.cs.u32 %0, [%1];" : "=r"(val) : "l"(ptr));
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
     return val;
 }
 """  # noqa: E501 (CUDA source)
@@ -304,12 +313,13 @@ def engram_rows_gather_kernel(
     ):
         with T.Kernel(count, tokens, threads=threads) as (column, t):
             T.import_source(_HEADER)
+            pdl.chain()
             tx = T.get_thread_binding()
             head = first + column * step
             row = T.call_extern(
                 "int64", "engram_ld_cs_s64", T.address_of(ids[t, head])
             )
-            lookup = t * HEADS + head
+            lookup = t * count + column
             owned = (t < num_tokens[0]) & (row >= shard_start) & (row < shard_end)
             if owned:
                 exponent = T.call_extern(
@@ -403,7 +413,8 @@ def engram_rows_step_kernel(
                     dtype="handle",
                 )
             T.sync_threads()
-            lookup = t * HEADS + head
+            T.call_extern("engram_fence_sys", dtype="handle")
+            lookup = t * count + column
             owned = (t < n_tok) & (row >= shard_start) & (row < shard_end)
             if owned:
                 exponent = T.call_extern(
@@ -459,14 +470,16 @@ def row_kernel_calls(
     out_cols: int = 0,
 ) -> list[prepare.TileLangCall]:
     """The kernel calls ``engram_rows_gather`` makes for a reader of ``max_lookups``
-    rows a step (``rows.shape[0]``) and the rank's rows ``[shard_start, shard_end)``
-    of the hash columns in the mask ``columns``."""
+    global lookups a step and the rank's rows ``[shard_start, shard_end)``
+    of the hash columns in the mask ``columns`` (compacted to ``rows.shape[0]``
+    owned rows)."""
     _, _, count = column_span(columns)
+    owned_rows = ((max_lookups - 1) // HEADS + 1) * count
     extra = (out_cols,) if out_cols and out_cols != count else ()
     return [
         prepare.call(
             engram_rows_step_kernel,
-            max_lookups,
+            owned_rows,
             shard_start,
             shard_end,
             columns,
@@ -531,6 +544,7 @@ def engram_resident_lookup_kernel(
         out: T.Tensor((tokens, stride_cols * ROW), T.bfloat16),
     ):
         with T.Kernel(count, tokens, threads=threads) as (column, t):
+            pdl.chain()
             tx = T.get_thread_binding()
             head = first + column * step
             row = ids[t, head]

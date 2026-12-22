@@ -41,10 +41,21 @@ def qualified(cluster, evidence, additional):
             or additional["profile_path"] != "/profiles/ressl-1214-attn-v1.safetensors"
             or additional["operator_version"] != "attn-writer-project-bf16-rank-order-v1"):
         raise RuntimeError("Expected the fixed 1214 Attention recipe and ressl profile")
+    expected_digests = recipe_digests(cluster)
+    recorded_digests = evidence.get("recipe_digests")
+    if isinstance(recorded_digests, dict):
+        # When the repository's default recipe has advanced past BASE, still verify
+        # every inherited 1214 recipe, lock and kernel policy file byte for byte.
+        default_baseline = json.loads((ROOT / "config/cluster.json").read_text()).get("promoted_baseline")
+        if default_baseline != BASE:
+            expected_digests = {k: v for k, v in expected_digests.items()
+                                if k not in ("config/cluster.json", "upstreams.lock.json")}
+            recorded_digests = {k: v for k, v in recorded_digests.items()
+                                if k not in ("config/cluster.json", "upstreams.lock.json")}
     if (evidence.get("status") != "passed" or evidence.get("baseline") != BASE
             or evidence.get("profile_sha256") != PROFILE
             or evidence.get("recipe_sha256") != digest((ROOT / RECIPE).read_bytes())
-            or evidence.get("recipe_digests") != recipe_digests(cluster)
+            or recorded_digests != expected_digests
             or evidence.get("evidence_sha256") != {
                 name: digest((ROOT / RECEIPT).with_name(name).read_bytes()) for name in REPORTS
             }

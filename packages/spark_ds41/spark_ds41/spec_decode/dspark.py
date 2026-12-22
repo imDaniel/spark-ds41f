@@ -26,6 +26,7 @@ backbone forward AND the sequential Markov sampling.
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.config import VllmConfig, replace
@@ -35,6 +36,8 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
 )
 from vllm.logger import init_logger
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.v1.worker.gpu.async_utils import stream as async_stream
 from spark_ds41.sampling import tilelang_inputs
 from spark_ds41.sampling.gumbel import gumbel_sample
 from spark_ds41.spec_decode.dflash import (
@@ -69,6 +72,18 @@ from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
 
 logger = init_logger(__name__)
 
+# Dynamic DSpark draft depth (5 <-> 7): when configured with >5 speculative
+# steps (e.g. 7), default to 5-step drafting across all concurrencies and widen
+# to full depth (7) on small batches (num_reqs <= 4) once an active decode
+# request sustains >= _DYNAMIC_WIDE_STREAK consecutive steps accepting all base
+# drafts (num_sampled >= base + 1). A 3-slot async D2H ring matches
+# async_scheduling pipeline depth (2) so draining slot (t - 2) never stalls the
+# CPU on in-flight GPU step (t - 1).
+_DYNAMIC_BASE_DRAFT_STEPS = 5
+_DYNAMIC_MAX_WIDE_REQS = 4
+_DYNAMIC_WIDE_STREAK = 2
+_ACCEPT_RING_SIZE = 3
+
 
 def _needs_logits_for_acceptance(speculator: "DSparkSpeculator") -> bool:
     """Whether ``acceptance_estimator`` reads full vocabulary draft logits.
@@ -98,12 +113,14 @@ def _select_sample_hidden(
     head_hidden: torch.Tensor,
     num_reqs: int,
     active_steps: int,
+    *,
+    compact_query: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Return per-(req, active_step) hidden states before the base draft lm_head."""
     n_spec = speculator.num_speculative_steps
-    num_sample = num_reqs * n_spec
+    num_sample = num_reqs * (active_steps if compact_query else n_spec)
     sample_from_anchor = getattr(speculator, "sample_from_anchor", False)
-    if active_steps == n_spec:
+    if compact_query or active_steps == n_spec:
         sample_hidden = (
             head_hidden[:num_sample]
             if sample_from_anchor
@@ -139,13 +156,62 @@ def _compute_confidence_probs(
     num_reqs: int,
     active_steps: int,
     margins: torch.Tensor | None = None,
+    *,
+    compact_query: bool = False,
 ) -> None:
     """Evaluate and calibrate DSpark confidence probabilities over active draft steps.
-    ``margins`` ([num_reqs, n_spec] FP32): this step's top-2 draft logit margins, when
-    the step measured them and the head calibrates on them."""
+    ``margins`` ([num_reqs, active_steps or n_spec] FP32): this step's top-2 draft
+    logit margins, when the step measured them and the head calibrates on them."""
     n_spec = speculator.num_speculative_steps
-    num_sample = num_reqs * n_spec
     truncated = active_steps < n_spec
+    if compact_query and truncated:
+        num_active = num_reqs * active_steps
+        if confidence_embeds is not None:
+            conf_embeds = confidence_embeds.flatten(0, 1)
+        else:
+            conf_embeds = torch.stack(confidence_markov_embeds, dim=1).flatten(0, 1)
+        conf_hidden = sample_hidden
+        conf_idx_mapping = speculator.sample_idx_mapping[:num_active]
+        conf_out = speculator.draft_token_confidence_probs[:num_reqs].view(-1)
+        estimator = getattr(speculator, "acceptance_estimator", None)
+        if estimator is not None and hasattr(
+            speculator.model, "compute_and_calibrate_confidence"
+        ):
+            speculator.model.compute_and_calibrate_confidence(
+                conf_hidden,
+                conf_embeds,
+                conf_out,
+                estimator,
+                conf_idx_mapping,
+                **({} if margins is None else {"margins": margins.reshape(-1)}),
+                active_steps=active_steps,
+            )
+        else:
+            active_probs = speculator.model.compute_confidence(
+                conf_hidden, conf_embeds
+            )
+            speculator.draft_token_confidence_probs[:num_reqs, :active_steps].copy_(
+                active_probs.view(num_reqs, active_steps)
+            )
+            speculator.draft_token_confidence_probs[:num_reqs, active_steps:].zero_()
+            if estimator is not None:
+                full_idx = torch.full(
+                    (num_reqs, n_spec),
+                    -1,
+                    dtype=conf_idx_mapping.dtype,
+                    device=conf_idx_mapping.device,
+                )
+                full_idx[:, :active_steps].copy_(
+                    conf_idx_mapping.view(num_reqs, active_steps)
+                )
+                estimator.calibrate_confidence_probs(
+                    speculator.draft_token_confidence_probs[:num_reqs],
+                    full_idx.reshape(-1),
+                )
+        speculator.draft_token_confidence_probs[:num_reqs, active_steps:].zero_()
+        return
+
+    num_sample = num_reqs * n_spec
     if confidence_embeds is not None:
         conf_embeds = confidence_embeds.flatten(0, 1)
     else:
@@ -210,6 +276,241 @@ class DSparkSpeculator(DFlashSpeculator):
     def _can_replay_truncated_graph(self) -> bool:
         return self.draft_logits is None and not _needs_logits_for_acceptance(self)
 
+    def _supports_dynamic_draft_depth(self) -> bool:
+        """Whether dynamic 5 <-> N draft-depth switching is active."""
+        return (
+            self.num_speculative_steps > _DYNAMIC_BASE_DRAFT_STEPS
+            and self.draft_logits is None
+            and not _needs_logits_for_acceptance(self)
+        )
+
+    def _cudagraph_decode_query_lens(self) -> dict[int, int]:
+        max_seqs = self.vllm_config.scheduler_config.max_num_seqs
+        if not self._supports_dynamic_draft_depth():
+            return {self.num_query_per_req: max_seqs}
+        base_q = (
+            self._base_draft_steps
+            if getattr(self, "sample_from_anchor", False)
+            else 1 + self._base_draft_steps
+        )
+        return {
+            base_q: max_seqs,
+            self.num_query_per_req: min(self._dynamic_max_wide_reqs, max_seqs),
+        }
+
+    def _init_dynamic_draft_depth_state(self, device: torch.device) -> None:
+        self._base_draft_steps = min(
+            _DYNAMIC_BASE_DRAFT_STEPS, self.num_speculative_steps
+        )
+        self._coupled_temperature = torch.zeros(
+            self.max_num_reqs, dtype=torch.float32, device=device
+        )
+        self._has_coupled_temp = False
+        self._dynamic_max_wide_reqs = min(_DYNAMIC_MAX_WIDE_REQS, self.max_num_reqs)
+        self._slot_accept_streak = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self._slot_wide_draft = np.zeros(self.max_num_reqs, dtype=np.bool_)
+        self._lite_slot_mask = np.zeros(self.max_num_reqs, dtype=np.bool_)
+        self._coupled_host_ring: torch.Tensor | None = (
+            torch.zeros((4, self.max_num_reqs), dtype=torch.float32, pin_memory=True)
+            if device.type == "cuda"
+            else None
+        )
+        self._coupled_ring_idx: int = 0
+        self._slot_draft_depth = np.full(
+            self.max_num_reqs, self._base_draft_steps, dtype=np.int32
+        )
+        self._accept_ring_idx = 0
+        self._accept_pending_n = [0] * _ACCEPT_RING_SIZE
+        self._accept_pending_slots: list[np.ndarray | None] = [
+            None
+        ] * _ACCEPT_RING_SIZE
+        self._accept_slot_resets: list[list[int]] = [
+            [] for _ in range(_ACCEPT_RING_SIZE)
+        ]
+        self._accept_host_ring: torch.Tensor | None = None
+        self._accept_copy_events: list[torch.cuda.Event] | None = None
+        self._accept_copy_stream: torch.cuda.Stream | None = None
+        if self.num_speculative_steps > _DYNAMIC_BASE_DRAFT_STEPS and device.type == "cuda":
+            self._accept_host_ring = torch.empty(
+                (_ACCEPT_RING_SIZE, self.max_num_reqs),
+                dtype=torch.int32,
+                pin_memory=True,
+            )
+            self._accept_copy_events = [
+                torch.cuda.Event(blocking=False) for _ in range(_ACCEPT_RING_SIZE)
+            ]
+            self._accept_copy_stream = torch.cuda.Stream(device)
+
+    def add_request(self, req_index: int, new_req_data: Any) -> None:
+        super().add_request(req_index, new_req_data)
+        if hasattr(self, "_lite_slot_mask"):
+            from spark_ds41 import lite
+
+            self._lite_slot_mask[req_index] = lite.is_marked(
+                getattr(new_req_data, "sampling_params", None)
+            )
+        if hasattr(self, "_slot_wide_draft"):
+            self._slot_accept_streak[req_index] = 0
+            self._slot_wide_draft[req_index] = False
+            self._slot_draft_depth[req_index] = self._base_draft_steps
+            for ring_slot, pending_n in enumerate(self._accept_pending_n):
+                if pending_n > 0:
+                    self._accept_slot_resets[ring_slot].append(int(req_index))
+
+    def reset_state(self) -> None:
+        super().reset_state()
+        if hasattr(self, "_lite_slot_mask"):
+            self._lite_slot_mask.fill(False)
+        if hasattr(self, "_slot_wide_draft"):
+            self._slot_accept_streak.fill(0)
+            self._slot_wide_draft.fill(False)
+            self._slot_draft_depth.fill(self._base_draft_steps)
+            self._accept_ring_idx = 0
+            self._accept_pending_n = [0] * _ACCEPT_RING_SIZE
+            self._accept_pending_slots = [None] * _ACCEPT_RING_SIZE
+            self._accept_slot_resets = [[] for _ in range(_ACCEPT_RING_SIZE)]
+
+    def get_slot_draft_depths(self, slots: np.ndarray) -> np.ndarray:
+        """Return each slot's last proposed DSpark draft depth (5 or 7), TP-identical."""
+        return self._slot_draft_depth[slots]
+
+    def _apply_dynamic_draft_observations(
+        self, slots: np.ndarray, ns_np: np.ndarray, threshold: int
+    ) -> None:
+        valid = slots >= 0
+        if not np.any(valid):
+            return
+        v_slots = slots[valid]
+        hits = ns_np[valid] >= threshold
+        streaks = self._slot_accept_streak[v_slots]
+        streaks = np.where(hits, streaks + 1, 0)
+        self._slot_accept_streak[v_slots] = streaks
+        self._slot_wide_draft[v_slots] = streaks >= _DYNAMIC_WIDE_STREAK
+
+    def _observe_dynamic_draft_streak(
+        self, input_batch: Any, num_sampled: torch.Tensor
+    ) -> None:
+        """Track per-slot all-base-accepted streaks asynchronously (zero GPU stall,
+        100% TP-rank-identical from deterministic TP-agreed ``num_sampled``)."""
+        if not hasattr(
+            self, "_slot_wide_draft"
+        ) or not self._supports_dynamic_draft_depth():
+            return
+        num_reqs = int(getattr(input_batch, "num_reqs", 0))
+        idx_np = getattr(input_batch, "idx_mapping_np", None)
+        threshold = self._base_draft_steps + 1  # 1 bonus + >= 5 accepted drafts
+        if (
+            self._accept_host_ring is None
+            or self._accept_copy_events is None
+            or self._accept_copy_stream is None
+            or not num_sampled.is_cuda
+        ):
+            if num_reqs > 0 and idx_np is not None:
+                ns_np = num_sampled[:num_reqs].detach().to("cpu").numpy()
+                slots = np.asarray(idx_np[:num_reqs], dtype=np.intp)
+                self._apply_dynamic_draft_observations(slots, ns_np, threshold)
+            return
+
+        # 3-slot ring: write_idx holds step t; ready_idx = (write_idx + 1) % 3
+        # holds step t - 2, which completed before EngineCore scheduled step t
+        # under async_scheduling=True (pipeline depth 2), so synchronize() never
+        # stalls on in-flight GPU work.
+        write_idx = self._accept_ring_idx
+        ready_idx = (write_idx + 1) % _ACCEPT_RING_SIZE
+        pending_n = self._accept_pending_n[ready_idx]
+        if pending_n > 0:
+            with gpu_sync_allowed():
+                self._accept_copy_events[ready_idx].synchronize()
+            prev_slots = self._accept_pending_slots[ready_idx]
+            if prev_slots is not None:
+                ns_np = self._accept_host_ring[ready_idx, :pending_n].numpy()
+                self._apply_dynamic_draft_observations(prev_slots, ns_np, threshold)
+            resets = self._accept_slot_resets[ready_idx]
+            if resets:
+                self._slot_accept_streak[resets] = 0
+                self._slot_wide_draft[resets] = False
+                resets.clear()
+            self._accept_pending_n[ready_idx] = 0
+            self._accept_pending_slots[ready_idx] = None
+
+        self._accept_slot_resets[write_idx].clear()
+        if num_reqs > 0 and idx_np is not None:
+            current_stream = torch.cuda.current_stream(num_sampled.device)
+            self._accept_copy_stream.wait_stream(current_stream)
+            with async_stream(self._accept_copy_stream, current_stream):
+                self._accept_host_ring[write_idx, :num_reqs].copy_(
+                    num_sampled[:num_reqs], non_blocking=True
+                )
+                self._accept_copy_events[write_idx].record()
+            self._accept_pending_n[write_idx] = num_reqs
+            self._accept_pending_slots[write_idx] = np.asarray(
+                idx_np[:num_reqs], dtype=np.intp
+            ).copy()
+        else:
+            self._accept_pending_n[write_idx] = 0
+            self._accept_pending_slots[write_idx] = None
+        self._accept_ring_idx = ready_idx
+
+    def _choose_dynamic_draft_steps(
+        self, input_batch: Any, requested_steps: int | None
+    ) -> int:
+        max_steps = _resolve_active_spec_steps(self, requested_steps)
+        if not self._supports_dynamic_draft_depth() or not hasattr(
+            self, "_slot_wide_draft"
+        ):
+            return max_steps
+        if max_steps <= self._base_draft_steps:
+            return max_steps
+        num_reqs = int(getattr(input_batch, "num_reqs", 0))
+        if num_reqs <= 0 or num_reqs > self._dynamic_max_wide_reqs:
+            return self._base_draft_steps
+        idx_np = getattr(input_batch, "idx_mapping_np", None)
+        if idx_np is None:
+            return self._base_draft_steps
+        slots = np.asarray(idx_np[:num_reqs], dtype=np.intp)
+        is_prefilling = getattr(input_batch, "is_prefilling_np", None)
+        if is_prefilling is not None:
+            decode_mask = (slots >= 0) & ~np.asarray(
+                is_prefilling[:num_reqs], dtype=bool
+            )
+            if not np.any(decode_mask):
+                return self._base_draft_steps
+            slots = slots[decode_mask]
+        else:
+            slots = slots[slots >= 0]
+        if slots.size == 0:
+            return self._base_draft_steps
+        if bool(np.any(self._slot_wide_draft[slots])):
+            return max_steps
+        return self._base_draft_steps
+
+    def _resolve_propose_spec_steps(
+        self,
+        input_batch: Any,
+        num_speculative_tokens: int | None,
+        *,
+        dummy_run: bool = False,
+    ) -> int:
+        if num_speculative_tokens == 0:
+            return 0
+        if dummy_run:
+            return _resolve_active_spec_steps(self, num_speculative_tokens)
+        return self._choose_dynamic_draft_steps(input_batch, num_speculative_tokens)
+
+    def _record_proposed_draft_depth(
+        self, input_batch: Any, active_spec: int
+    ) -> None:
+        if not hasattr(self, "_slot_draft_depth") or active_spec <= 0:
+            return
+        num_reqs = int(getattr(input_batch, "num_reqs", 0))
+        idx_np = getattr(input_batch, "idx_mapping_np", None)
+        if num_reqs <= 0 or idx_np is None:
+            return
+        slots = np.asarray(idx_np[:num_reqs], dtype=np.intp)
+        valid = slots >= 0
+        if np.any(valid):
+            self._slot_draft_depth[slots[valid]] = int(active_spec)
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
@@ -226,12 +527,19 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # DSpark consumes mean-pooled target aux hidden states at the target
         # layers, combined to hidden_size via main_proj. Store that combined
-        # main_x (hidden_size wide). DSpark does not use the same pre-allocated buffer
-        # that DeepSeek-V4's MTP uses.
+        # main_x (hidden_size wide). Reuse DFlashSpeculator's buffer when the
+        # draft width matches the target width (e.g. DeepSeek-V4.1-Flash), and
+        # release the base allocation before reallocating when widths differ so
+        # two max_num_tokens buffers never coexist.
         draft_hidden = self.draft_model_config.get_hidden_size()
-        self.hidden_states = torch.zeros(
-            self.max_num_tokens, draft_hidden, dtype=self.dtype, device=device
-        )
+        if (
+            self.hidden_states.shape != (self.max_num_tokens, draft_hidden)
+            or self.hidden_states.dtype != self.dtype
+        ):
+            self.hidden_states = torch.empty(0, dtype=self.dtype, device=device)
+            self.hidden_states = torch.zeros(
+                self.max_num_tokens, draft_hidden, dtype=self.dtype, device=device
+            )
 
         self._step_cols = torch.arange(
             self.num_speculative_steps, dtype=torch.int32, device=device
@@ -241,6 +549,20 @@ class DSparkSpeculator(DFlashSpeculator):
             torch.arange(self.max_num_reqs, dtype=torch.int64, device=device)
             * self.num_query_per_req
         )
+        self._init_dynamic_draft_depth_state(device)
+        self._anchor_idx_by_q: dict[int, torch.Tensor] = {
+            self.num_query_per_req: self._anchor_idx
+        }
+        base_q = (
+            self._base_draft_steps
+            if self.sample_from_anchor
+            else 1 + self._base_draft_steps
+        )
+        if base_q not in self._anchor_idx_by_q:
+            self._anchor_idx_by_q[base_q] = (
+                torch.arange(self.max_num_reqs, dtype=torch.int64, device=device)
+                * base_q
+            )
 
         # Reduced-vocab probabilistic drafting only; set in load_draft_model.
         self._d2t_scatter_index: torch.Tensor | None = None
@@ -289,14 +611,17 @@ class DSparkSpeculator(DFlashSpeculator):
         # (value, index) and two slack columns (used for shard runner-up
         # (second_value, second_index) when top-2 branch tracking is enabled):
         # 16-byte rows, which the one-shot all-gather writes in place.
-        self._greedy_shard_pairs = torch.empty(
+        self._greedy_shard_pairs = torch.zeros(
             (self.max_num_reqs, 4), dtype=torch.float32, device=device
         )
         self.draft_runner_up_tokens = torch.zeros_like(self.draft_tokens)
-        self.draft_top2_margins = torch.zeros(
-            (self.max_num_reqs, self.num_speculative_steps),
+        self._draft_top2_margins_flat = torch.zeros(
+            self.max_num_reqs * self.num_speculative_steps,
             dtype=torch.float32,
             device=device,
+        )
+        self.draft_top2_margins = self._draft_top2_margins_flat.view(
+            self.max_num_reqs, self.num_speculative_steps
         )
         # The vocabulary-parallel greedy steps' Markov embeddings, which the
         # anchor lookup and each step's selection write (with a replicated BF16
@@ -306,10 +631,13 @@ class DSparkSpeculator(DFlashSpeculator):
         self._markov_step_embed = torch.empty(
             (self.max_num_reqs, rank), dtype=torch.bfloat16, device=device
         )
-        self._markov_confidence_embeds = torch.empty(
-            (self.max_num_reqs, self.num_speculative_steps, rank),
+        self._markov_confidence_embeds_flat = torch.empty(
+            (self.max_num_reqs * self.num_speculative_steps, rank),
             dtype=torch.bfloat16,
             device=device,
+        )
+        self._markov_confidence_embeds = self._markov_confidence_embeds_flat.view(
+            self.max_num_reqs, self.num_speculative_steps, rank
         )
         self._markov_conf_weight = torch.zeros(
             rank, dtype=torch.float32, device=device
@@ -344,6 +672,9 @@ class DSparkSpeculator(DFlashSpeculator):
         bind_auxiliary_stream = getattr(model, "bind_target_auxiliary_stream", None)
         if callable(bind_auxiliary_stream):
             bind_auxiliary_stream(target_model, self.hidden_states)
+        set_mask = getattr(model, "set_mask_token_id", None)
+        if callable(set_mask) and self.parallel_drafting_token_id is not None:
+            set_mask(self.parallel_drafting_token_id)
         # Reduced draft vocab: probabilistic rejection sampling indexes draft
         # logits by target id, so precompute the draft->target column map and a
         # scratch buffer to scatter logits into target vocab before sampling.
@@ -461,10 +792,149 @@ class DSparkSpeculator(DFlashSpeculator):
             copy_int_state=copy_int_state,
             sink_events=sink_events,
         )
+        self._observe_dynamic_draft_streak(input_batch, num_sampled)
+        self._update_coupled_temperature(input_batch, sampler)
         if isinstance(sampler, GPUWatermarkSampler):
             self.prepare_watermarking(sampler, input_batch.idx_mapping)
         if self.draft_logits is not None:
             self.draft_logits.prepare_propose()
+
+    def _update_coupled_temperature(self, input_batch: Any, sampler: Any) -> None:
+        """Populate ``self._coupled_temperature`` for coupled keyed Gumbel-Max drafting.
+
+        Pure-temperature requests carry their temperature so DSpark shares the
+        exact per-(seed, pos, vocab) Philox Gumbel noise with target shard
+        verification (KL=0). Greedy (T=0) and requests with non-temperature
+        controls (top_p/top_k/penalties/logprobs/watermarks/fp64) stay at 0.0.
+        """
+        if not hasattr(self, "_coupled_temperature"):
+            return
+        from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
+
+        states = getattr(sampler, "sampling_states", None)
+        temp_gpu = getattr(getattr(states, "temperature", None), "gpu", None)
+        if temp_gpu is None:
+            self._coupled_temperature.zero_()
+            self._has_coupled_temp = False
+            return
+        use_coupled = (
+            not isinstance(sampler, GPUWatermarkSampler)
+            and not getattr(sampler, "use_fp64_gumbel", False)
+            and self.draft_logits is None
+        )
+        idx_np = getattr(input_batch, "idx_mapping_np", None)
+        if use_coupled and idx_np is not None and hasattr(sampler, "get_logprobs_dims"):
+            if sampler.get_logprobs_dims(idx_np) is not None:
+                use_coupled = False
+        if not use_coupled:
+            if self._has_coupled_temp:
+                self._coupled_temperature.zero_()
+                self._has_coupled_temp = False
+            return
+        n = min(self._coupled_temperature.shape[0], temp_gpu.shape[0])
+        temp_np = getattr(getattr(states, "temperature", None), "np", None)
+        if temp_np is not None and idx_np is not None and not bool(np.any(temp_np[idx_np] > 0.0)):
+            if self._has_coupled_temp:
+                self._coupled_temperature.zero_()
+                self._has_coupled_temp = False
+            return
+        ctrl_flags = (
+            getattr(
+                sampler,
+                "needs_full_vocab_logits_processing",
+                getattr(sampler, "needs_non_temperature_logits_processing", None),
+            )
+            if idx_np is not None
+            else None
+        )
+        has_ctrl = (
+            ctrl_flags is not None
+            and idx_np is not None
+            and len(idx_np) > 0
+            and bool(np.any(ctrl_flags[idx_np]))
+        )
+        lite_mask = getattr(self, "_lite_slot_mask", None)
+        gc_scale: float | None = None
+        if (
+            idx_np is not None
+            and len(idx_np) > 0
+            and temp_np is not None
+            and lite_mask is not None
+        ):
+            from spark_ds41.lite import get_lite_config
+
+            tcfg = get_lite_config()
+            if (
+                tcfg.enabled
+                and tcfg.speculative.gcouple_scale is not None
+                and tcfg.speculative.gcouple_scale > 0.0
+                and tcfg.speculative.gcouple_scale != 1.0
+                and bool(np.any(lite_mask[idx_np]))
+            ):
+                gc_scale = float(tcfg.speculative.gcouple_scale)
+
+        if has_ctrl or gc_scale is not None:
+            if (
+                self._coupled_temperature.is_cuda
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                return
+            if temp_np is None and self._coupled_temperature.is_cuda:
+                self._coupled_temperature.zero_()
+                self._has_coupled_temp = False
+                return
+            cap = int(self._coupled_temperature.shape[0])
+            src_np = (
+                temp_np
+                if temp_np is not None
+                else temp_gpu[:n].detach().to("cpu").numpy()
+            )
+            if self._coupled_temperature.is_cuda:
+                ring = getattr(self, "_coupled_host_ring", None)
+                if ring is None or ring.shape[1] < cap:
+                    ring = torch.zeros((4, cap), dtype=torch.float32, pin_memory=True)
+                    self._coupled_host_ring = ring
+                    self._coupled_ring_idx = 0
+                rslot = (getattr(self, "_coupled_ring_idx", 0) + 1) & 3
+                self._coupled_ring_idx = rslot
+                host_np = ring.numpy()[rslot, :cap]
+            else:
+                host_np = np.empty(cap, dtype=np.float32)
+
+            host_np[:n] = src_np[:n]
+            if n < cap:
+                host_np[n:] = 0.0
+            if has_ctrl and idx_np is not None and ctrl_flags is not None:
+                host_np[idx_np[ctrl_flags[idx_np]]] = 0.0
+            if gc_scale is not None and idx_np is not None and lite_mask is not None:
+                inv_gc = np.float32(1.0 / gc_scale)
+                for raw_slot in idx_np:
+                    s = int(raw_slot)
+                    if 0 <= s < n and bool(lite_mask[s]) and host_np[s] > 0.0:
+                        host_np[s] = np.float32(host_np[s] * inv_gc)
+
+            if self._coupled_temperature.is_cuda:
+                assert self._coupled_host_ring is not None
+                self._coupled_temperature.copy_(
+                    self._coupled_host_ring[self._coupled_ring_idx, :cap],
+                    non_blocking=True,
+                )
+            else:
+                self._coupled_temperature.copy_(torch.from_numpy(host_np))
+            self._has_coupled_temp = bool(
+                idx_np is not None and len(idx_np) > 0 and np.any(host_np[idx_np] > 0.0)
+            )
+            return
+
+        self._coupled_temperature[:n].copy_(temp_gpu[:n])
+        if n < self._coupled_temperature.shape[0]:
+            self._coupled_temperature[n:].zero_()
+        if temp_np is not None and idx_np is not None:
+            self._has_coupled_temp = bool(
+                len(idx_np) > 0 and np.any(temp_np[idx_np] > 0.0)
+            )
+        else:
+            self._has_coupled_temp = True
 
     @property
     def tp_invariant_confidence(self) -> bool:
@@ -605,25 +1075,33 @@ class DSparkSpeculator(DFlashSpeculator):
                 "projection's epilogue, which only a TileLang packed or BF16 Markov "
                 "head without a logit scale or soft cap declares"
             )
+        prep_accel = getattr(self.model, "prepare_drafter_accelerated_heads", None)
+        accel_ready = bool(callable(prep_accel) and prep_accel())
         n_spec = self.num_speculative_steps
         use_top2 = self._enable_top2_branch
         tp_size = get_tensor_model_parallel_world_size()
         has_local_layout = hasattr(self.model, "draft_logits_local_layout")
-        if tp_size > 1 and has_local_layout:
+        if not accel_ready and tp_size > 1 and has_local_layout:
             vocab_start, shard_vocab = self.model.draft_vocab_shard
             dtype, head_width, markov_width = self.model.draft_logits_local_layout
+            step_counts = (
+                dict.fromkeys((self._base_draft_steps, n_spec))
+                if self._supports_dynamic_draft_depth()
+                else (n_spec,)
+            )
+            for step_count in step_counts:
+                for i in range(step_count):
+                    register_greedy_markov_shard_pair_warmup(
+                        base_dtype=dtype,
+                        base_stride=step_count * head_width,
+                        base_aligned=i * head_width * dtype.itemsize % 16 == 0,
+                        bias_dtype=dtype,
+                        bias_stride=markov_width,
+                        vocab=shard_vocab,
+                        vocab_start=vocab_start,
+                        top2=use_top2,
+                    )
         for i in range(n_spec):
-            if tp_size > 1 and has_local_layout:
-                register_greedy_markov_shard_pair_warmup(
-                    base_dtype=dtype,
-                    base_stride=n_spec * head_width,
-                    base_aligned=i * head_width * dtype.itemsize % 16 == 0,
-                    bias_dtype=dtype,
-                    bias_stride=markov_width,
-                    vocab=shard_vocab,
-                    vocab_start=vocab_start,
-                    top2=use_top2,
-                )
             register_select_first_argmax_warmup(
                 ranks=get_tensor_model_parallel_world_size(),
                 output_dtype=self.draft_tokens.dtype,
@@ -670,29 +1148,44 @@ class DSparkSpeculator(DFlashSpeculator):
         num_reqs: int,
         head_hidden: torch.Tensor,
         num_speculative_tokens: int | None = None,
+        *,
+        compact_query: bool = False,
     ) -> None:
         if self._draft_topk is not None:
             self._sample_sequential_topk(
                 num_reqs,
                 head_hidden,
                 num_speculative_tokens=num_speculative_tokens,
+                compact_query=compact_query,
             )
             return
 
         # Sequential Markov sampling over the backbone's output hidden states.
         n_spec = self.num_speculative_steps
         active_steps = _resolve_active_spec_steps(self, num_speculative_tokens)
-        num_sample = num_reqs * n_spec
+        is_compact = compact_query and active_steps < n_spec
+        step_width = active_steps if is_compact else n_spec
+        num_sample = num_reqs * step_width
         sample_hidden, conf_sample_hidden = _select_sample_hidden(
-            self, head_hidden, num_reqs, active_steps
+            self,
+            head_hidden,
+            num_reqs,
+            active_steps,
+            compact_query=is_compact,
         )
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
         local_head = getattr(self.model, "supports_local_draft_argmax", lambda: False)()
         vocab_parallel = self._vocab_parallel_greedy(local_head)
         can_unfuse_markov = vocab_parallel and hasattr(self.model, "markov_bias_local")
         tp_size = get_tensor_model_parallel_world_size() if can_unfuse_markov else 1
-        use_screened_markov = (
+        use_accel_markov = (
             vocab_parallel
+            and not local_head
+            and getattr(self.model, "fuses_accelerated_markov_greedy", False)
+        )
+        use_screened_markov = (
+            not use_accel_markov
+            and vocab_parallel
             and not local_head
             and num_reqs == 1
             and active_steps <= 16
@@ -700,6 +1193,12 @@ class DSparkSpeculator(DFlashSpeculator):
         )
         if local_head:
             base_logits = self.model.compute_local_draft_logits(sample_hidden)
+        elif use_accel_markov:
+            accel_norm, accel_base = self.model.accelerated_draft_base_local(
+                sample_hidden
+            )
+            accel_norm_3d = accel_norm.view(num_reqs, active_steps, -1)
+            base_logits = accel_base
         elif use_screened_markov:
             screened_norm, screened_u_base, screened_x_norm = (
                 self.model.screen_draft_logits_local(sample_hidden)
@@ -715,9 +1214,9 @@ class DSparkSpeculator(DFlashSpeculator):
             vocab_size = base_logits.shape[-1]
             base_logits = base_logits.view(num_reqs, active_steps, vocab_size)
 
-        idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
-        sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
-        if active_steps < n_spec:
+        idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, step_width)
+        sample_pos = self.sample_pos[:num_sample].view(num_reqs, step_width)
+        if not is_compact and active_steps < n_spec:
             idx_map = idx_map[:, :active_steps]
             sample_pos = sample_pos[:, :active_steps]
         confidence_markov_embeds: list[torch.Tensor] = []
@@ -726,20 +1225,46 @@ class DSparkSpeculator(DFlashSpeculator):
         # read via the precomputed persistent index (fixed buffer for capture).
         # The vocabulary-parallel greedy steps embed it, and each step's selection
         # the next step's token, in their own kernels.
+        anchor_map = getattr(self, "_anchor_idx_by_q", None)
+        if is_compact and anchor_map is not None:
+            active_query_per_req = (
+                active_steps
+                if getattr(self, "sample_from_anchor", False)
+                else 1 + active_steps
+            )
+            anchor_idx = anchor_map.get(active_query_per_req, self._anchor_idx)[
+                :num_reqs
+            ]
+        else:
+            anchor_idx = self._anchor_idx[:num_reqs]
         table = self._markov_table() if vocab_parallel else None
         if table is not None:
             step_embed = self._markov_step_embed[:num_reqs]
-            confidence_embeds = self._markov_confidence_embeds[:num_reqs]
+            if is_compact and hasattr(self, "_markov_confidence_embeds_flat"):
+                rank = self._markov_step_embed.shape[1]
+                confidence_embeds = self._markov_confidence_embeds_flat[
+                    : num_reqs * active_steps
+                ].view(num_reqs, active_steps, rank)
+            else:
+                confidence_embeds = self._markov_confidence_embeds[:num_reqs]
             markov_anchor_embed(
                 self.input_buffers.input_ids,
-                self._anchor_idx[:num_reqs],
+                anchor_idx,
                 table,
                 step_embed,
                 confidence_embeds[:, 0],
             )
         else:
             confidence_embeds = None
-            prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+            prev = self.input_buffers.input_ids[anchor_idx]
+
+        if is_compact and hasattr(self, "_draft_top2_margins_flat"):
+            margins_buf = self._draft_top2_margins_flat[
+                : num_reqs * active_steps
+            ].view(num_reqs, active_steps)
+        else:
+            raw_margins = getattr(self, "draft_top2_margins", None)
+            margins_buf = raw_margins[:num_reqs] if raw_margins is not None else None
 
         for i in range(active_steps):
             # Sequential stage: Markov bias from the previously sampled token.
@@ -768,7 +1293,21 @@ class DSparkSpeculator(DFlashSpeculator):
             if vocab_parallel:
                 use_top2 = self._enable_top2_branch
                 pairs = self._greedy_shard_pairs[:num_reqs]
-                if use_screened_markov:
+                if use_accel_markov:
+                    coupled_temp = getattr(self, "_coupled_temperature", None)
+                    self.model.accelerated_markov_greedy_pairs_local(
+                        markov_embed,
+                        accel_norm_3d[:, i],
+                        base_logits[:, i],
+                        pairs,
+                        top2=use_top2,
+                        reverse=bool(i & 1),
+                        idx_map=idx_map[:, i] if coupled_temp is not None else None,
+                        sample_pos=sample_pos[:, i] if coupled_temp is not None else None,
+                        temperature=coupled_temp,
+                        seeds=self.seeds if coupled_temp is not None else None,
+                    )
+                elif use_screened_markov:
                     self.model.screened_markov_greedy_pairs_local(
                         markov_embed,
                         screened_norm[i : i + 1],
@@ -776,6 +1315,7 @@ class DSparkSpeculator(DFlashSpeculator):
                         screened_x_norm[i : i + 1],
                         pairs,
                         top2=use_top2,
+                        reverse=bool(i & 1),
                     )
                 elif not can_unfuse_markov or _use_fused_markov_greedy_step(
                     tp_size, i, num_reqs
@@ -811,8 +1351,10 @@ class DSparkSpeculator(DFlashSpeculator):
                         (
                             self._markov_conf_weight if has_embed else None,
                             self.draft_runner_up_tokens[:num_reqs, i],
-                            self.draft_top2_margins[:num_reqs, i],
-                            self._top2_branch_margin,
+                            margins_buf[:, i],
+                            0.0
+                            if getattr(self, "_has_coupled_temp", False)
+                            else self._top2_branch_margin,
                             self._top2_branch_weight,
                         )
                         if use_top2
@@ -844,6 +1386,9 @@ class DSparkSpeculator(DFlashSpeculator):
                 self.draft_tokens[:num_reqs, i] = draft_sampled_i
             prev = draft_sampled_i
 
+        if is_compact:
+            self.draft_tokens[:num_reqs, active_steps:].fill_(-1)
+
         if self.use_confidence_head:
             _compute_confidence_probs(
                 self,
@@ -856,12 +1401,13 @@ class DSparkSpeculator(DFlashSpeculator):
                 active_steps,
                 # Only the vocabulary-parallel greedy steps measure the margin.
                 margins=(
-                    self.draft_top2_margins[:num_reqs]
+                    margins_buf
                     if getattr(self, "_confidence_margin", False)
                     and vocab_parallel
                     and not local_head
                     else None
                 ),
+                compact_query=is_compact,
             )
 
     def _can_sample_sparse_topk(self) -> bool:
@@ -896,6 +1442,8 @@ class DSparkSpeculator(DFlashSpeculator):
         num_reqs: int,
         head_hidden: torch.Tensor,
         num_speculative_tokens: int | None = None,
+        *,
+        compact_query: bool = False,
     ) -> None:
         """Apply the sequential Markov head only to top-k base-logit candidates.
 
@@ -909,21 +1457,39 @@ class DSparkSpeculator(DFlashSpeculator):
         assert self._draft_topk is not None
         n_spec = self.num_speculative_steps
         active_steps = _resolve_active_spec_steps(self, num_speculative_tokens)
-        num_sample = num_reqs * n_spec
+        is_compact = compact_query and active_steps < n_spec
+        step_width = active_steps if is_compact else n_spec
+        num_sample = num_reqs * step_width
         sample_hidden, conf_sample_hidden = _select_sample_hidden(
-            self, head_hidden, num_reqs, active_steps
+            self,
+            head_hidden,
+            num_reqs,
+            active_steps,
+            compact_query=is_compact,
         )
         base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
         base_logits = base_logits.view(num_reqs, active_steps, vocab_size)
         base_values, draft_indices = base_logits.topk(self._draft_topk, dim=-1)
-        idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
-        sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
-        if active_steps < n_spec:
+        idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, step_width)
+        sample_pos = self.sample_pos[:num_sample].view(num_reqs, step_width)
+        if not is_compact and active_steps < n_spec:
             idx_map = idx_map[:, :active_steps]
             sample_pos = sample_pos[:, :active_steps]
         confidence_markov_embeds: list[torch.Tensor] = []
-        prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+        anchor_map = getattr(self, "_anchor_idx_by_q", None)
+        if is_compact and anchor_map is not None:
+            active_query_per_req = (
+                active_steps
+                if getattr(self, "sample_from_anchor", False)
+                else 1 + active_steps
+            )
+            anchor_idx = anchor_map.get(active_query_per_req, self._anchor_idx)[
+                :num_reqs
+            ]
+        else:
+            anchor_idx = self._anchor_idx[:num_reqs]
+        prev = self.input_buffers.input_ids[anchor_idx]
 
         if self._can_sample_sparse_topk():
             from spark_ds41.sampling import tilelang_sampling
@@ -1000,6 +1566,9 @@ class DSparkSpeculator(DFlashSpeculator):
                 self.draft_tokens[:num_reqs, i] = draft_sampled_i
                 prev = draft_sampled_i
 
+        if is_compact:
+            self.draft_tokens[:num_reqs, active_steps:].fill_(-1)
+
         if self.use_confidence_head:
             _compute_confidence_probs(
                 self,
@@ -1010,6 +1579,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 confidence_markov_embeds,
                 num_reqs,
                 active_steps,
+                compact_query=is_compact,
             )
 
     def _generate_draft(
@@ -1024,15 +1594,31 @@ class DSparkSpeculator(DFlashSpeculator):
     ) -> None:
         # Full draft step (captured under CUDA graph): parallel backbone forward
         # then sequential Markov sampling over its hidden state outputs.
+        active_steps = _resolve_active_spec_steps(self, num_speculative_tokens)
+        active_query_per_req = (
+            active_steps if getattr(self, "sample_from_anchor", False) else 1 + active_steps
+        )
+        anchor_map = getattr(self, "_anchor_idx_by_q", None)
+        compact_query = (
+            anchor_map is not None
+            and active_steps < self.num_speculative_steps
+            and active_query_per_req in anchor_map
+            and num_tokens_padded == num_reqs * active_query_per_req
+        )
+        run_kwargs = (
+            {"num_query_per_req": active_query_per_req} if compact_query else {}
+        )
         head_hidden = self._run_model(
             num_tokens_padded,
             attn_metadata,
             slot_mappings,
             num_tokens_across_dp,
             cudagraph_runtime_mode,
+            **run_kwargs,
         )
         self._sample_sequential(
             num_reqs,
             head_hidden,
             num_speculative_tokens=num_speculative_tokens,
+            compact_query=compact_query,
         )
