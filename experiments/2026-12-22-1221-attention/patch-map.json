@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "previous": "experiments/2026-12-19-1214-image",
+  "upstream": "2026-12-21-spark-ds41f-1221",
+  "upstream_commit": "6835d57908f90f499272b859a4a124136fbdb205",
+  "ports": [
+    {
+      "previous": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0501-attention-runtime.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0510-tilelang-attention.patch"
+      ],
+      "current": [
+        "experiments/2026-12-22-1221-attention/spark_ds41/0500-attention-runtime.patch"
+      ],
+      "change": "Rebased TileLang Attention steering runtime onto spark-ds41f-1221. Preserved all unsteered fast paths (mHC fused norm/RoCE/DirectRocePending and chunked projection); bypassed them only when steering_direction is active. Saved and restored steering state across PausedPrefillCarry for layer-segmented prefill interleaving, and rejected GLP, TileLang LoRA, Lite and NVMe KV offload at startup when Attention steering is configured."
+    },
+    {
+      "previous": [
+        "experiments/2026-12-18-1214-attention/spark_ds41/0502-attention-contracts.patch",
+        "experiments/2026-12-18-1214-attention/spark_ds41/0511-tilelang-control-tests.patch"
+      ],
+      "current": [
+        "experiments/2026-12-22-1221-attention/spark_ds41/0501-attention-contracts.patch"
+      ],
+      "change": "Ported TileLang Attention GPU and CPU contract tests and added 1221 regression tests for mHC fast-path bypass, PausedPrefillCarry preservation, and startup rejection of TileLang LoRA, Lite and NVMe KV offload."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/spark_ds41/0506-structural-closer-contract.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/spark_ds41/0502-structural-closer-contract.patch"
+      ],
+      "change": "Rebased structural closer verification contract onto spark-ds41f-1221."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/spark_ds41/0507-burst-wire-contract.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/spark_ds41/0503-burst-wire-contract.patch"
+      ],
+      "change": "Rebased burst coalescer wire contract test onto spark-ds41f-1221."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/spark_ds41/0509-prompt-logprobs-warmups.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/spark_ds41/0504-prompt-logprobs-warmups.patch"
+      ],
+      "change": "Rebased prompt logprobs warmup provider filter onto spark-ds41f-1221."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/vllm/0501-tool-history.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0500-tool-history.patch"
+      ],
+      "change": "Rebased tool history type/depth/identity preservation onto 1221 vLLM series (after upstream 0043)."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/vllm/0502-byte-fallback.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0501-byte-fallback.patch"
+      ],
+      "change": "Rebased byte-fallback alignment for stripped control markers onto 1221 vLLM series."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/vllm/0503-request-and-cache.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0502-request-and-cache.patch"
+      ],
+      "change": "Rebased request validation, cache-salt isolation and KV prefix-cache separation onto 1221 vLLM series."
+    },
+    {
+      "previous": [
+        "experiments/2026-12-18-1214-attention/vllm/0504-capture-profiling.patch",
+        "experiments/2026-12-18-1214-attention/vllm/0508-profile-native-allocations.patch"
+      ],
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0503-capture-profiling.patch"
+      ],
+      "change": "Combined CUDA graph variant profiling and unmanaged allocation accounting onto 1221 vLLM series."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/vllm/0505-reject-truncated-text-arguments.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0504-reject-truncated-text-arguments.patch"
+      ],
+      "change": "Rebased truncated text-mode DSML argument rejection onto 1221 0044 streaming JSON helpers."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/vllm/0506-engine-moe-default.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0505-engine-moe-default.patch"
+      ],
+      "change": "Rebased Python EngineArgs MoE backend default resolution."
+    },
+    {
+      "previous": [
+        "experiments/2026-12-18-1214-attention/vllm/0507-scheduler-completion-and-encoder.patch",
+        "experiments/2026-12-18-1214-attention/vllm/0509-preserve-encoder-lookahead.patch"
+      ],
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0506-scheduler-completion-and-encoder.patch"
+      ],
+      "change": "Rebased canonical scheduler prefix completion and encoder eviction onto 1221 scheduler (including layer-segmented prefill)."
+    },
+    {
+      "previous": "experiments/2026-12-19-1214-image/vllm/0500-muse-token-spans.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0507-muse-token-spans.patch"
+      ],
+      "change": "Rebased Muse token span callback."
+    },
+    {
+      "previous": "experiments/2026-12-19-1214-image/vllm/0501-release-shared-process-group-once.patch",
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0508-release-shared-process-group-once.patch"
+      ],
+      "change": "Rebased shared process group single teardown fix."
+    }
+  ],
+  "retired": [
+    {
+      "previous": "experiments/2026-12-18-1214-attention/spark_ds41/0500-greedy-verification.patch",
+      "reason": "Adopted upstream in spark-ds41f-1221."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/spark_ds41/0503-tp4-wo-overlap.patch",
+      "reason": "Superseded by spark-ds41f-1221 DirectMesh and fused mHC/RoCE runtime."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/spark_ds41/0504-k64-prefill.patch",
+      "reason": "Superseded by spark-ds41f-1221 TileLang prefill kernels."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/spark_ds41/0505-bounded-interleave.patch",
+      "reason": "Superseded by spark-ds41f-1221 layer-segmented prefill interleaving."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/spark_ds41/0508-fused-scale-bounds.patch",
+      "reason": "Adopted upstream in spark-ds41f-1221."
+    },
+    {
+      "previous": "experiments/2026-12-18-1214-attention/vllm/0500-protocol-key-subtrees.patch",
+      "reason": "Adopted upstream in spark-ds41f-1221."
+    }
+  ]
+}

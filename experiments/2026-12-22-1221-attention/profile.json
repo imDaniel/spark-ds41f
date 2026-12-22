@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "profile_id": "ressl-1214-attn-v1",
+  "profile_sha256": "14c26a5d575bf30ca7a10ffbe455187d4279745352a3038c4b0e220a0bacd8da",
+  "profile_identity": "80a84eaedb051a899cd9d3426d5010c172ea533af9b65a0c044232baaf259ccc",
+  "template_identity": "478de34746f24c550789f37886ed403047387d4dd63b4dd87153693a120468e8",
+  "checkpoint_identity": "5a094ce5456e1e0a2689b373c64b954617ed76f979e478b4bd695607e03c7a29",
+  "direction_sha256": "104aa8574743bf5eac37d607e03260428d3b2b234ece74306325c487b862ca19",
+  "schedule_sha256": "d5fc29eedc1155ac5206f7c275772ce9370572b462ccf92f3501d12e9f6e2d27",
+  "direction_bytes": 778240,
+  "profile_bytes": 780264
+}

@@ -1,0 +1,21 @@
+# 2026-12-22: 1221 Attention Port
+
+Downstream port of request-scoped TileLang Attention dynamic ablation onto
+`spark-ds41f-1221` (`tp4-ring`, DirectMesh 544 MiB, TileLang prefill, 8-segment
+layer-interleaved prefill, `drafts=5`, `max_num_seqs=32`, 16.5 GiB GPU KV).
+
+## Scope
+
+- Rebase downstream `packages/spark_ds41` (5 patches, `0500..0504`) and `vllm`
+  (9 patches, `0500..0508`, composed after upstream 44-patch `1221` series)
+  without modifying any upstream patch files.
+- Keep all unsteered `1221` fast paths untouched (`DirectRocePending`, fused
+  mHC norm/RoCE, chunked projection); bypass them only on steered steps.
+- Preserve steering state across `PausedPrefillCarry` so layer-segmented
+  prefill interleaving works safely with active steered requests.
+- Fail closed at startup when Attention steering is configured alongside
+  incompatible selectors (`glp`, `lite`, `ultra`/TileLang LoRA, `kv_offload`).
+- Rebind `ressl-1214-attn-v1.safetensors` to `1221`'s updated tokenizer/renderer
+  template identity (`478de34746f24c550789f37886ed403047387d4dd63b4dd87153693a120468e8`)
+  into `/home/admin/.local/share/spark-ds41f/1221/profiles/` while preserving
+  the `1214` profile untouched.

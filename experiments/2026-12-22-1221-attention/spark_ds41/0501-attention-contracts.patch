@@ -1,0 +1,2925 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:18:46 +0900
+Subject: [PATCH] Exercise the Attention host, 1221 fast-path bypass, and
+ device contracts
+
+Upstream base: christopherowen/spark-ds41f spark-ds41f-1221 (4167330a5e), packages/spark_ds41
+Rationale: Port the Attention profile, request, row, state, consume, and GPU contract tests to 1221 and add coverage for mHC fast-path bypass, PausedPrefillCarry steering carry, and startup rejection of TileLang LoRA, Lite, and KV offload.
+Quality impact: Tests only.
+Tests: pytest tests/models/test_deepseek_v4_1_steering_*.py.
+Upstream status: Downstream 1221 contract suite.
+---
+ .../steering_test_support.cpython-315.pyc     | Bin 0 -> 4211 bytes
+ ...seek_v4_1_steering_consume.cpython-315.pyc | Bin 0 -> 28824 bytes
+ ...deepseek_v4_1_steering_gpu.cpython-315.pyc | Bin 0 -> 22910 bytes
+ ...eek_v4_1_steering_identity.cpython-315.pyc | Bin 0 -> 3286 bytes
+ ...seek_v4_1_steering_profile.cpython-315.pyc | Bin 0 -> 17806 bytes
+ ...seek_v4_1_steering_request.cpython-315.pyc | Bin 0 -> 19680 bytes
+ ...eepseek_v4_1_steering_rows.cpython-315.pyc | Bin 0 -> 2979 bytes
+ ...epseek_v4_1_steering_state.cpython-315.pyc | Bin 0 -> 11962 bytes
+ tests/models/steering_test_support.py         |  89 ++++
+ .../test_deepseek_v4_1_steering_consume.py    | 414 ++++++++++++++++++
+ .../models/test_deepseek_v4_1_steering_gpu.py | 308 +++++++++++++
+ .../test_deepseek_v4_1_steering_identity.py   |  57 +++
+ .../test_deepseek_v4_1_steering_profile.py    | 268 ++++++++++++
+ .../test_deepseek_v4_1_steering_request.py    | 369 ++++++++++++++++
+ .../test_deepseek_v4_1_steering_rows.py       |  43 ++
+ .../test_deepseek_v4_1_steering_state.py      | 178 ++++++++
+ 16 files changed, 1726 insertions(+)
+ create mode 100644 tests/models/__pycache__/steering_test_support.cpython-315.pyc
+ create mode 100644 tests/models/__pycache__/test_deepseek_v4_1_steering_consume.cpython-315.pyc
+ create mode 100644 tests/models/__pycache__/test_deepseek_v4_1_steering_gpu.cpython-315.pyc
+ create mode 100644 tests/models/__pycache__/test_deepseek_v4_1_steering_identity.cpython-315.pyc
+ create mode 100644 tests/models/__pycache__/test_deepseek_v4_1_steering_profile.cpython-315.pyc
+ create mode 100644 tests/models/__pycache__/test_deepseek_v4_1_steering_request.cpython-315.pyc
+ create mode 100644 tests/models/__pycache__/test_deepseek_v4_1_steering_rows.cpython-315.pyc
+ create mode 100644 tests/models/__pycache__/test_deepseek_v4_1_steering_state.cpython-315.pyc
+ create mode 100644 tests/models/steering_test_support.py
+ create mode 100644 tests/models/test_deepseek_v4_1_steering_consume.py
+ create mode 100644 tests/models/test_deepseek_v4_1_steering_gpu.py
+ create mode 100644 tests/models/test_deepseek_v4_1_steering_identity.py
+ create mode 100644 tests/models/test_deepseek_v4_1_steering_profile.py
+ create mode 100644 tests/models/test_deepseek_v4_1_steering_request.py
+ create mode 100644 tests/models/test_deepseek_v4_1_steering_rows.py
+ create mode 100644 tests/models/test_deepseek_v4_1_steering_state.py
+
+diff --git a/tests/models/__pycache__/steering_test_support.cpython-315.pyc b/tests/models/__pycache__/steering_test_support.cpython-315.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..87c0cdf9a8c897cc0e91d90abb1ec38ff2126b98
+GIT binary patch
+literal 4211
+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
+Q-Fn6Nuh!v+Dbp4I1+!!vfdBvi
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/models/__pycache__/test_deepseek_v4_1_steering_consume.cpython-315.pyc b/tests/models/__pycache__/test_deepseek_v4_1_steering_consume.cpython-315.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce9c6cd1d0f19970f81f84a4a297865226de6195
+GIT binary patch
+literal 28824
+zcmd6Q3wTpkp5K*pCF?D}ZTtWkFvMURjBT)i@Wv1V*fI#RaU4a+GAOnsbFWN*$wN%1
+z8z9NzWHZG~vLBw^Y-1+b#@Wd<WG35TI@5maqpgHQti9uO*iQQG^7Y%+8JNvZyWQ>Y
+zf3B`{CB!3>>G$mcoqO&*@BexIU+3>$yUonOo!q-@sCzxf`RGM)hE(9zSuMv!@Z#b`
+zuAl2E*vX3;_B4vxe$J)YY2Cq#d@bT!+MT6445ER;NLM2o*>kaIV$X*}Gt%gGHtw*B
+z)*Uv{#`5qxJ9aokM=ke+soR;VQ}uA^%eYmkcd^K2DC5Lpq+Fs(k_vV=-1*H_(68y|
+z8?~#@2XZc>s<g7NP>xAePPxmBR#mtx@GHMWnbt<mRkl}?ZktV2=DaUaj@{*O6=wSQ
+zC2|&_1?8$16lYqHhI!SOD6a(NRb<Nh5;=2QQkthF)jb7uTtnr_-P@1*1z$k)J6l$@
+zv^hh9?}%Rv3*K-b6m;T$_=w-Rwa4A;+#7NZ`Guf=7-^ha-P<-h4-4MWBhG;69QKX{
+zk!_&)l16gu3yh2o`}cZB{NkwB=WozR{GO0+s6i|7z1`jWCEGFYaA3eQDuf0D!xZh<
+z7xw#wK=5$ySTGzI@%uFL^kP0O936hQj^XQ5`lk#Lys(9$-JuC-YB{&2TaQmUP62po
+zA=!8EAuS8*c9!ojgmkrBBNsHdirt15jf*eihKxg+5Kqe^sCRSSj-2A~>ejjpZhjTD
+z1rGJzEmZ+q7WYqQqKW<h<yl<T2TEsi>(LiG_2mId#Uxjk+E*m^i~8AXaO+$}?WrDM
+zl9b$}NQ{&{j1e351`m725EAi4H*&;B5xw5vP`5DP7ka!xSo9SrrQvDBuLQqaG$v~`
+zPjOFap3*+0dx}>^)2(+K-55tV;Oo}8wJk;$N4*FYxM_-Ne8`t}CWI>RyR`w{T4Mx$
+zueMt~WAKGsudbKxHTD+t8hSOo`j!GW*P>mON>_^wwT`=_*?UPN8N8#T{@_4^N#ec2
+zVNuc_@&*U+@Og)aMagg^FfiZ`O8iJ@z%Loa)J&Bu&ji9pJYI?$kc{%n*l|h!Oh_0W
+z5UG*NA}J?LtZ<8dL0mE54F>$fE1D1cM*_jX3NI!*R?x9P_{54sf;SLcG2m-ieQ0Id
+z$|m2T_Q9sMwvLXb4qwY))4*z9Ys>16HErJ3juoO0YtwgR#b`(fH(`YdLrnu>Tg!?t
+zR;{>#nmH`87tes-KPvkDL!M)8o)(YNbdN6-6vsyV&7&tILm+r8G~}0>j)cUp2YJVa
+z{bKX_;Sf46ZfM35ecJB}XFkZu>(M)LDZIZw#U-sp=XRgjoh+`LSUjnpJU(50*?;A+
+zXwlwi&;Dqk`|osGoBbA&a+kOUlTeC)P)6Q7@+!%r!4!(gD<`j-Jen>Hh=a0oMuaMS
+zk_u8Sl4|eS;2O$Kb^X&R?u%lb$$p!IH)rMw%TL>cT0~?`DIOo#lzJS22!4I|$*xn=
+zqkV+)p{yz_dF;oSnC|omx`5k;MY2b?3mcG$tKnJ=b=-oSG|H4?6Ine?X^FJrck3y5
+z5wu|+*M*Q1^+fR8wt(Y~;ha5MoM}yW>fA+i+AZJ?6uY?gRLnD61aq&J+f^sGh^Bd~
+z?uh0R{z>|Q@QG1B_F;XPc6mwf9~ljwXwXU8=9Q9OJmMYo3v6s@<u7qMWtf}RANB|R
+z$47+?QcHfQW1(Qeg#DR$lFrhElEnG&e)VVNH@Q>XpO$}AbGhtw_xZlp`X<X}%G$1#
+zwf%YduS6Px7ne5cv6bk<V>mt#Ft8ShA^~lg+!mu!l{Ej}O=+Zh39C89{mfDN@>s02
+z=W2PpwCCK|>9MG>=XCl*+|h$~HYX$_ok=v|C6i|`5X32U(w{X^s3mNo5S|yokEX*N
+zJ5)LqZG4o920^eRAP^+bvx2ZcD29aWuB{*TjvN~BZje^y@0t>?f^sUyN|eeV2>6z=
+zuCR(OX$0ETRqzwq@qRbZDdn@$=tMomUF+B*LuR4i4`YM!_{Ijj9(L+`eBROUnBeya
+zelavA__7ae0s-6d^Me3$QR89lTEfPawM*zgrWX8^uI!iVF86rF6G5Lx3<QUcgoL2S
+z>k9{t-8nGX^_gi{x)>Z}k5+w7Wpo~;D*I?mu56xfOc4CRum}725H?qz-!tM3dJh9b
+zLgKWe>B{P(0bQ$!!0)3zGuMl0(VlvvR$#yj5BtODz{uEe*c<eR#zcYQ8#F>Q9t;rj
+z2A2WEYKov~hCTLm$8_cO!nJY>Eo{+xMvf1Tc4Q$+w4bmxy@o&pzf6nz()&g?wLHfy
+zpdBsMUR6p$ymB0+?4}{jasAvf+MZLcpHJi98f9Ms9JB)E#O`AN{x{~w(JJDU@rw<5
+zftn}KYL(1#?}h`wH0gv98YmAi$N_KIn|H>nLjsYOJK*G*EvcL-S#+&r(d4#xNy7*A
+zA1?pn<(CJ3`1D6lUoHBRk*luws_tLvwB=?7$_AZ40A`1cq-S_b1K-tklR(i$=)kez
+z;Sqt3a%r9i3zlYk8vg-~i}Tk%AeFEq*h5Efvl7e7l@{cQY4(MNhq1$80*iu$iY^eb
+zw8CM50imHlvW$d+L;e$^bjGvF<wjCk0Y?JIri^?*(uiZ5b~-n0lD9{zdgl;&5KZT*
+zcp2WWPI3R8Uvz^np5Yr~d}D%d{*+((DZk-{)gIaY1#j1v|H7%!yEJnKPG2~~SH$>=
+z3EjlwQxyrmCCNL|U;1Lp_9Xbds!!3{%|F_Z;Cr(^wZH#dg5RG0lr&nB#znKnwYLj+
+zy#WWYQU{AD`&_FvnQs>u^oHAZ&RRVoPSsC8pRjaA`7Sn6K01&TN3)3DZ~ZIG<p=_4
+zVnDY;8v^C*)^!tPa-3VI%<+)Er@*ZrNw0*Sf=&(IY0F~{;q=^h+3}Vx&8_WDqsdBY
+zAk4f=>(Z%_X}7+c0H5Rfxkk<E$2e{ft*_#GxWk%0LWP)fYtpSV^wAL`e>L>;{Z<#h
+zD%I9b&FI*OH62^fO~_J?12oV-6#<Yx6^I#Ef!okcs8Wt=(x`IZr6>KGMs0RqT>3`v
+zF<MYAo*F#$2x%$QqU%Bp+dfO-GiLxDn#eh>uTJ^kHoA<;{;5F4ZOX0<Wh_$CXP$0T
+zAK@>|xs6KRel<Cy@1|`f$K54YYS#>z-Da0by~Fj<uEd<%q}1|=YFynWr5U~_X{`H}
+zDe1dur^<2IRn0E5x_qU~bSdc>lbf=8MNVOOrDKhpyP%uS@*H=s9N945^-~}?==&OM
+zh_nK$xLp`Snzw}OVgy=qipHx_H&$U@NP~Z5OrH)}Fzqp`A=uZZl-*4yVUAnC^%1hb
+zoD1Z!a>{gSp45c3VcnD2?YQS`bJ-d-cg{B=5b0lLB@hxfpKIWhF&V_{sN#-*sZb4k
+zoBmOXPF*#3MAP6<&bqQ~DH`lRTgx6I&Guol_e(|F{DWQ~1FBD@qk<pAoZmArHZpR;
+z69|rufsR&sNl!YL81|_kRZYM>GkB%IPC`l~Bg-<fx0cAl6v`(0+0hdM3KbmiJmVEc
+z#zsAZ-jTp?Kuz^2h~OhAO2Ner$;gM!H#!DNAq;j7=w^0|Nrh>`GQ-g+5d23y0Z`G7
+zbYv=Z=7W6tOV+WV;6EHdI>A2x#85v%C!bU>5)gs$9hOn%TB$~Lm@*o-nfah<0Z*Y9
+zO%?XRlL|bZp#K?<hY^#K$>$%ClSswGq0rDFuW!f`2E`j>tt%b~h(kEqfzgf-^$W^b
+z*h{5U5Tcun=lZ-Nj%+<uM5lvPj6)lUBA8@p%38939{_~-D6pHbWKMwtHL1%(mF#Q>
+z0u81BZ81{$owXf7V<p|NKPc>{6#Su3XjsOObl%_z$w=ssXEZEGW+C*9Ck4tH;NrkD
+z?^2p!^aRZX$pBUZx+0km5E`~!5JEzOg&_-)F+4KrLF<kP-PF$vR59c<ZHfFQo}E-6
+z$ecQfM{h-mr@jy~f#$48sLGNh3^5_(L`F>>deC_&JcsOC@DuF-4#+p&eZyKeV{M38
+z8=}iL#;uzo+mmJUBHO>QH`&r2<=YYJ9``58o0ALbBHI&uO&aTnRyIVJZ~oE43Eq{o
+z6wX*4idi0-a!qYbSXM;&6;aEIS$p-w&bYlkvSYTP<8sB7x+}d`%i;~)QNBB}BVk{X
+z<Si-0M>DZza$ACLP=D!&F6p?ubY|`D*xKFEdWIEcYMItdbtNpTqWr3;WmR&XbHX&)
+zGXDHj<&=4P^W+PcmtN_JcJ99Fjdt`T%3Wv7r}?C#bjHybb2Pr|xw1dev@7m-^lCWa
+z*cUbKi#qltjkX!%;+S#q<o<VCr^4@aPJ0u^j$~2!OwsaK(eih<PV?_PGJP~&)Op&F
+zbd*KQmtJ=~^zOFl(sxkM>Zoyb)Uo<!7RPKw&G{3rotP|-KGb==ZtYCPx@#5dqSkfM
+zl6A?FdC{un*Gn2_O4?&3?eUT|m)Fd!+Y?*2XJ*}j*t!Gpb&n-V9*bHZyH@hpjgrMv
+zU7wV!idt7iOICee!d3KY=1Mued4^vS<Ci4(hZwx;W0v|!?^IFTvOL=O@O8_EEA?^9
+zjwrt)YS}Ssa-6F@Tl@OSsrfUej!#S-tcUe6WBps9%O@@mC6??;7$5yY$C*13kN?+9
+z9sgS-+~;ax?anp&t7|Ne7)^|glpj0%3@26u$urntE!UUAqd2ZRjo~3l%7JrJph}U4
+z&T(m#lP1Kwf!ok|DW8n{_}z7&jcDrUI5*#I%lU*?;B~-~l+#5y??ZZ3{lqZHaSOQq
+zh?4fcDbx6_DrI3#fp|rk#{RTK=je+e!vmy`sM6$z6QEBnWa=ZDlsN@Axbw@=?}Le-
+z#)Xyiz+iMPo!hKHiLv_gr{difRVrO~8iUT1b>P5(<8G5nzbZBIjJNim(xW&^r@7nQ
+zO?=55r?eaOTk>Jts(72rpvL3!Vb?BWHkRei&65XPQEG4-^I^_PY<9T^exk;w2sc6N
+z@7+7|{d(8LW!K@h=IbG5d>*QTt(C<L%GP`J!fm=&Y<B(BD{z%*27*VR3yq2bYTzV$
+zijPN!^FSyp*;4N~+aR3yYk7S6O_D8*ogkHXNqduK?ac^0a4Y^Lh3R~5D9j@Al{~@=
+zh?CD`{Yk$N5+&oI!QqfM+_GBOi6|Vj{!za-Eb*ZrFb5(#1S(&~FbWlPFU5@)fKZ4)
+z2ylFZ#|f+@6!Za4OnnQ6l<$loB4D<14R&^D%SSb1r&EI@!!tqv7!kNDj4dab1_A;x
+z96~{1JH_+VRd5|-DS~85fd-rm!(eE5fSy1jfSXE2G%YNIhDDLKBGrkWKGd7op)UBn
+z!-`Nr@W@D}NN^WDA-s<QJz)|H;R1?z3P17dz*31HvGg-r@wvXUeG`@Mmc2Ls()@(2
+zBhr<usF~Efe)7zL$!BMlcE*-=US9IUrjMGgYOc0i^~Trs#Fx4vU9<BSU3~gmPfwM+
+z5qfv*y_4TLdAaVL=RWrTaOnF(SL?v%+0Z>6jyy7JFF7}Kc4(q*V&A*^_w1MK3HutH
+z^_4Ym7~bOlz;OCl8daFkMQfX;P9*qF)u##1)L?>dPgYdTR4k8GEKeHk6RW2xrWf7P
+zX)6sezBJMWc8Sq8uKC8vq_IdopcBR=NH=42#*EH{abeO?G2y^jJmYANIhv=JBpe-4
+zV@K4{k%?%DIa=b5*6Hwv&%OWLcV9?2x}wIesG|$#c-*ldYFu#5vET+3Sr;?bC5($$
+zRf}TAMG0d)m9pyP=cC5j)6XOQxo6KjJ8|sdvlpICIF?TvK6JeAh_Bpy<>1VAcWk>m
+zzWrcg<-w@&VAOFiw(_9NTA>-PI67Wwir#9(CK*9s9~aVs>48wL>!x%$u8*)|=5V}4
+zTpE|AUyCC%^;J2zLb|^6;hT?{hyzJS`BkZiO_$?by7tsz9^zFg^BhJXuW{6}?FVhH
+z;#{`fkdmtM<S#u1mykX?_dfmZLO>+Xk?z)~duULVp0`ERLxl`}khDmhg7<@@R!TlP
+z0SPL}R14h3`{t_zn<>@j`=-sH7WW&;N(CmWGVg-es8ZZ>MBJtp6Ie3Z?mWm$cN*Eq
+zOc&*NWQ;))3g$RszbxQrG9g9YQhO}wL!BWGAG<A>;g}me<{ooD{FVYX!@wQ{yC;o)
+zxUEY6`z_f=m)n}nG{4u;3|7iL4({x7RZz@7^D+ozX6*8h$b*lvPK7}JW5@;u>|Njt
+z4GJ6Bj&_&P?QlW=p^5*Ba5vo-?v8Bu{QrWx+v;+tXNlVeu`$@QKq{@S!mJoOVgPX#
+zQ<N3sP@`;pX^~1kbP6mml07kZUl!Qi#{*;0q>;zqD>1x^Z&D$D{mS2dZ}N-(IKAPL
+zUMe`^^N_qtvd9_~5PzNYOIBe-^aMk~hzF_(P_FQ?XAz!h@g89>G9Gu6!-gaoM@csU
+z=#o^dpkAH~PScNSg?|B0vZrIc!=p#M!q@TfWQ~HuIEgI-OvveVW-@yy^Eco@6!Zp#
+z3Fi}j8{W--_@{sRr<?zmynlq(P$-LZEc?Oz*bV)cJv+BD-VMY5gfo=wEO~_Z2``gJ
+zI}wyfhW%bac#A%akVlA{Ad(j*ZwwyF?x8R(aY+NI{IK@~@HZo{u)x5WcUTyw*jFi*
+zCs2Uf5*j%q=>QQX-<5O_7YWZ&qSweHEKm4dcp`0(89og0ViazS%oPMn4&{5G!Q&Ys
+zHYL!tz+sYmdt@Avu?ZQo5Ame<<?$X02;W7iU!&q*!04RfZWv1=o0C@Cx$S4R&sb|?
+z*4kNPMY6OkSy`Q&SDP%UNX}ny+hQ=8Z|RISLuC8yVy>|4+}F;2ZK7quJ6ZDX_V@N)
+z+M95!i|m}0k-<s#l=rR2FH}zV{e}L&*#Fd?upLw*g-73h=G)Iq9s7e9fCQFTpC5W{
+zXtHk76)#^36tem|)zhxan#(QmhKD~M`{CEV|22j)ZtNM?MYaKjN*W83Ml1f$8g1t+
+zXD#DfCUkLQjq<knCA$*b@{)ss=CkJU);IkZgBOAcV-ti`b0uc0A+l|*oYNa#+;M8h
+zi+fJ(`9^n=H@&#`>wCwy#rb*3;*#@AUtKz}@SDp|JsR1XwAja6C(M)Er`o6MFBe_j
+z9xdLIux$B>cy;xUzZO04SYpRxQU0;0<*}rtXuR%~&KXN>%u*Y-ESOyV_Qr2-j4x_S
+zSlXg|Th!7<IPcK6hNc$9=Qn?#|Iqx$=F2VLwPp7cNN=h!Nt10(2Z`E^>cw+<Jb|gs
+zTQEm5wmBnLQ9Wm(keREjzGb11ohvE5SG%`Gi#I1Mn}6cFy5z@0QTM?_*TE=%Flsq?
+z|8`S~g|Dogm>0J!oIEyl=nqd$ABZnqcg1i;_z&i*1MyA0QNA~7=}ohQq76G{Ogld@
+z?F3Kgoc*kQf{z;8rv~H3cH##;qCq77Uo-8L8A5-)xOBHx{})=z?h=zPg~DKdavaTn
+zpiTU(Kf~tqlr@4^LTI7*X9d53IORDG$G<v%Di(;WHcPtqW%BAsxllpg7zg9Q>(#rh
+zQ0Rk>Zk9sdm#IBh74ggD%~em#3!8kZmwjn@DI)_cE(^#2YaTKnji7YrLHN>SKqeKD
+zCppe#Q;`9gly@sH(w9k-zqAyZ4NhDp<=sllAj}VtR)xYpKxzdQXZ*PPrO%*rnUwcK
+z=`tzr*1HT(@cSWCe#H2`=ypDCogM^<!Ci1)_*S~?3KZ^}HiN3(uU{F0B$F~ftnNQo
+zQhNoIS50oS+d_Kd?J2^rmg}|Fr{=26Att$Lekf*>7ujTit0)_NWgM^KlOvm%?9Hj5
+zJkCQ<7y<i8bPkS*{(&aKu$&O`IekaQpiMH+1Y`k%n_=gmR}4Ez!Xr9KXEihyHXnlW
+z-Vh{hr06~39E5K7Sdf+LAE5F_#b)7Q^u(uLd9;TSf^&<27{RZ{M4C?f@2YPl?PRQ?
+zmQ|}-7`~yj7ve`k?x;bYXO2KDr}QYL<#ngB+cauRNhN<IE4xXB&~!Z(fU1@_0zMQZ
+zQ(1aZceJ&C6Sei`CKMz~7olE6CETH2^ly>keN}Z@SqNI9s0n%)uo*g=1s$3fOi)V-
+zt)%cA!IKo6p%uXto2mY+9JK4O91l?rEv3JUQgd2QL=pXxraDwOHDMVUw8(8@%F7}Z
+z3pM17+MD$FZ)zCs9GLH+GKO+OV{Ni}rmi(s*E+o|QP;_!CPP}w8Y%pck`k1jR<%ta
+zaI->)FonL-C*^WhsW`2TnWhr5phqLjphsI-1ixQLEfd<3{|;H%Bv1*^g)8{@Aw>X(
+z0J{691DWm!Yv?=GuFgQ+P-Xb{8|7JJ&vb%T=Wo6P!cX$G<_bQN{+H7H#ShYaRfg}s
+zAZK_JWeC4V-eU6pfV{86Yv6@Hq;Q%J6aF=QEnrlXO!$x<L06YRkNuD|@1^84Qo?u0
+zqiK*!MWqQS;T?*73todw#qEBVzWxz;|Ast9AiYN++8hL0vN@!XJmY9@R?|Z%t+~~|
+z-kK1uqBv@w_@6NaFzJC|o60~76_-XH&2W)57xfqP(FJQhs!8x&cYJPne`A8*n*N+L
+zn$GFZ=#xeeQJuNEaucbdT4U|K34UKXlk$B<tYvS4@BU5FViQFZTi+Uc`}uD_pRld|
+zvIN%y(<}NMO6t^JaL~Uxt(L4_oUELmEUy9sf3BL-m)z#;dczm<xx(rwUv+w8(qcWg
+z=FFP$Rj;fYKl;jsXzk8~WoMM%dCjtu&H1b)N^?ht->t_n*bxNMa%Hd$Rnkz}yK)>b
+z+4Qa*(x}p=F_26K$e^K1*r-*d%7dS|__Q2a>!uqA`hIP{78htz|9S{tOJO3JvNPIQ
+zE<<~&)DW)Q<h$&Y#WW>4D#!Jh)T}Bn{EBlD;5DB_S1DKSWggt7K#}GZ_jn1F>5&na
+zt>B`ZND1z4Y&<MiHn)*&Mv_)&X)u%6igb=7GcGHHJu(x;F*r6n><NyI$VxvV+b<-W
+z!jU4S7KrT_gJ~pi9BM6o(Zd43mna}SftsY!G*ZHfOQ|her1JbaNy48YQ)Ww(46?Sr
+zRKTQzt*eMD1d*V`q=p_=g^-|n4B^l)6rr%CQVF=OL7HH))DE|i006d$XSg`+nT>0d
+z0gJd~gyunph}0fj;`0rO8I)=ew~q!y;ZrIcKXC%yDehCg^D|uHdGzd~6PlOyMz#|h
+z=83aUOtenwCYFIcv**&Dgl%o4>o2YIla7*PNolfj9u!ZK<<;aDmeK#pnq=*wi%(p5
+z;*BS7msyC-Ggry!EidjqwHs<Wq!r_gS)5SHwmcN&ABtKs`XMux#+aosZfTxwy{wyF
+zmawdk^6Rfz*2{+`gq33U%>tUYY#nwX^i**KuYLH*&c!WLX<%Tj(c!|}UG&~H`80)<
+zIjXSkL)t!*QjSZ5`#;)z^y(eCbdAtoP-zlt`v_HIPD$H@D~FkjcNx71RlD;u(shj*
+z+(ptUyMRjIkltw^&LKF#;nHFX4%n$G<!@M>Y4)=6g>*rn@ksa#Tt23AuvnEp&3=~C
+zlMl^b-7<aV{obj=+TP-k^xlFngeS5ijcPSx9Mm{r9n9sstK3IuvmCoj31yyPEp)hv
+zT44_1G*#NysC?~fRzfUw8cIk_m?d*ATn@#1S`<T^8N8?A=qh0EVEU)h<90OS)4CAu
+zVsLYC(|O2<ueC}lRomAq-!jhyX-(GdjhU}X$YoYW3tBrF7;IAFGf$jB5w|)`9yqxy
+z%9YPh!Gn~R(Yx*5nyE<%DRVqzgzzyldfSxv%(Ht(Cai>@=|cEoj#HJhD<=xC3M`c8
+zvh*lI56K8^=skJzq(0rN2VbQv%lJ&4(1pstVM*q@5`rKytxX;>tI`t2oa0DnsY-E|
+z()wIVHfT|$*7Y*%n~GDuHEJ8v`$otDNTu^BDKogky&%=SFOyygrRRaw4V;NieBS^Q
+z!<VYszh6n6d8%R$WWFk)MjgazHUcMfkbX<~nt7^nKc4xjgp_{Yv%R(w!mMze+T~F8
+z&yd}1&#cH!&C!>zQ)LPFFfP`t`JR95uv4m9m}m5q8r_zAr$Y;il-~3MzR(X$VU^%D
+zEAZaLgwmP0M@UVM>n2fHj{7Q*J!n&UAnV1e_LHY_s=+Iu_Uo@sKtO%we5KW@I=kE^
+zb*buAqv}h(U9?y^l|v3y%KW{ys#4s$tU^`FLwO;nt_>?J*8#?k%zof1QD%)YPRi5m
+zQ1|s-w?*!?ON5Hth4+egJMI<xpe+E+lQs6M0mJSTaiH$MvIi*~*~|?r#!oFfIX{ER
+zuTYTv6)DX;+>_7ZClZC%ir=j_;YE0oDRm)~zPJ4_P8&_;?xp)aSf~Q`?6&Q~D`Zqu
+zSB`V3bTD^yP^$EuZ(s;?Gl%*_cfO$#=};6OaqVzyBq%oUk~siLJJk6}y-)|{t7Ped
+z?GDlp#GMq055jB*lphJ1kTgNYq+24Z@C!6SB^RSPQj%juchLi`F=YK-+?B=M4bV`7
+zqpRCw>G4nia%EDF^guOoKxJDXeMS85P^^fKaKHL*MO8QTr?|f=sye-S)>1a^eY51^
+zf(r{~EDg8yoXLEndBuB!mj<I9kHnfE`GUT@r1@!4)vrW?(u<q*o2`0Dv!Be2910Db
+zkgRms-4i$rZX1X^-hbTh%aRTjAQ$6d6E`V>pIb#q<dXwJZDTpxNz=PThVsZaQc%%I
+zr_9{%bJOkM6h5x3!8-1K5{^uM@O>Adu?+^9!aR$xq-T_+@Ck*r!BJs`5@^|7eo1p&
+z9z@kmYpLfqHi)Sk=sF-5BB8I)2e1^rzWw~(SNB5Ndt1ku>@WMz4WAu;vwgDYjgG1I
+zguNwhTs6mOP1T>-9OoWC`#7l1{y9C~Wu{A-WJ75*uxyBa2Z0EFDuAogA%+|PE(hS}
+z8$fJ<X(aK!Dbom%dSA{A7`u0MNh|zM)WzU^Nh@i*lIGAI&=%&9#0UW0T8O|Y?#)A_
+zx%zJLdsW}5n%?|Q?Z?GGtonY{mCZk>z24B3n7`wnD;UgZeahv4LHGr}3%B6q@4N|}
+z7igLPbM0DsnP!LxMZ9vKu9>sDmZG>Bn22Y<Chu_sQZ@ou1bO+VXRj`6&&W*HbOST{
+zfNF0^o3&9W{+#iFc2jzq3V(~*!C|_Mhww{ylEx?L21mS%w*)0`wM2$yu7#F1?Kt3Y
+zzqRn~Wxv1d(!LMMrjLHN^5ga^ML+2HiTi5Hj~|OS?M*D~X5$<95tc1>VH24Rf#P>a
+zU>gyP9sC1IS-Y1hS?%>9oOY;!xm$GXJjGV}6A-MxM4Hy65p|_p5NuJH1LIvf5!RVR
+z13R{PsrNUvkGXLN(L3NhH0-}wiN<7|6Evn6N8_zF1S0s|Z|iWS$4$n48#E^$dK@R9
+z6Ib;_=g1f&u+Zm+LYj9Vql-p1wV*POU0XyI5<ln-4AW5tb^1Z!kMT*pv?Pni1B(*S
+zlpFDQq$hv#P-s?_KaVB=v93;WvxVj7Ew5RkHC>++%KMZo)+>PN6c1qzXpPyEvLl4B
+z)#Et|4YO2?!vhhRAcltnL4PoWE1Gm_NM#;&K{Md<kQIc$p)vFZS&KX#-!Mel0|8&y
+z=LbvE19Zlw`iN{aZBjBEb7lmEf5c}RMUnVPfBz!d{e@Oz+o_r3$Y*m@up(agE5tJ)
+zmdr-h1%iVL@)&7o6L^aLIXp>^dn35uXrdwWguz}0o&;aGNs;yezc0k*xrey70v$}k
+z|Dc!xDC&*Ubx8y6`NFc2q(ii1@DXAHjAZM!-McZ+Bi=!z^spmbGQtFv98J7v3aOUv
+z5-M3f@CE1~68?4wN|d-j3!@S!kFYso!0-2yU8+<_96OW>0YQ^YES6Pi+Mz5@n4Iti
+zNf8jXq6Q>AiXI3`dN9q&KokbcJA4@Z1%`(!zpP0qPWI|H$uJNa!=jP&;5U0uu)T%U
+z6OmCD^aceRpbRq_0sk{-Wgr*^?;ECX#4xlC($`&BP7jnbq3OsF7!!fkJ4km}OpM=7
+z#z4^3;o*i7;lC0HUM1l2VZra0w1a4>h#LLE-_TbbHXX^R=rJ-WploNvD@fWS0j3wp
+zZZ4xb$#BRI#MRFxgJgt>Bixe#1dO3WxQKHMp#qQvKDvbbe^9nan|b<HD{<kOOHIHH
+zUu_WzTL3EBZpAa$Z?M(gHgfjjXldJZTN~tV7W=u*vz_AyX3FYgW%cp0rC_8-w#}Ms
+zpL4w3aHFW~{JdA^-O?j`i{s6P$QEe!&8v=VN$_P!TjA>~;>C-i*2UoM^TwAeUN1Rc
+z^;*^B!pYL<Es3HvAD3J{@Pq0rgK^WIt78e?J!>vJxBTq#@qxIxddBRGnVpfXvvo_~
+zp8xInQRm9(mg~;84+cLBz8{S8wUMpg*gd}Jb=-`xo%X$Aj%=Q-nSXKDg<bM(n<zgo
+zviTd2oId*UNvLYRxi8X<*PW-mFZ(~&qN#Z4`rOPF@6;f)>o1FTs2;P$l=jhCv*X-~
+zvnyCjmd4CWr}((J3C(eoG7Zw!sYM^SKYa52Cliis&>t-<qups@>r`u^aK%hvd#tcM
+zUbu!dB5ki16NJvse|7$(X~wxS=3Mzf@rPCKSH+#{<3$f&=O0EYTiH3!8Bg3cf5x^r
+zW?LM$Et#4()6f}f==^x$50`zkEZ(sFx@|i~!(=&Eb+&4}D{caaXDzmK9cMen552kY
+z;<9fon>_HYe|pP1f$Q~a;#D2dvd(Df+PGz1WE&O#<e4Yqw%QrnqL^(_+*UthTNbk|
+zi`yEZ-&$Zfee@eAAgp|I%f+q>U2ko9yX)Is(X!>I4X1@O=44UD`RZ4z-|W5kTNi#S
+zUbJ+ks4-U57%yr*ZTN!Mns#bF2SN?s$ki-)V|~=P^t1_Tpiy)6C%6txvecqkqxqci
+ztZ{ttc=?;f7ppE*#f^)ZBCJ_fa(&4G*)#iZxm{#}LTD*xv{I8Oqxp<^#z=Q_CkNji
+z`u5NV3qNdlzahS4{pG<=jN3mesXV{_we?AB>ACJR-EnK}jCE1Wx+rd~Puh#e_r3D;
+zMCVNP@>uoqcelK^>(Z`x^_uJUHJ6uMw{QBTPGj4w`K-9&eDkZ#kam}vPaAKWxzc%5
+z-lXAO|9inp!9>Z!_-f#a%FjDqb4(iFt$%ODcUD|}=qKB+*8g~Se3>g=*qbb_LRm%C
+zUl=%h(V2ZOxqoIWKI4Ar;GB&!70wlM#Z@%&@uIrPop0~`_TKp7w(CW0GliY8!p?Z%
+zy30qetof6##R_-LIJ#qw?iq*cn!^<}lFtqcso)vdxx@~Gts7!C+BlAZhz_xx2NsO7
+z?jMu<2`iYt_1nPNo^m`@7{Q0MtXMWXSxB5kcOj$!Kx&4JE}cr+OC(Q@%Xdji!So<M
+zqGO7=d^Bh`VWBxr;f7@0HqKYCN|vS+;pQ{^&%1>i)7p5DbEM1t3hgwwVWN|9j@udi
+z{cHEwZOGX2IdGucuJkJN97%CcIc~S%z=6zLMmERB4U!;8acBgYcCM>Hq3DASH*k2j
+zp<m;6AQloJjIT*0S4qpBGNfq8sFL5|E_S~Wa-CEkp?PV_cloDZLzh0l>r6|ZGJSB_
+z+}b9sGD9Hqql1e%$_37Ijq=`|M}|k*3K?lYzj}T-m3)~eQgi)USj)xnMNT!!PWB<o
+zTR;{Ri(%0=mD*)*Pt6a=I~FNPahWI;--S=xaO6WKVd}0|;xo^TR3l`~y@1oVR7vMf
+zmzS+?;MOWd`aqfAc~K{y1!QII99T%)_C_`<Gu%W~@6}v`R6_u(bW3naO5bf&T9|pV
+z9%J3fk_NX;fkeo*%O-R8RCT1Kmzn&Sdp1>y=1hzdg2bQ%GJ_QRM0qNZ$n*sq`4%Nl
+z=Bf1mUbcVy*#BTF2;-*M3hFJyxR>t5bx<`=J!dpb-9%vJI9JxyyMB#YDxA+UkUPgJ
+zRf@m6yBBwqoxAB`O^*;d4Afe5lC3m&p&?lnmTVk5Q+63w_>aM~i?|MSnr!G8H@Tru
+z;siG}G}ugpNLEokb)!>&<!-ISS4H_VmzsqtXlnDngQo3bh$NX}h7L=ZP<dtv2RGTN
+zt)$_>kW-afhirBwqmaqkc5^G%P<}dgEo)c=etsQOHT_DLU)58YG*@NKJ6Z2k(4rdQ
+zf1xbc?S#6CpXr<`Tm%pbApv%V2Bf{enO-%g%G-uo#Y)r)OgUwNcA_F-t%G*T_|b2+
+zpWZD~d9=Mj6;V%ZG>}(79`WLYz2q^*6tQqXb`zgN*aMFd+M8rHh@@x06n5b|0hH0f
+zzmiExt!dsZU|sX%s(L8<c6eEn0V_e~0TE+E<^lC``EH(MU`}R<VVRXCpg=H&UMg!9
+zisn?j8R?O)3{l0-lZ!e=XCZ(&K6d`uSD&5Sk*H{7{rc*?!D`{3@do712>Yq7oURCN
+zeCSm*Vq*Kn-4}LGl_zRevPOUp0_83c*#nY=Oo1K|Lcx5dS?Qd+MQln1(h3ug=7GR!
+z$X7LM6R<Vv|3_}QMl5kQ1kg|SfrE8IIEZ*jBM2l-R$Vn@x?q<Kl96=G$QF`7+#$&x
+z7&s1L$ml4DM^A86s?4aMc^GL6mG^-GB7+?;76nx;2xMUT0h;(EpHU)Z)iBbmO|d16
+zo5(=r{{2{kFXAgKXZ{f$!anp$4zbsRcx|YWoEe!`Gg&kB3(eUZim;RNEur>mgF&GL
+zZ<1N&RO|*L1GGQwm!f1RgWqGYfhwEGf`u-!lqK^y2yDzAmJp!O)8sK;V<VMK^t@0_
+z<yu*ulvOh!NZ%#$&cMTLC+Z)p5Gd<`|A4*rgk&a*skoj1i&AtIl9|*Jg)WrUP$V3q
+zth6542e}`#0404O2%e)5ps*3UHQVV0V!#R~SWSnRSxu5u$Tucw=TZTYtu$gAWm~&Q
+z8`xa)Yc4v0=KMPR#Acii&~5*vk<)LyA=}>6>F2$!KW}{1c;4}<1D2}w^FRba32*0_
+zohgb6ggc0=j#oQoN|wY*mR!=mQ}BM-cPl=s|H0De(k=0lt+0W$dlpK3>MY3u`}jkN
+zf~wgCi!UC(aQxy67hZ@jSb18XFxDjNm(3V!V#b>5#)UV^t6#RvTB~OrjkBdIZ|ilW
+zy$3?Fuy(>dx%q?sgkvj6>x`i+d+o&G$)i(sQ|`FEHL@dZ5DT>9>DFk`qRE3Z^=o4F
+zYoeWxTy2jQx^C;VFzadHY&FTE;$%_jxPG=`-udIN9iJ?k)cx*r$-0HJm9-bG-?EaW
+zsL2EI%0}ud2*7L3wega5w`~RN)@UJTFBxw+_t<GovZ!*Vs6JLyKk1JbHD;T;DtqVA
+zgkw$AxF+gY^D|4K%BEFotfVzw(tf#~?1)4=_asX8M6G+GC3^^LDcwhuT~>AeiEln}
+zdi!4%Lj3r<#<QD0*Ky?wKTGi&T5uJVtd5jUiShZZGmf@vj<%?=E$V249gcI)pLrhk
+zI%XWpVvc2TM`J>XgMBP}Ip}F?(Y4Y|S6Z%@ZcA9UMfq(}%eJJYc*as4vs6!Py>4+%
+z7G1Y2g0wScX_#`$#>1{zR<R8UoHhX)hnPic((!;3hQIYYpcW!{QPY{w$)&}a<5X5q
+znblHI0|iQwjBH^q=q=fPXOk9GVw#3@>s{JrO@`VD8Pe%AFg2l3ut*<{W|%=p(~tS;
+zP%v9}flIp>O~`L2%WcS{%fT1X7Bw~qt?9e;B|Be63p0xXqeai0+X&+vPM0x@0!vd+
+zN-Dq_rcGQXP++B*Z%PPOGqWf#P%rsP;9NZPEeS_}qr0KmxK=;z3o&{Caud);=}|z<
+z7(3{Qm&-XJO(Ik%$K_IH{e|~4C_t1PG%Cz$d@n=G-!FHM8QPyYxz*Tyj|uU1luie9
+z%BkbkwJKu{jYNZ-lu>{Slzf>d?0#WaCC4a0t9nMLEXt<ouI#yxp#WvNXBY16kY1U(
+zlzet(6)K3)fH08Ls6oF}t4-Y(vikd={ifE@3J3LsF;}Rk{Istt-6zbP{PRoevS-aN
+zQ$E|bF1w5VqE8BnvWA|D3N&>S>YC#~$Eo-Zxp^4P<v97R^xu`CzaS%Pj5ygY)<pUs
+zKu?APFrg{1dy0bh@L}9HgoMlqr4nX!${7v;2RH(>#cbYx1b<`(|GhHR2E+uYft(Tr
+zH!^t|DR|(olF%Qm8FZ3038(1AAEE)0MY6R=51{bjVKM;PYz9tRwhuC$Az(ZHVf@t@
+zAPsv0#{)s(3Bcjz$2g+}3<Y=7iNUy82M;J{jYxmt24Wmo6osS!HwJykow`^cRZxu{
+z);(F>1vm@Y7-fhf!y1Ktlr20--V-QWzA;sZ*M>6Wrq;+t#9>+!&1uH%1GI<!=nXSH
+z&(J7_b4fgjnWR#=GCx_^LTi{&Q<Z(vy!aU5dNNY>G?kl1!z8=l9|;{JWB#)3QX8Ww
+zJ;%I40Dq-~qS^P9p;6q$Vi;JM3L%t?H4`{GYdK_=Xpm%(kvCx@#UH1N83tw|d!_7>
+zrXWzvvxpJF+Q`PZWSgNXY)b`L*;IuxOJFBWzE~&YmL8I^3crn#NAVMPVI+ZU**X1&
+z8@7cqzdgEqQ{1*0EO)D8d{MM$$(#C#!8dFOOchKonii+4qL%fLtpH!CZ@9AcN;?o3
+z$STOvS5f7}q6u-LD(YAq+4-{q8w`oP>7HEuMt{6=`Dx>L$r&3=9n4sk#4JlDkI|Ke
+zhZ2^xQGRXIvNmaPjO$+MoG6J_HoZAEdEkxb5J*^>qI^@-(sU<!wQ$NGx3@hgdWE*>
+ztvQxTZ<N<e9R23glXb6qPMc;67bMHdlVvp%zVW@Y)wLHpzSS}5n$k>m#jBSm>zB^f
+z)Lq>Dt=+)tT+^EAN4{r^Hf)I3Y$S7`&%X97?s<$Cz+A_P-+TCaVZ+q^sjlfmmpi`~
+zyxzF|df|35hGxHQGZmRn>w)DI&wEhp>`Z$e{H*S>>oVOcnbT>vYV0=(=lxQTK-Dif
+z?b@mvweu&oPOh3V{o#h|HLDP@w)O8gZD}jCiEQMRwtimAmDkTLWYDOJ@l_M834TEu
+zMV-)0te$LR)=7bOu^TB%rj|zQR>du?(?=7Qjws&|wRA9~tS)A$o2<KTSv;jlSQ?^y
+z!!=8TOd85Jlu{H~bffU+n7paCzuCxcIWppm8I*zM1u>N6uWulvd?51eCY=}{)L^oB
+zAmoEQ{O6Rk4D%Me6cQ23%iT5>q<vBh!{V`TNWf+UqK%dgqq9Wz3Qt-{X++s9ve>L>
+zF+yC83)bS;DE+wtS)@(XN>%g+3o=)OSov7L^yjx^`^E)>f#dWCKIChc&ru$J1e=s(
+z!Bz!PKV<dT#xGFy-zD!Vd7qL;qD)5cuyrV339qFHIx{5WdXR$HMK=iJNQeKNcmV$A
+zI*ms2xq;K{)BKz>|CF<R%GG_!&Hp)9jPOr6>tAzQKIK+pqHB#W&ObH(bDX(5G`Dn|
+zws4LGfAOTITC-a-x1JJIpQ@hGRK_%w6BUy!litZCaZSVL+6v8MEXT4r7MyFldr}zc
+zr?Qa}Ar#%Hc|?OpiRR(C#_U|>*XlOJH5)(2A0yNBvf?*s=H!>T{o3rb^ClmgIv!oz
+z5!ZAkH3jNc{(eJT)A+e|rKXjtZ6a^&9FNzzK}~iUmA~H^*EHqN-l$oY&ffeB9<OZ1
+F{y#=2z{mgq
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/models/__pycache__/test_deepseek_v4_1_steering_gpu.cpython-315.pyc b/tests/models/__pycache__/test_deepseek_v4_1_steering_gpu.cpython-315.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..97b7d899835ce88b1b37067a86d4c419e469f23b
+GIT binary patch
+literal 22910
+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
+Jxm_6I{{v0$f+qj~
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/models/__pycache__/test_deepseek_v4_1_steering_identity.cpython-315.pyc b/tests/models/__pycache__/test_deepseek_v4_1_steering_identity.cpython-315.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..78aba50e66eb229d1c6786412eb4ea96d9571cab
+GIT binary patch
+literal 3286
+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
+X|L-X9CyM<oA#U)A)Wz*0aoGL`*oxO`
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/models/__pycache__/test_deepseek_v4_1_steering_profile.cpython-315.pyc b/tests/models/__pycache__/test_deepseek_v4_1_steering_profile.cpython-315.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc6579b2834ee4edaff1ac80ba1c51c494730a29
+GIT binary patch
+literal 17806
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/models/__pycache__/test_deepseek_v4_1_steering_request.cpython-315.pyc b/tests/models/__pycache__/test_deepseek_v4_1_steering_request.cpython-315.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..247e1b04e1b869bf81de5421e1d60217aab4bba2
+GIT binary patch
+literal 19680
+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
+E4>KJ38UO$Q
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/models/__pycache__/test_deepseek_v4_1_steering_rows.cpython-315.pyc b/tests/models/__pycache__/test_deepseek_v4_1_steering_rows.cpython-315.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea22891ffc7bc633cf66c9097ed031d7476d3def
+GIT binary patch
+literal 2979
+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
+DUm{4t
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/models/__pycache__/test_deepseek_v4_1_steering_state.cpython-315.pyc b/tests/models/__pycache__/test_deepseek_v4_1_steering_state.cpython-315.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a716cdec83b87455bcb599541e841f0b9efd1d6
+GIT binary patch
+literal 11962
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/models/steering_test_support.py b/tests/models/steering_test_support.py
+new file mode 100644
+index 0000000..61b696b
+--- /dev/null
++++ b/tests/models/steering_test_support.py
+@@ -0,0 +1,89 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Load CPU contracts without importing the CUDA model package initializer."""
++
++import hashlib
++import importlib.util
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++from safetensors.numpy import save
++
++ROOT = Path(__file__).resolve().parents[2]
++PACKAGE = ROOT / "spark_ds41/steering"
++if "ds41_steering_test" not in sys.modules:
++    spec = importlib.util.spec_from_file_location(
++        "ds41_steering_test",
++        PACKAGE / "__init__.py",
++        submodule_search_locations=[str(PACKAGE)],
++    )
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[spec.name] = module
++    spec.loader.exec_module(module)
++
++from ds41_steering_test.profile import OPERATOR_VERSION, load_profile  # noqa: E402
++
++
++def make_profile(
++    tmp_path, *, changes=None, directions=None, suffix="", dtype="float32"
++):
++    if directions is None:
++        directions = np.eye(8, dtype=dtype)[2:4]
++    metadata = {
++        "schema_version": 1,
++        "operator_version": OPERATOR_VERSION,
++        "profile_name": "test-profile",
++        "model": {
++            "name": "deepseek-v4.1-flash-1214",
++            "revision": "a" * 40,
++            "weight_set": "b" * 64,
++            "tokenizer_revision": "a" * 40,
++            "chat_template_sha256": "c" * 64,
++            "hidden_size": 8,
++            "layer_count": 6,
++        },
++        "scope": "attention",
++        "layers": [2, 3],
++        "alphas": [2.5, 2.5],
++        "directions": {
++            "file": "directions.f32",
++            "dtype": "float32-le",
++            "byte_count": directions.nbytes,
++            "sha256": hashlib.sha256(directions.tobytes()).hexdigest(),
++        },
++        "provenance": {
++            "kind": "extracted",
++            "extraction_tool": "synthetic-test",
++            "extraction_commit": "synthetic-test",
++            "dataset_manifests": {
++                "train": "1" * 64,
++                "validation": "2" * 64,
++                "final": "3" * 64,
++            },
++        },
++    }
++    for key, value in (changes or {}).items():
++        parts = key.split(".")
++        target = metadata
++        for part in parts[:-1]:
++            target = target[part]
++        target[parts[-1]] = value
++    manifest_raw = json.dumps(metadata, allow_nan=True)
++    data = save(
++        {"directions": directions},
++        metadata={
++            "format": "gr8-steering-profile-v1+ds41-attention-v1",
++            "gr8_manifest": manifest_raw,
++            "manifest_sha256": hashlib.sha256(manifest_raw.encode()).hexdigest(),
++        },
++    )
++    path = tmp_path / ("profile" + suffix + ".safetensors")
++    path.write_bytes(data)
++    digest = hashlib.sha256(data).hexdigest()
++    return path, digest
++
++
++def valid_profile(tmp_path):
++    return load_profile(*make_profile(tmp_path))
+diff --git a/tests/models/test_deepseek_v4_1_steering_consume.py b/tests/models/test_deepseek_v4_1_steering_consume.py
+new file mode 100644
+index 0000000..910a66b
+--- /dev/null
++++ b/tests/models/test_deepseek_v4_1_steering_consume.py
+@@ -0,0 +1,414 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Exercise 1214 orchestration on the CPU. No kernel or CUDA graph is launched."""
++
++import ast
++import ctypes
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import numpy as np
++import pytest
++import torch
++
++from tests.models.steering_test_support import ROOT, valid_profile
++from ds41_steering_test.runtime import SteeringRuntime
++
++
++@pytest.fixture
++def host_modules(monkeypatch):
++    from vllm import tilelang_utils
++
++    tilelang_utils._ensure_tilelang_imported()
++    from spark_ds41.tilelang import mhc
++    from spark_ds41.tilelang.collectives import RankOrderParts
++
++    calls = []
++
++    def project(
++        hidden,
++        mode,
++        world,
++        with_aux=False,
++        with_addend=False,
++        bands=1,
++        steering=False,
++    ):
++        def invoke(*args):
++            calls.append(
++                ((hidden, mode, world, with_aux, with_addend, bands, steering), args)
++            )
++
++        return invoke
++
++    def allocate(*shapes):
++        return tuple(torch.empty(shape, dtype=dtype) for shape, dtype in shapes)
++
++    monkeypatch.setattr(mhc, "_project", project)
++    monkeypatch.setattr(mhc, "_finalize", lambda *args: lambda *tensors: None)
++    monkeypatch.setattr(mhc, "retain_cuda_graph_capture_resource", lambda _: None)
++    monkeypatch.setattr(mhc, "_async_sinkhorn_active", lambda: False)
++    monkeypatch.setattr(
++        mhc,
++        "current_workspace_manager",
++        lambda: SimpleNamespace(get_simultaneous=allocate),
++    )
++    monkeypatch.setattr(
++        mhc,
++        "empty_mxfp8",
++        lambda data: SimpleNamespace(
++            values=torch.empty_like(data), scales=torch.empty(data.shape[0], 4)
++        ),
++    )
++    return SimpleNamespace(mhc=mhc, calls=calls, Parts=RankOrderParts)
++
++
++def test_graph_selection_and_warmup_families(host_modules, tmp_path, monkeypatch):
++    from spark_ds41.model.model_state import DeepseekV41ModelState, DefaultModelState
++
++    state = DeepseekV41ModelState.__new__(DeepseekV41ModelState)
++    state.steering = None
++    state.ced_state = state.lookback_token_ids = None
++    state.disk_engram_models = ()
++    monkeypatch.setattr(DefaultModelState, "prepare_dummy_inputs", lambda *_: {})
++    assert state.cudagraph_capture_cases == [0]
++    profile = valid_profile(tmp_path)
++    runtime = state.attention_steering = SteeringRuntime(profile, 4, 12, "cpu")
++    runtime.add_request(0, "stock", None)
++    runtime.add_request(2, "active", {"steering_profile": profile.profile_id})
++    assert state.cudagraph_capture_cases == [0, 1]
++    for reqs, case in [(["stock"], 0), (["active"], 1), (["stock", "active"], 1)]:
++        assert state.cudagraph_dispatch_case(SimpleNamespace(req_ids=reqs)) == case
++        state.cudagraph_capture_hook(case, len(reqs), 8)
++        inputs = state.prepare_dummy_inputs(len(reqs), 8)
++        assert inputs["steering_active"] is bool(case)
++        if case:
++            assert not torch.any(inputs["steering_scales"])
++            assert inputs["steering_scales"].data_ptr() == runtime.row_scales.data_ptr()
++        else:
++            assert "steering_scales" not in inputs
++    state.reset_cudagraph_capture_hook()
++    assert state.prepare_dummy_inputs(1, 8)["steering_active"] is False
++    with pytest.raises(ValueError, match="unregistered"):
++        state.cudagraph_dispatch_case(SimpleNamespace(req_ids=["missing"]))
++
++
++@pytest.mark.parametrize("world", [1, 4])
++def test_real_consumer_selects_dots_or_sp_scratch(host_modules, monkeypatch, world):
++    from spark_ds41.steering import ops
++
++    writer = torch.zeros((3, 128), dtype=torch.bfloat16)
++    source = writer if world == 1 else host_modules.Parts(writer.repeat(4, 1, 1))
++    direction, scales, dots = torch.ones(128), torch.ones(3), torch.empty(8, 2)
++    scratch = torch.empty(8, 128, dtype=torch.bfloat16)
++    projected, folded = Mock(), Mock()
++    monkeypatch.setattr(ops, "projection_dot", projected)
++    monkeypatch.setattr(ops, "project_parts", folded)
++    result, controls = ops.prepare_consumer(
++        source, direction, scales, dots, scratch, 2.5
++    )
++    if world == 1:
++        projected.assert_called_once()
++        folded.assert_not_called()
++        assert controls["steering_dots"].shape == (3, 2)
++        assert controls["steering_dots"].data_ptr() == dots.data_ptr()
++        assert result is writer
++    else:
++        folded.assert_called_once()
++        projected.assert_not_called()
++        assert controls == {}
++        assert result.shape == writer.shape and result.data_ptr() == scratch.data_ptr()
++
++
++@pytest.mark.parametrize("world", [1, 4])
++def test_actual_mhc_keeps_original_writer_and_stock_kernel_abi(host_modules, world):
++    h = host_modules
++    layer = h.mhc.TileLangMHC(
++        SimpleNamespace(
++            hc_mult=4,
++            hidden_size=128,
++            rms_norm_eps=1e-6,
++            hc_eps=1e-6,
++            hc_sinkhorn_iters=2,
++        )
++    )
++    residual = torch.zeros(3, 4, 128, dtype=torch.bfloat16)
++    writer = torch.zeros((3, 128) if world == 1 else (4, 3, 128), dtype=torch.bfloat16)
++    source = writer if world == 1 else h.Parts(writer)
++    post, comb, pre = torch.zeros(3, 4), torch.zeros(3, 4, 4), torch.zeros(3, 4)
++    args = (
++        source,
++        residual,
++        post,
++        comb,
++        torch.zeros(24, 512),
++        torch.zeros(3),
++        torch.zeros(24),
++        torch.ones(128, dtype=torch.bfloat16),
++        pre,
++    )
++    h.calls.clear()
++    layer.post_pre(*args)
++    key, inputs = h.calls[-1]
++    assert key == (128, "post_pre", world, False, False, 1, False) and len(inputs) == 11
++    assert inputs[0].data_ptr() == writer.data_ptr()
++    direction, scales, dots = torch.zeros(128), torch.ones(3), torch.zeros(3, 2)
++    layer.post_pre(
++        *args,
++        steering_direction=direction,
++        steering_scales=scales,
++        steering_dots=dots,
++        steering_alpha=2.5,
++    )
++    key, inputs = h.calls[-1]
++    assert key == (128, "post_pre", world, False, False, 1, True) and len(inputs) == 15
++    assert inputs[0].data_ptr() == writer.data_ptr()
++    assert inputs[-4] is direction and inputs[-3] is scales and inputs[-2] is dots
++    with pytest.raises(ValueError, match="controls require a direction"):
++        layer.post_pre(*args, steering_scales=scales)
++
++
++def test_1221_mhc_bypasses_fast_paths_when_steering_active(host_modules, monkeypatch):
++    """Active steering bypasses fused-norm and chunked-prefill fast paths without
++    blocking them for unsteered steps."""
++    h = host_modules
++    fused_calls = []
++    monkeypatch.setattr(h.mhc, "_async_sinkhorn_active", lambda: True)
++    monkeypatch.setattr(h.mhc, "_device_sm_count", lambda _dev: 64)
++    monkeypatch.setattr(
++        h.mhc,
++        "_project_fused_norm",
++        lambda *args: lambda *t: fused_calls.append(args),
++    )
++    monkeypatch.setattr(h.mhc, "_finalize_sinkhorn", lambda *args: lambda *t: None)
++    monkeypatch.setattr(h.mhc, "_finalize_norm", lambda *args: lambda *t: None)
++    layer = h.mhc.TileLangMHC(
++        SimpleNamespace(
++            hc_mult=4,
++            hidden_size=128,
++            rms_norm_eps=1e-6,
++            hc_eps=1e-6,
++            hc_sinkhorn_iters=2,
++        )
++    )
++    residual = torch.zeros(3, 4, 128, dtype=torch.bfloat16)
++    writer = torch.zeros(3, 128, dtype=torch.bfloat16)
++    post, comb, pre = torch.zeros(3, 4), torch.zeros(3, 4, 4), torch.zeros(3, 4)
++    direction, scales, dots = torch.zeros(128), torch.ones(3), torch.zeros(3, 2)
++    h.calls.clear()
++    layer.post_pre(
++        writer,
++        residual,
++        post,
++        comb,
++        torch.zeros(24, 512),
++        torch.zeros(3),
++        torch.zeros(24),
++        torch.ones(128, dtype=torch.bfloat16),
++        pre,
++        steering_direction=direction,
++        steering_scales=scales,
++        steering_dots=dots,
++        steering_alpha=2.5,
++    )
++    assert not fused_calls
++    assert h.calls[-1][0] == (128, "post_pre", 1, False, False, 1, True)
++
++
++def test_1221_paused_prefill_carry_tracks_steering_fields():
++    from spark_ds41.model.model import PausedPrefillCarry
++
++    dummy = torch.zeros(1)
++    scales = torch.tensor([0.5, 1.0], dtype=torch.float32)
++    carry = PausedPrefillCarry(
++        req_id="r1",
++        next_layer=2,
++        full_num_tokens=2,
++        residual=dummy,
++        hidden_states=dummy,
++        post_mix=dummy,
++        res_mix=dummy,
++        pre_mix=dummy,
++        steering_active=True,
++        steering_full_scales=scales.clone(),
++    )
++    scales.zero_()
++    assert carry.steering_active is True
++    assert carry.steering_full_scales.tolist() == [0.5, 1.0]
++
++
++@pytest.mark.parametrize("dose", [0, 0.25, 0.5, 0.75, 1, 2, 4])
++def test_actual_consumer_formula_matches_fp64_and_skips_zero_loads(dose):
++    # Run the macro body with explicit host IEEE operations, not a second
++    # transcription of the projection algorithm.
++    source = ROOT / "spark_ds41/steering/consume.py"
++    tree = ast.parse(source.read_text())
++    fn = next(
++        n
++        for n in tree.body
++        if isinstance(n, ast.FunctionDef) and n.name == "project_columns"
++    )
++    fn.decorator_list = []
++    scope = {"T": SimpleNamespace()}
++    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), "exec"), scope)
++    fma = ctypes.CDLL(None).fmaf
++    fma.argtypes, fma.restype = [ctypes.c_float] * 3, ctypes.c_float
++    T = scope["T"]
++    T.float32, T.bfloat16 = np.float32, torch.bfloat16
++    T.unroll, T.abs = range, abs
++    T.Cast = lambda dtype, x: (
++        float(torch.tensor(float(x), dtype=dtype))
++        if dtype is torch.bfloat16
++        else np.float32(x)
++    )
++    T.ieee_add = lambda a, b: np.float32(np.float32(a) + np.float32(b))
++    T.ieee_sub = lambda a, b: np.float32(np.float32(a) - np.float32(b))
++    T.ieee_mul = lambda a, b: np.float32(np.float32(a) * np.float32(b))
++    T.ieee_fmaf = lambda a, b, c: np.float32(fma(float(a), float(b), float(c)))
++    gen = torch.Generator().manual_seed(1729)
++    original = torch.randn(128, generator=gen, dtype=torch.bfloat16)
++    direction = torch.randn(128, generator=gen).numpy()
++    direction /= np.linalg.norm(direction.astype(np.float64))
++    scalar = original.double().numpy() @ direction.astype(np.float64)
++    hi = np.float32(scalar)
++    dots = np.array([[hi, np.float32(scalar - float(hi))]])
++    actual = original.float().numpy().copy()
++    if dose == 0:
++        actual[:3] = [-0.0, np.nan, np.inf]
++        before = actual.view(np.uint32).copy()
++
++        class Unreadable:
++            def __getitem__(self, key):
++                pytest.fail("Zero rows must not read direction or dot")
++
++        direction = dots = Unreadable()
++    scope["project_columns"](
++        actual,
++        direction,
++        np.array([dose], np.float32),
++        dots,
++        np.float32(2.5),
++        0,
++        0,
++        128,
++    )
++    if dose == 0:
++        np.testing.assert_array_equal(actual.view(np.uint32), before)
++    else:
++        expected = torch.tensor(
++            original.double().numpy()
++            - dose * 2.5 * direction.astype(np.float64) * scalar,
++            dtype=torch.bfloat16,
++        )
++        observed = torch.tensor(actual, dtype=torch.bfloat16)
++        spacing = (
++            (
++                torch.nextafter(expected, torch.full_like(expected, float("inf")))
++                - expected
++            )
++            .abs()
++            .float()
++        )
++        assert ((observed.float() - expected.float()).abs() <= 2 * spacing).all()
++
++
++@pytest.mark.parametrize("wrapper", ["causal", "vision"])
++@pytest.mark.parametrize("scale", [0, 1, 4])
++def test_1214_late_admission_hook_preserves_steering_inputs(tmp_path, wrapper, scale):
++    """Real LayerProgress host hooks with CPU tensors/events; no CUDA replay proof."""
++    from spark_ds41.worker.late_admission import LayerProgress
++
++    trace = []
++
++    class Layer(torch.nn.Module):
++        def forward(self, x):
++            trace.append("layer")
++            return x + 1
++
++    inner = torch.nn.Module()
++    inner.layers = torch.nn.ModuleList([Layer(), Layer(), Layer()])
++    model = torch.nn.Module()
++    if wrapper == "vision":
++        model.language_model = torch.nn.Module()
++        model.language_model.model = inner
++    else:
++        model.model = inner
++    event = SimpleNamespace(
++        record=lambda: trace.append("event"),
++        synchronize=lambda: trace.append("wait"),
++    )
++    progress = LayerProgress(model, 1, event_factory=lambda: event)
++    profile = valid_profile(tmp_path)
++    runtime = SteeringRuntime(profile, 2, 8, "cpu")
++    runtime.add_request(
++        1, "r", {"steering_profile": profile.profile_id, "steering_scale": scale}
++    )
++    batch = SimpleNamespace(
++        num_reqs=1,
++        req_ids=["r"],
++        idx_mapping_np=np.array([1]),
++        num_tokens_after_padding=4,
++        query_start_loc=torch.tensor([0, 2]),
++        is_padding=torch.tensor([False, False, True, True]),
++    )
++    for _ in range(2):
++        inputs = runtime.model_inputs(batch)
++        assert inputs["steering_active"] == bool(scale)
++        if scale:
++            assert inputs["steering_scales"].tolist() == [scale, scale, 0, 0]
++        x = torch.zeros(2)
++        for layer in inner.layers:
++            x = layer(x)
++        assert torch.equal(x, torch.full((2,), 3.0))
++        assert progress.reply().get_output() is None
++    assert trace == ["layer", "event", "layer", "layer", "wait"] * 2
++    assert runtime.requests["r"][1].scale == scale
++
++
++@pytest.mark.parametrize("drafts", [0, 2, 5])
++@pytest.mark.parametrize("scale", [0, 1, 4])
++def test_1214_draft_zero_keeps_controls_on_final_input_rows(tmp_path, drafts, scale):
++    """Exercise the actual draft-zero splitter and ragged row controls together.
++
++    This is a host layout contract, not execution of sink sampling or KV rollback.
++    """
++    from spark_ds41.runner.mixin import SparkModelRunnerMixin
++
++    runner = SparkModelRunnerMixin.__new__(SparkModelRunnerMixin)
++    spec = {"r": [700, *range(drafts)], "stock": [800, 801]}
++    output = SimpleNamespace(
++        scheduled_spec_decode_tokens=spec, sink_draft_zero_req_ids={"r"}
++    )
++    expected = {"stock": [800, 801]}
++    if drafts:
++        expected["r"] = list(range(drafts))
++    assert runner._drafter_spec_tokens(output) == expected
++    assert spec["r"] == [700, *range(drafts)]  # does not mutate the scheduler
++    profile = valid_profile(tmp_path)
++    runtime = SteeringRuntime(profile, 3, 32, "cpu")
++    runtime.add_request(
++        2, "r", {"steering_profile": profile.profile_id, "steering_scale": scale}
++    )
++    runtime.add_request(0, "stock", None)
++    # Includes row zero regardless of how many drafter-only tokens remain.
++    for row_count in (drafts + 1, 1):
++        batch = SimpleNamespace(
++            num_reqs=2,
++            req_ids=["stock", "r"],
++            idx_mapping_np=np.array([0, 2]),
++            num_tokens_after_padding=16,
++            query_start_loc=torch.tensor([0, 2, 2 + row_count]),
++            is_padding=torch.tensor(
++                [False] * (2 + row_count) + [True] * (14 - row_count)
++            ),
++        )
++        inputs = runtime.model_inputs(batch)
++        assert inputs["steering_active"] == bool(scale)
++        if scale:
++            assert inputs["steering_scales"].tolist() == [0, 0] + [
++                scale
++            ] * row_count + [0] * (14 - row_count)
++    runtime.remove_request("r")
++    runtime.add_request(2, "next", None)
++    assert runtime.input_variant(["next", "stock"]) == 0
++    assert runtime.request_scales[2] == 0
+diff --git a/tests/models/test_deepseek_v4_1_steering_gpu.py b/tests/models/test_deepseek_v4_1_steering_gpu.py
+new file mode 100644
+index 0000000..c22020e
+--- /dev/null
++++ b/tests/models/test_deepseek_v4_1_steering_gpu.py
+@@ -0,0 +1,308 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Synthetic GPU contract checks, independent of checkpoint behavioral scores."""
++
++import pytest
++import torch
++
++pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
++
++
++@pytest.fixture(scope="module")
++def kernels():
++    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
++    from spark_ds41.steering import ops, row_kernel
++
++    registry = JitWarmupRegistry(None)
++    with registry.activate():
++        ops.register_projection_warmups(5120)
++        ops.register_dot_warmups(5120)
++        row_kernel.register_row_warmup()
++    registry.warmup()
++    return ops, row_kernel
++
++
++@pytest.mark.parametrize("rows", [1, 3, 16, 96, 127, 128, 129, 205, 8191, 8192])
++@pytest.mark.parametrize("world", [1, 4])
++def test_projection_fp64_oracle_and_stock_rows(kernels, rows, world):
++    from spark_ds41.steering.reference import (
++        project_reference,
++        rank_order_reference,
++    )
++
++    ops, _ = kernels
++    generator = torch.Generator(device="cuda").manual_seed(1729)
++    source = torch.randn(
++        (world, rows, 5120), device="cuda", generator=generator, dtype=torch.bfloat16
++    )
++    direction = torch.randn(5120, device="cuda", generator=generator)
++    direction /= direction.double().norm().float()
++    scales = (torch.arange(rows, device="cuda") % 5).float() / 4
++    scales[-1] = 4.0
++    writer = source[0].clone() if world == 1 else rank_order_reference(source)
++    expected = project_reference(writer, direction, scales, 2.5, fp64=True)
++    actual = writer.clone()
++    if world == 1:
++        ops.project_writer(actual, direction, scales, 2.5)
++    else:
++        ops.project_parts(source, direction, scales, actual, 2.5)
++    zero = scales == 0
++    assert torch.equal(actual[zero].view(torch.int16), writer[zero].view(torch.int16))
++    spacing = (
++        (torch.nextafter(expected, torch.full_like(expected, float("inf"))) - expected)
++        .abs()
++        .float()
++    )
++    error = (actual.float() - expected.float()).abs()
++    assert (error <= 2 * spacing).all(), (error / spacing.clamp_min(1e-38)).max().item()
++    # Different row buckets and neighbours cannot change a row reduction.
++    single = writer[-1:].clone()
++    ops.project_writer(single, direction, scales[-1:].contiguous(), 2.5)
++    assert torch.equal(single.view(torch.int16), actual[-1:].view(torch.int16))
++
++
++def test_rows_graph_replay_reuses_controls_and_output(kernels):
++    ops, row_kernel = kernels
++    n, hidden = 128, 5120
++    source = torch.randn(n, hidden, device="cuda", dtype=torch.bfloat16)
++    writer = source.clone()
++    direction = torch.randn(hidden, device="cuda")
++    direction /= direction.double().norm().float()
++    requests = torch.tensor([0.0, 0.25, 0.5, 1.0], device="cuda")
++    slots = torch.tensor([3, 0, 2, 1], device="cuda", dtype=torch.int64)
++    offsets = torch.tensor([0, 3, 3, 5, 8], device="cuda", dtype=torch.int32)
++    padding = torch.arange(n, device="cuda") >= 7
++    rows = torch.zeros(n, device="cuda")
++
++    def step():
++        writer.copy_(source)
++        row_kernel.fill_row_scales(requests, slots, offsets, padding, rows, 4, n)
++        ops.project_writer(writer, direction, rows, 2.5)
++
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        step()
++    torch.cuda.current_stream().wait_stream(stream)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        step()
++    pointers = [t.data_ptr() for t in (writer, requests, rows)]
++    from spark_ds41.steering.reference import project_reference
++
++    for dose in range(101):
++        requests.fill_(dose / 100)
++        graph.replay()
++        expected_scales = torch.zeros_like(rows)
++        expected_scales[:7] = dose / 100
++        torch.testing.assert_close(rows, expected_scales, rtol=0, atol=0)
++        expected = project_reference(source, direction, expected_scales, 2.5)
++        torch.testing.assert_close(writer, expected, rtol=0.016, atol=0.0001)
++        assert pointers == [t.data_ptr() for t in (writer, requests, rows)]
++
++
++@pytest.mark.parametrize("world", [1, 4])
++def test_zero_layer_alpha_preserves_stock_writer_bits(kernels, world):
++    from spark_ds41.steering.reference import rank_order_reference
++
++    ops, _ = kernels
++    parts = torch.randn(world, 3, 5120, device="cuda", dtype=torch.bfloat16)
++    expected = parts[0].clone() if world == 1 else rank_order_reference(parts)
++    if world == 1:
++        expected[0, :3] = torch.tensor(
++            [-0.0, float("nan"), float("inf")], device="cuda", dtype=torch.bfloat16
++        )
++    actual = expected.clone()
++    direction = torch.zeros(5120, device="cuda")
++    direction[0] = 1
++    scales = torch.full((3,), 4.0, device="cuda")
++    if world == 1:
++        ops.project_writer(actual, direction, scales, 0.0)
++    else:
++        ops.project_parts(parts, direction, scales, actual, 0.0)
++    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
++
++
++def test_native_dummy_batch_does_not_own_real_slots(kernels):
++    from types import SimpleNamespace
++
++    from spark_ds41.steering.runtime import SteeringRuntime
++    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
++
++    runtime = SteeringRuntime(
++        SimpleNamespace(profile_id="p", identity="a" * 64, hidden_size=5120),
++        4,
++        32,
++        "cuda",
++    )
++    runtime.add_request(0, "live", {"steering_profile": "p", "steering_scale": 0.75})
++    batch = InputBatch.make_dummy(1, 16, InputBuffers(4, 32, torch.device("cuda")))
++    assert batch.is_dummy
++    assert not runtime.prepare(batch).any()
++    batch.is_dummy = False
++    batch.is_padding.fill_(False)
++    batch.req_ids = ["live"]
++    assert (runtime.prepare(batch) == 0.75).all()
++    batch.req_ids = ["_dummy_req_0"]
++    with pytest.raises(ValueError, match="unregistered"):
++        runtime.prepare(batch)
++
++
++@pytest.mark.usefixtures("default_vllm_config")
++@pytest.mark.parametrize("rows", [3, 16, 96, 129])
++def test_fused_consumer_graph_matches_independent_projection(
++    kernels, monkeypatch, rows
++):
++    """The actual TileLang fold and one active graph must survive dose changes."""
++    if torch.cuda.get_device_capability()[0] != 12:
++        pytest.skip("DeepSeek mHC target requires SM12x")
++    from types import SimpleNamespace
++
++    from spark_ds41.tilelang.mhc import TileLangMHC
++    from vllm.v1.worker.workspace import (
++        collect_cuda_graph_capture_resources,
++        init_workspace_manager,
++        is_workspace_manager_initialized,
++        reset_workspace_manager,
++    )
++
++    owned_workspace = not is_workspace_manager_initialized()
++    if owned_workspace:
++        init_workspace_manager(torch.device("cuda"))
++    ops, _ = kernels
++    h = 5120
++    gen = torch.Generator(device="cuda").manual_seed(1729)
++    writer = torch.randn(rows, h, device="cuda", dtype=torch.bfloat16, generator=gen)
++    residual = torch.randn(
++        rows, 4, h, device="cuda", dtype=torch.bfloat16, generator=gen
++    )
++    direction = torch.randn(h, device="cuda", generator=gen)
++    direction /= direction.double().norm().float()
++    scales = torch.zeros(rows, device="cuda")
++    dots = torch.full((rows, 2), float("nan"), device="cuda")
++    layer = TileLangMHC(
++        SimpleNamespace(
++            hc_mult=4,
++            hidden_size=h,
++            rms_norm_eps=1e-6,
++            hc_eps=1e-6,
++            hc_sinkhorn_iters=20,
++        )
++    )
++    layer.steering_enabled = True
++    monkeypatch.setattr(
++        layer,
++        "_entries",
++        lambda: [(mode, 1) for mode in ("pre", "post_pre", "broadcast")],
++    )
++    layer.declare_kernels()
++    post = torch.rand(rows, 4, device="cuda", generator=gen)
++    comb = torch.rand(rows, 4, 4, device="cuda", generator=gen)
++    fn = torch.randn(24, 4 * h, device="cuda", generator=gen) / (4 * h) ** 0.5
++    norm = torch.ones(h, device="cuda", dtype=torch.bfloat16)
++    params = (
++        residual,
++        post,
++        comb,
++        fn,
++        torch.ones(3, device="cuda"),
++        torch.zeros(24, device="cuda"),
++        norm,
++        post,
++    )
++
++    def fused():
++        controls = ops.prepare_consumer(writer, direction, scales, dots, None, 2.5)[1]
++        return layer.post_pre(writer, *params, **controls)
++
++    try:
++        stream = torch.cuda.Stream()
++        stream.wait_stream(torch.cuda.current_stream())
++        with torch.cuda.stream(stream):
++            fused()
++        torch.cuda.current_stream().wait_stream(stream)
++        graph = torch.cuda.CUDAGraph()
++        with (
++            collect_cuda_graph_capture_resources() as resources,
++            torch.cuda.graph(graph),
++        ):
++            observed = fused()
++
++        def buffers(result):
++            *states, mxfp8 = result
++            tokens = mxfp8.rows.shape[0]
++            # Compare the live token rows of the tiled MXFP8 storage.
++            return [*states, mxfp8.rows, mxfp8.values[:tokens], mxfp8.scales[:tokens]]
++
++        pointers = [t.data_ptr() for t in buffers(observed)] + [dots.data_ptr()]
++        for i in range(101):
++            scales.fill_(4 * i / 100)
++            scales[0] = 0  # mixed rows, including poisoned but unread dot entries
++            graph.replay()
++            projected = writer.clone()
++            ops.project_writer(projected, direction, scales, 2.5)
++            expected = layer.post_pre(projected, *params)
++            for actual, oracle in zip(buffers(observed), buffers(expected)):
++                torch.testing.assert_close(actual, oracle, rtol=0, atol=0)
++            assert pointers == [t.data_ptr() for t in buffers(observed)] + [
++                dots.data_ptr()
++            ]
++        assert resources  # owns the captured mHC workspace for graph's lifetime
++    finally:
++        if owned_workspace:
++            reset_workspace_manager()
++
++
++@pytest.mark.parametrize("requests", [1, 2, 4, 16])
++def test_row_layout_changes_without_recapture(kernels, requests):
++    """A zero-length query or padded row never inherits another request's dose."""
++    _, row_kernel = kernels
++    doses = torch.arange(requests, device="cuda", dtype=torch.float32) / 4
++    slots = torch.arange(requests, device="cuda", dtype=torch.int64)
++    offsets = torch.arange(requests + 1, device="cuda", dtype=torch.int32) * 2
++    tokens = 2 * requests + 5
++    pad = torch.zeros(tokens, device="cuda", dtype=torch.bool)
++    rows = torch.full((tokens + 3,), -1.0, device="cuda")
++
++    def fill():
++        row_kernel.fill_row_scales(doses, slots, offsets, pad, rows, requests, tokens)
++
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        fill()
++    torch.cuda.current_stream().wait_stream(stream)
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        fill()
++    for step in range(9):
++        lengths = [(i + step) % 3 for i in range(requests)]
++        index = [(i + step) % requests for i in range(requests)]
++        slots.copy_(torch.tensor(index, device="cuda"))
++        values = [0]
++        expected = torch.zeros(tokens, device="cuda")
++        for i, size in enumerate(lengths):
++            expected[values[-1]:values[-1] + size] = (index[i] + 1) / 4
++            values.append(values[-1] + size)
++        offsets.copy_(torch.tensor(values, dtype=torch.int32, device="cuda"))
++        mask = (torch.arange(tokens, device="cuda") + step) % 5 == 0
++        pad.copy_(mask)
++        expected[mask] = 0
++        doses.copy_((torch.arange(requests, device="cuda") + 1).float() / 4)
++        graph.replay()
++        assert torch.equal(rows[:tokens], expected)
++        assert (rows[tokens:] == -1).all()
++
++
++def test_dot_keeps_inactive_rows_untouched_and_resolves_cancellation(kernels):
++    ops, _ = kernels
++    writer = torch.ones((3, 5120), dtype=torch.bfloat16, device="cuda")
++    direction = torch.zeros(5120, device="cuda")
++    direction[0], direction[1], direction[-1] = 1.0, 2.0**-28, -1.0
++    writer[1].fill_(float("nan"))
++    dots = torch.full((3, 2), float("nan"), device="cuda")
++    # Pass an unaligned scale slice as seen in sequence-parallel shards.
++    scales = torch.tensor([0.0, 1.0, 0.0, 4.0], device="cuda")[1:]
++    ops.projection_dot(writer.unsqueeze(0), direction, scales, dots)
++    assert torch.isnan(dots[1]).all()
++    assert (dots[[0, 2]].double().sum(1) == 2.0**-28).all()
+diff --git a/tests/models/test_deepseek_v4_1_steering_identity.py b/tests/models/test_deepseek_v4_1_steering_identity.py
+new file mode 100644
+index 0000000..1e6b61c
+--- /dev/null
++++ b/tests/models/test_deepseek_v4_1_steering_identity.py
+@@ -0,0 +1,57 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import json
++
++import pytest
++
++from tests.models import steering_test_support  # noqa: F401
++
++# The helper installs this isolated package before its contracts are imported.
++# isort: off
++from ds41_steering_test.profile import model_identity
++# isort: on
++
++
++def test_checkpoint_identity_binds_content_not_replica_metadata(tmp_path):
++    """Replicas share cache identity; a single changed weight digest does not."""
++    for name in ("config.json", "tokenizer.json", "tokenizer_config.json"):
++        (tmp_path / name).write_text("{}")
++    (tmp_path / "model.safetensors.index.json").write_text(
++        json.dumps({"weight_map": {"layer.weight": "model-00001.safetensors"}})
++    )
++    inventory = {
++        "schema_version": 1,
++        "algorithm": "sha256",
++        "coverage": "complete",
++        "files": {
++            "model-00001.safetensors": {
++                "size": 100,
++                "sha256": "a" * 64,
++                "file_identity": [1, 2, 100],
++            }
++        },
++    }
++    path = tmp_path / "model-file-hashes.json"
++    path.write_text(json.dumps(inventory))
++    first = model_identity(tmp_path)
++    shard = tmp_path / "model-00001.safetensors"
++    with pytest.raises(ValueError, match="missing or different size"):
++        model_identity(tmp_path, inventory_path=path)
++    shard.write_bytes(bytes(100))
++    assert model_identity(tmp_path, inventory_path=path) == first
++    shard.write_bytes(bytes(101))
++    with pytest.raises(ValueError, match="missing or different size"):
++        model_identity(tmp_path, inventory_path=path)
++    inventory.update(
++        hostname="another-rank", timestamp_utc="later", root_directory="/other"
++    )
++    inventory["files"]["model-00001.safetensors"]["file_identity"] = [2, 3, 100]
++    path.write_text(json.dumps(inventory))
++    assert first == model_identity(tmp_path)
++    inventory["files"]["model-00001.safetensors"]["sha256"] = "b" * 64
++    path.write_text(json.dumps(inventory))
++    assert first != model_identity(tmp_path)
++    del inventory["files"]["model-00001.safetensors"]
++    path.write_text(json.dumps(inventory))
++    with pytest.raises(ValueError, match="missing"):
++        model_identity(tmp_path)
+diff --git a/tests/models/test_deepseek_v4_1_steering_profile.py b/tests/models/test_deepseek_v4_1_steering_profile.py
+new file mode 100644
+index 0000000..2a77136
+--- /dev/null
++++ b/tests/models/test_deepseek_v4_1_steering_profile.py
+@@ -0,0 +1,268 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import hashlib
++import json
++import struct
++
++import numpy as np
++import pytest
++
++from tests.models.steering_test_support import make_profile
++
++# The helper installs this isolated package before its contracts are imported.
++# isort: off
++from ds41_steering_test.profile import load_profile
++from ds41_steering_test import artifact
++# isort: on
++
++
++def test_profile_identity_and_readonly_payload(tmp_path):
++    path, digest = make_profile(tmp_path)
++    p = load_profile(
++        path,
++        digest,
++        expected_model_identity="b" * 64,
++        expected_template_identity="c" * 64,
++    )
++    assert p.layers == (2, 3) and p.hidden_size == 8
++    assert p.directions.dtype == np.float32
++    assert not p.directions.flags.writeable
++    assert len(p.identity) == 64
++    with pytest.raises(ValueError):
++        load_profile(path, digest, expected_model_identity="e" * 64)
++    with pytest.raises(ValueError):
++        load_profile(path, digest, expected_template_identity="e" * 64)
++    p2 = load_profile(
++        *make_profile(tmp_path, changes={"alphas": [1.0, 2.5]}, suffix="2")
++    )
++    assert p2.schedule_sha256 != p.schedule_sha256
++    assert p2.identity != p.identity
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        {"schema_version": True},
++        {"schema_version": 2},
++        {"operator_version": "unknown"},
++        {"profile_name": "../bad"},
++        {"model.revision": "wrong"},
++        {"model.weight_set": "bad"},
++        {"model.chat_template_sha256": None},
++        {"layers": []},
++        {"layers": [2, 2]},
++        {"layers": [3, 2]},
++        {"layers": [True, 3]},
++        {"layers": [-1, 3]},
++        {"layers": [2, 6]},
++        {"alphas": [2.5]},
++        {"alphas": [True, 2.5]},
++        {"alphas": [float("nan"), 2.5]},
++        {"alphas": [float("inf"), 2.5]},
++        {"alphas": [4.00000001, 2.5]},
++        {"model.hidden_size": True},
++        {"model.layer_count": 257},
++        {"directions.sha256": "0" * 64},
++        {"provenance": {}},
++        {"unexpected": 1},
++    ],
++)
++def test_invalid_metadata(tmp_path, changes):
++    with pytest.raises(ValueError):
++        load_profile(*make_profile(tmp_path, changes=changes))
++
++
++@pytest.mark.parametrize("mode", ["zero", "nonunit", "nan", "inf", "shape", "dtype"])
++def test_invalid_directions(tmp_path, mode):
++    d = np.eye(8, dtype=np.float32)[2:4].copy()
++    if mode == "zero":
++        d[0] = 0
++    if mode == "nonunit":
++        d[0] *= 2
++    if mode == "nan":
++        d[0, 0] = np.nan
++    if mode == "inf":
++        d[0, 0] = np.inf
++    if mode == "shape":
++        d = d[:, :4]
++    if mode == "dtype":
++        d = d.astype(np.float16)
++    with pytest.raises(ValueError):
++        load_profile(*make_profile(tmp_path, directions=d))
++
++
++def test_corrupt_truncated_trailing_and_duplicate_header(tmp_path):
++    path, digest = make_profile(tmp_path)
++    original = path.read_bytes()
++    path.write_bytes(original[:-1])
++    with pytest.raises(ValueError):
++        load_profile(path, digest)
++    data = original + b"extra"
++    path.write_bytes(data)
++    with pytest.raises(ValueError):
++        load_profile(path, hashlib.sha256(data).hexdigest())
++    size = struct.unpack("<Q", original[:8])[0]
++    header = json.loads(original[8 : 8 + size])
++    text = json.dumps(header)[:-1] + ',"directions":{}}'
++    raw = text.encode()
++    raw += b" " * (-len(raw) % 8)
++    data = struct.pack("<Q", len(raw)) + raw + original[8 + size :]
++    path.write_bytes(data)
++    with pytest.raises(ValueError, match="[Dd]uplicate"):
++        load_profile(path, hashlib.sha256(data).hexdigest())
++
++
++def test_materialization_preserves_exact_manifest_and_repackages_identically(tmp_path):
++    path, digest = make_profile(tmp_path)
++    manifest, payload, raw = artifact.read_artifact(path, digest)
++    source = tmp_path / "source"
++    source.mkdir()
++    raw += b"\n\n"
++    (source / "manifest.json").write_bytes(raw)
++    (source / "directions.f32").write_bytes(payload)
++    first, second = tmp_path / "first.safetensors", tmp_path / "second.safetensors"
++    artifact.pack(source, first)
++    artifact.pack(source, second)
++    assert first.read_bytes() == second.read_bytes()
++    destination = tmp_path / "materialized"
++    assert artifact.unpack(first, destination) == manifest
++    assert (destination / "manifest.json").read_bytes() == raw
++    assert (destination / "directions.f32").read_bytes() == payload
++    assert artifact.unpack(first, destination) == manifest
++    artifact.pack(destination, second)
++    assert first.read_bytes() == second.read_bytes()
++    got = load_profile(first, hashlib.sha256(first.read_bytes()).hexdigest())
++    assert got.manifest_sha256 == hashlib.sha256(raw).hexdigest()
++    assert load_profile(destination, got.manifest_sha256).identity == got.identity
++    with pytest.raises(ValueError, match="manifest SHA-256"):
++        load_profile(destination, "0" * 64)
++    assert got.identity != load_profile(path, digest).identity
++    assert got.schedule_sha256 == load_profile(path, digest).schedule_sha256
++    (destination / "manifest.json").write_bytes(b"previous")
++    with pytest.raises(ValueError, match="different profile"):
++        artifact.unpack(first, destination)
++    assert (destination / "manifest.json").read_bytes() == b"previous"
++
++
++def test_imported_provenance_records_unknown_datasets_without_inventing_extraction(
++    tmp_path,
++):
++    imported = {
++        "kind": "imported",
++        "source": {
++            "repository": "synthetic/test",
++            "revision": "d" * 40,
++            "license": "synthetic-test",
++            "directions": {"file": "d.pt", "sha256": "e" * 64, "tensor": "projected"},
++            "schedule": {"file": "s.txt", "sha256": "f" * 64, "value": "attention"},
++        },
++        "conversion": {"tool": "synthetic-test", "sha256": "0" * 64},
++        "dataset_manifests": None,
++    }
++    path, digest = make_profile(tmp_path, changes={"provenance": imported})
++    assert load_profile(path, digest).profile_id == "test-profile"
++    for changes in (
++        {"provenance": {**imported, "extraction_commit": "unknown"}},
++        {"provenance": {**imported, "dataset_manifests": {}}},
++        {"provenance": {**imported, "kind": "unknown"}},
++        {"scope": "full"},
++        {"scope": "shared"},
++        {"model.tokenizer_revision": "wrong"},
++    ):
++        with pytest.raises(ValueError):
++            load_profile(*make_profile(tmp_path, changes=changes))
++
++
++def test_explicit_extension_rejects_legacy_envelopes_and_tampered_manifest(tmp_path):
++    path, digest = make_profile(tmp_path)
++    original = path.read_bytes()
++    n = struct.unpack("<Q", original[:8])[0]
++    header = json.loads(original[8 : 8 + n])
++    for metadata in (
++        {"ds41_steering": "{}"},
++        {**header["__metadata__"], "format": "gr8-steering-profile-v1"},
++        {**header["__metadata__"], "manifest_sha256": "0" * 64},
++        {
++            **header["__metadata__"],
++            "gr8_manifest": header["__metadata__"]["gr8_manifest"] + "\n",
++        },
++    ):
++        raw = json.dumps({**header, "__metadata__": metadata}).encode()
++        raw += b" " * (-len(raw) % 8)
++        data = struct.pack("<Q", len(raw)) + raw + original[8 + n :]
++        path.write_bytes(data)
++        with pytest.raises(ValueError):
++            load_profile(path, hashlib.sha256(data).hexdigest())
++
++
++def test_alphas_are_canonical_fp32_and_zero_is_valid(tmp_path):
++    profile = load_profile(*make_profile(tmp_path, changes={"alphas": [0, 1.1]}))
++    assert profile.alphas == (0, struct.unpack("<f", struct.pack("<f", 1.1))[0])
++    with pytest.raises(ValueError, match="tokenizer_revision"):
++        load_profile(*make_profile(tmp_path), expected_tokenizer_revision="e" * 40)
++
++
++def test_bundled_selection_checks_index_name_size_and_content(tmp_path):
++    path, digest = make_profile(tmp_path)
++    release = tmp_path / "release"
++    (release / "steering").mkdir(parents=True)
++    bundled = release / "steering/test-profile.safetensors"
++    bundled.write_bytes(path.read_bytes())
++    record = {
++        "name": "test-profile",
++        "file": "steering/test-profile.safetensors",
++        "sha256": digest,
++        "byte_count": bundled.stat().st_size,
++    }
++    index = {
++        "schema_version": 1,
++        "default_profile": "test-profile",
++        "profiles": [record],
++    }
++    index_path = release / "steering/index.json"
++    index_path.write_text(json.dumps(index))
++    for selector in ("hf:default", "hf:test-profile"):
++        name, selected, got_digest = artifact.resolve_bundled(release, selector)
++        assert (name, got_digest) == ("test-profile", digest)
++        assert load_profile(selected, digest).profile_id == name
++    for changed in (
++        {**index, "default_profile": "missing"},
++        {**index, "schema_version": True},
++        {**index, "profiles": [record, record]},
++        {**index, "profiles": [{**record, "file": "../profile.safetensors"}]},
++        {**index, "profiles": [{**record, "byte_count": True}]},
++        {**index, "profiles": [{**record, "byte_count": record["byte_count"] + 1}]},
++        {**index, "profiles": [{**record, "sha256": "0" * 64}]},
++    ):
++        index_path.write_text(json.dumps(changed))
++        with pytest.raises(ValueError):
++            artifact.resolve_bundled(release, "hf:default")
++    index_path.write_text(json.dumps(index))
++    with pytest.raises(ValueError, match="not listed"):
++        artifact.resolve_bundled(release, "hf:missing")
++
++
++@pytest.mark.parametrize("scale", [0, 1, 4])
++def test_1022_template_rebinding_separates_active_prefix_cache(tmp_path, scale):
++    from ds41_steering_test.request import parse_selection
++
++    old_path, old_sha = make_profile(tmp_path)
++    new_path, new_sha = make_profile(
++        tmp_path, changes={"model.chat_template_sha256": "e" * 64}, suffix="-1022"
++    )
++    old = load_profile(old_path, old_sha, expected_template_identity="c" * 64)
++    new = load_profile(new_path, new_sha, expected_template_identity="e" * 64)
++    assert old.directions.tobytes() == new.directions.tobytes()
++    assert old.schedule_sha256 == new.schedule_sha256
++    assert old.identity != new.identity
++    with pytest.raises(ValueError, match="chat_template_sha256 identity mismatch"):
++        load_profile(old_path, old_sha, expected_template_identity="e" * 64)
++    with pytest.raises(ValueError, match="chat_template_sha256 identity mismatch"):
++        load_profile(new_path, new_sha, expected_template_identity="c" * 64)
++    args = {"steering_profile": old.profile_id, "steering_scale": scale}
++    before = parse_selection(args, old).cache_key
++    after = parse_selection(args, new).cache_key
++    if scale:
++        assert before != after
++    else:
++        assert before is after is None
+diff --git a/tests/models/test_deepseek_v4_1_steering_request.py b/tests/models/test_deepseek_v4_1_steering_request.py
+new file mode 100644
+index 0000000..869d374
+--- /dev/null
++++ b/tests/models/test_deepseek_v4_1_steering_request.py
+@@ -0,0 +1,369 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import importlib.util
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from tests.models.steering_test_support import valid_profile
++from vllm.exceptions import VLLMValidationError
++
++# The helper installs this isolated package before its contracts are imported.
++# isort: off
++from ds41_steering_test.config import admit
++from ds41_steering_test.request import STOCK, parse_selection
++# isort: on
++
++
++@pytest.mark.parametrize(
++    "value",
++    [
++        True,
++        False,
++        "0.5",
++        float("nan"),
++        float("inf"),
++        -1e-100,
++        4.00000000001,
++        10**500,
++    ],
++)
++def test_scale_rejects_before_float32_rounding(tmp_path, value):
++    with pytest.raises(ValueError):
++        parse_selection(
++            {"steering_profile": "test-profile", "steering_scale": value},
++            valid_profile(tmp_path),
++        )
++
++
++def test_named_default_zero_and_unknown(tmp_path):
++    p = valid_profile(tmp_path)
++    assert parse_selection(None, p) == STOCK
++    assert (
++        parse_selection({"steering_profile": None, "steering_scale": None}, p) == STOCK
++    )
++    assert parse_selection({"steering_profile": p.profile_id}, p).scale == 1
++    assert (
++        parse_selection(
++            {"steering_profile": p.profile_id, "steering_scale": None}, p
++        ).scale
++        == 1
++    )
++    assert parse_selection({"steering_profile": None, "steering_scale": 0}, p) == STOCK
++    for scale in [0, -0.0, 1e-100]:
++        assert (
++            parse_selection(
++                {"steering_profile": p.profile_id, "steering_scale": scale}, p
++            )
++            == STOCK
++        )
++    assert parse_selection({"steering_scale": 0}, None) == STOCK
++    assert parse_selection({"steering_scale": 1e-100}, None) == STOCK
++    assert (
++        parse_selection(
++            {"steering_profile": p.profile_id, "steering_scale": 4}, p
++        ).scale
++        == 4
++    )
++    for args in [
++        {"steering_scale": 0.1},
++        {"steering_profile": "bad", "steering_scale": 0},
++    ]:
++        with pytest.raises(ValueError):
++            parse_selection(args, p)
++    with pytest.raises(ValueError):
++        parse_selection({"steering_profile": p.profile_id, "steering_scale": 0}, None)
++
++
++def test_cache_identity_and_admission_do_not_mutate_caller(tmp_path):
++    p = valid_profile(tmp_path)
++    args = {"steering_profile": p.profile_id, "steering_scale": 0.5, "other": 7}
++    clone = SimpleNamespace(extra_args=args)
++    selected = admit(clone, p)
++    assert args == {"steering_profile": p.profile_id, "steering_scale": 0.5, "other": 7}
++    assert clone.extra_args is not args
++    assert selected.cache_key == ("ds41-attention-v1", p.identity, selected.scale_bits)
++    a = parse_selection(args, p)
++    b = parse_selection({**args, "steering_scale": 0.50000000000001}, p)
++    assert a == b and a.cache_key == b.cache_key == selected.cache_key
++    assert STOCK.cache_key is None
++    c = parse_selection({**args, "steering_scale": 0.75}, p)
++    assert c.cache_key != selected.cache_key
++    for kw in [{"resumable": True}, {"session_id": "existing"}]:
++        with pytest.raises(VLLMValidationError):
++            admit(clone, p, **kw)
++    # Ordinary streamed HTTP responses do not set resumable/session_id.
++    assert admit(clone, p, resumable=False) == selected
++
++
++@pytest.mark.parametrize(
++    "args",
++    [
++        {"steering_profile": "test-profile", "steering_scale": "0.5"},
++        {"steering_profile": "test-profile", "steering_scale": -0.01},
++        {"steering_profile": "test-profile", "steering_scale": 4.01},
++        {"steering_profile": "test-profile", "steering_scale": float("nan")},
++        {"steering_profile": "test-profile", "steering_scale": float("inf")},
++        {"steering_profile": "unknown", "steering_scale": 0},
++        {"steering_scale": 0.5},
++    ],
++)
++def test_admission_errors_keep_the_client_error_classification(tmp_path, args):
++    from vllm.exceptions import VLLMClientError
++
++    with pytest.raises(VLLMClientError) as caught:
++        admit(SimpleNamespace(extra_args=args), valid_profile(tmp_path))
++    assert caught.value.parameter in ("steering_profile", "steering_scale")
++
++
++@pytest.fixture(scope="module")
++def wire_request():
++    # Load the real wire base without importing FastAPI's serving initializer.
++    path = (
++        Path(importlib.util.find_spec("vllm").origin).resolve().parent
++        / "entrypoints/serve/engine/protocol.py"
++    )
++    spec = importlib.util.spec_from_file_location("steering_wire_contract", path)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++
++    class Request(module.SteeringRequest):
++        use_beam_search: bool = False
++        vllm_xargs: dict[str, str | int | float | list[str | int | float]] | None = None
++
++    return Request
++
++
++def test_top_level_fields_reach_admission_and_roundtrip(wire_request, tmp_path):
++    profile = valid_profile(tmp_path)
++    original = {"unrelated_plugin": True}
++    request = wire_request(
++        steering_profile=profile.profile_id, steering_scale=2.5, vllm_xargs=original
++    )
++    assert original == {"unrelated_plugin": True}
++    selection = parse_selection(request.vllm_xargs, profile)
++    assert selection.scale == 2.5
++    assert (
++        wire_request.model_validate(request.model_dump()).vllm_xargs
++        == request.vllm_xargs
++    )
++    assert request.vllm_xargs["unrelated_plugin"] == 1
++    for key, value in (("steering_scale", 3), ("steering_profile", "other")):
++        with pytest.raises(ValueError, match="Conflicting"):
++            wire_request(
++                steering_profile=profile.profile_id,
++                steering_scale=2.5,
++                vllm_xargs={key: value},
++            )
++
++
++def test_wire_nulls_match_absence_without_coercing_non_numeric_values(
++    wire_request, tmp_path
++):
++    profile = valid_profile(tmp_path)
++    for body in (
++        {},
++        {"steering_profile": None, "steering_scale": None},
++        {"vllm_xargs": {"steering_profile": None, "steering_scale": None}},
++        {"steering_scale": 1e-50},
++    ):
++        assert parse_selection(wire_request(**body).vllm_xargs, None) == STOCK
++    request = wire_request(steering_profile=profile.profile_id, steering_scale=None)
++    assert parse_selection(request.vllm_xargs, profile).scale == 1
++    for value in (True, False, "0.5", [], {}):
++        with pytest.raises(ValueError):
++            wire_request(steering_profile=profile.profile_id, steering_scale=value)
++    for value in (True, False):
++        with pytest.raises(ValueError, match="steering_scale"):
++            wire_request(vllm_xargs={"steering_scale": value})
++
++
++def test_unqualified_request_paths_reject_instead_of_dropping_steering(wire_request):
++    with pytest.raises(ValueError, match="beam search"):
++        wire_request(use_beam_search=True, steering_profile="test-profile")
++    assert wire_request(use_beam_search=True).use_beam_search
++    base = wire_request.__bases__[0].__bases__[0]
++    for body in (
++        {"steering_profile": "test-profile"},
++        {"vllm_xargs": {"steering_scale": 0.5}},
++    ):
++        with pytest.raises(ValueError, match="not supported"):
++            base(**body)
++
++
++@pytest.mark.parametrize(
++    "variable", ["WEIGHTLESS_STEER_PATH", "WEIGHTLESS_STEER_MODEL"]
++)
++def test_configured_attention_rejects_glp_at_startup(monkeypatch, variable):
++    from ds41_steering_test.config import OPERATOR_VERSION, load_configured_profile
++
++    monkeypatch.setenv(variable, "configured")
++    settings = {
++        "schema_version": 1,
++        "operator_version": OPERATOR_VERSION,
++        "profile_path": "/steering/profile",
++        "profile_sha256": "1" * 64,
++    }
++    with pytest.raises(ValueError, match="GLP and attention"):
++        load_configured_profile(
++            SimpleNamespace(additional_config={"ds41_steering": settings})
++        )
++    assert load_configured_profile(SimpleNamespace(additional_config={})) is None
++
++
++@pytest.mark.parametrize("variable", ["VLLM_DS41_LORA_MODEL", "VLLM_DS41_LORA_DIR"])
++def test_configured_attention_rejects_tilelang_lora_at_startup(monkeypatch, variable):
++    from ds41_steering_test.config import OPERATOR_VERSION, load_configured_profile
++
++    for key in ("WEIGHTLESS_STEER_PATH", "WEIGHTLESS_STEER_MODEL"):
++        monkeypatch.delenv(key, raising=False)
++    monkeypatch.setenv(variable, "configured")
++    settings = {
++        "schema_version": 1,
++        "operator_version": OPERATOR_VERSION,
++        "profile_path": "/steering/profile",
++        "profile_sha256": "1" * 64,
++    }
++    with pytest.raises(ValueError, match="LoRA and attention"):
++        load_configured_profile(
++            SimpleNamespace(additional_config={"ds41_steering": settings})
++        )
++
++
++@pytest.mark.parametrize(
++    "extra,match",
++    [
++        ({"lite": True}, "Lite selector"),
++        ({"lite": {"enabled": True}}, "Lite selector"),
++        ({"kv_offload": True}, "KV offload"),
++        ({"kv_offload": {"enabled": True, "backend": "spark_nvme"}}, "KV offload"),
++    ],
++)
++def test_configured_attention_rejects_lite_and_kv_offload(monkeypatch, extra, match):
++    from ds41_steering_test.config import OPERATOR_VERSION, load_configured_profile
++
++    for key in (
++        "WEIGHTLESS_STEER_PATH",
++        "WEIGHTLESS_STEER_MODEL",
++        "VLLM_DS41_LORA_MODEL",
++        "VLLM_DS41_LORA_DIR",
++    ):
++        monkeypatch.delenv(key, raising=False)
++    settings = {
++        "schema_version": 1,
++        "operator_version": OPERATOR_VERSION,
++        "profile_path": "/steering/profile",
++        "profile_sha256": "1" * 64,
++    }
++    with pytest.raises(ValueError, match=match):
++        load_configured_profile(
++            SimpleNamespace(additional_config={"ds41_steering": settings, **extra})
++        )
++
++
++def test_openai_wire_boolean_is_not_coerced_into_a_dose():
++    from pydantic import ValidationError
++
++    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
++    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
++
++    for model, prompt in (
++        (ChatCompletionRequest, {"messages": [{"role": "user", "content": "hi"}]}),
++        (CompletionRequest, {"prompt": "hi"}),
++    ):
++        for value in (True, False):
++            with pytest.raises(ValidationError, match="steering_scale"):
++                model(
++                    model="test",
++                    **prompt,
++                    vllm_xargs={"steering_profile": "p", "steering_scale": value},
++                )
++        valid = model(
++            model="test",
++            **prompt,
++            vllm_xargs={
++                "steering_profile": "p",
++                "steering_scale": 0.5,
++                "unrelated_plugin": True,
++            },
++        )
++        assert valid.vllm_xargs["steering_scale"] == 0.5
++        assert valid.vllm_xargs["unrelated_plugin"] == 1
++        top_level = model(
++            model="test", **prompt, steering_profile="p", steering_scale=4
++        )
++        assert top_level.vllm_xargs == {"steering_profile": "p", "steering_scale": 4}
++        assert top_level.to_sampling_params(8, {}).extra_args == top_level.vllm_xargs
++        with pytest.raises(ValidationError, match="beam search"):
++            model(model="test", **prompt, steering_profile="p", use_beam_search=True)
++
++
++def test_profile_requires_pinned_metadata_and_v2(monkeypatch):
++    from ds41_steering_test import config as cfg
++
++    for key in ("WEIGHTLESS_STEER_MODEL", "WEIGHTLESS_STEER_PATH"):
++        monkeypatch.delenv(key, raising=False)
++    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
++    monkeypatch.setenv("VLLM_DS41_KERNEL_BACKEND", "tilelang")
++    settings = {
++        "schema_version": 1,
++        "operator_version": cfg.OPERATOR_VERSION,
++        "profile_path": "/profiles/candidate.safetensors",
++        "profile_sha256": "a" * 64,
++    }
++    config = SimpleNamespace(
++        additional_config={"ds41_steering": settings},
++        lora_config=None,
++        kv_transfer_config=None,
++        parallel_config=SimpleNamespace(
++            tensor_parallel_size=4,
++            pipeline_parallel_size=1,
++            data_parallel_size=1,
++            decode_context_parallel_size=1,
++            use_ubatching=False,
++        ),
++        model_config=SimpleNamespace(
++            hf_config=SimpleNamespace(
++                model_type="deepseek_v41",
++                hidden_size=5120,
++                num_hidden_layers=40,
++            ),
++            tokenizer_mode="deepseek_v41",
++            model="/models",
++        ),
++        cache_config=SimpleNamespace(),
++        offload_config=SimpleNamespace(
++            uva=SimpleNamespace(cpu_offload_gb=0),
++            prefetch=SimpleNamespace(offload_group_size=0),
++        ),
++    )
++    monkeypatch.setattr(cfg, "model_identity", lambda _, **kw: "e" * 64)
++    with pytest.raises(ValueError, match="checkpoint identity"):
++        cfg.load_configured_profile(config)
++    monkeypatch.setattr(
++        cfg, "model_identity", lambda _, **kw: cfg.OFFICIAL_1214_IDENTITY
++    )
++    monkeypatch.setattr(cfg, "template_identity", lambda _: "c" * 64)
++
++    def load(path, digest, **expected):
++        assert (path, digest) == (settings["profile_path"], settings["profile_sha256"])
++        assert expected["expected_model_identity"] == cfg.OFFICIAL_1214_IDENTITY
++        assert expected["expected_template_identity"] == "c" * 64
++        assert expected["expected_revision"] == cfg.OFFICIAL_1214_REVISION
++        assert expected["expected_tokenizer_revision"] == cfg.OFFICIAL_1214_REVISION
++        return SimpleNamespace(
++            model_revision=cfg.OFFICIAL_1214_REVISION,
++            hidden_size=5120,
++            num_hidden_layers=40,
++        )
++
++    monkeypatch.setattr(cfg, "load_profile", load)
++    assert cfg.load_configured_profile(config).hidden_size == 5120
++    config.parallel_config.tensor_parallel_size = 3
++    with pytest.raises(ValueError, match="TP4"):
++        cfg.load_configured_profile(config)
++    config.parallel_config.tensor_parallel_size = 4
++    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER")
++    with pytest.raises(ValueError, match="V2 model runner"):
++        cfg.load_configured_profile(config)
+diff --git a/tests/models/test_deepseek_v4_1_steering_rows.py b/tests/models/test_deepseek_v4_1_steering_rows.py
+new file mode 100644
+index 0000000..534614e
+--- /dev/null
++++ b/tests/models/test_deepseek_v4_1_steering_rows.py
+@@ -0,0 +1,43 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import pytest
++
++from tests.models import steering_test_support  # noqa: F401
++
++# The helper installs this isolated package before its contracts are imported.
++# isort: off
++from ds41_steering_test.rows import expand_rows, gather_ced_rows, local_sp_rows
++# isort: on
++
++
++def test_decode_first_ragged_padding_and_ced():
++    # Slots follow runner state, not scheduler dictionary order. Offsets are the
++    # actual post-verification lengths, including a zero-length request.
++    rows = expand_rows(
++        [0.25, 1, 0.75, 0.5],
++        [3, 0, 2, 1],
++        [0, 3, 3, 5, 8],
++        10,
++        [False] * 7 + [True, True, True],
++    )
++    assert rows == [0.5, 0.5, 0.5, 0.75, 0.75, 1, 1, 0, 0, 0]
++    assert gather_ced_rows(rows, [0, 4, 6, -1]) == [0.5, 0.75, 1, 0]
++
++
++@pytest.mark.parametrize("n", [0, 1, 2, 3, 205, 8191, 8192])
++@pytest.mark.parametrize("world", [1, 3, 4])
++def test_sp_scales_cover_each_real_row_once(n, world):
++    rows = [(i % 5) / 4 for i in range(n)]
++    joined = sum((local_sp_rows(rows, world, r) for r in range(world)), [])
++    assert joined[:n] == rows
++    assert not any(joined[n:])
++
++
++def test_invalid_row_layouts():
++    for offsets in [[1, 2], [0, -1], [0, 5], [0, 1, 2]]:
++        with pytest.raises(ValueError):
++            expand_rows([1], [0], offsets, 2, [False] * 2)
++    with pytest.raises(ValueError):
++        gather_ced_rows([1], [-2])
++    with pytest.raises(ValueError):
++        gather_ced_rows([1], [1])
+diff --git a/tests/models/test_deepseek_v4_1_steering_state.py b/tests/models/test_deepseek_v4_1_steering_state.py
+new file mode 100644
+index 0000000..6a464f7
+--- /dev/null
++++ b/tests/models/test_deepseek_v4_1_steering_state.py
+@@ -0,0 +1,178 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import torch
++
++from tests.models.steering_test_support import valid_profile
++
++# The helper installs this isolated package before its contracts are imported.
++# isort: off
++from ds41_steering_test.runtime import SteeringRuntime, validate_model_inputs
++# isort: on
++
++
++def test_fixed_buffers_cancel_reuse_and_many_scales(tmp_path):
++    p = valid_profile(tmp_path)
++    state = SteeringRuntime(p, 4, 16, "cpu")
++    pointers = (
++        state.row_scales.data_ptr(),
++        state.request_scales.data_ptr(),
++        state.dots.data_ptr(),
++    )
++    for i in range(101):
++        state.add_request(
++            2, "request", {"steering_profile": p.profile_id, "steering_scale": i / 100}
++        )
++        batch = SimpleNamespace(
++            num_tokens_after_padding=5,
++            num_reqs=1,
++            req_ids=["request"],
++            idx_mapping_np=np.array([2]),
++            query_start_loc=torch.tensor([0, 3]),
++            is_padding=torch.tensor([False, False, True, True, True]),
++        )
++        rows = state.prepare(batch)
++        assert rows[:2].tolist() == [state.requests["request"][1].scale] * 2
++        assert rows[2:].tolist() == [0, 0, 0]
++        state.remove_request("request")
++        assert state.request_scales[2] == 0
++        assert pointers == (
++            state.row_scales.data_ptr(),
++            state.request_scales.data_ptr(),
++            state.dots.data_ptr(),
++        )
++    assert not state.requests and not state.slots
++
++
++def test_stream_update_same_identity_and_reject_change(tmp_path):
++    p = valid_profile(tmp_path)
++    state = SteeringRuntime(p, 4, 16, "cpu")
++    args = {"steering_profile": p.profile_id, "steering_scale": 0.5}
++    state.add_request(1, "r", args)
++    state.prepare_streaming_update("r")
++    state.remove_request("r")
++    state.add_request(3, "r", args)
++    with pytest.raises(ValueError):
++        state.add_request(3, "duplicate", args)
++    state.prepare_streaming_update("r")
++    state.remove_request("r")
++    with pytest.raises(ValueError):
++        state.add_request(1, "r", {**args, "steering_scale": 1})
++    assert not state.dummy(8).any()
++    with pytest.raises(ValueError):
++        state.dummy(17)
++
++
++def test_profiling_dummy_is_explicit_and_preserves_live_request(tmp_path):
++    profile = valid_profile(tmp_path)
++    state = SteeringRuntime(profile, 4, 16, "cpu")
++    state.add_request(0, "live", {"steering_profile": profile.profile_id})
++    dummy = SimpleNamespace(num_tokens_after_padding=8, is_dummy=True)
++    state.row_scales.fill_(1)
++    assert not state.prepare(dummy).any()
++    assert state.request_scales[0] == 1
++    assert list(state.requests) == ["live"]
++    # Unknown real requests must still fail, even during an otherwise idle batch.
++    with pytest.raises(ValueError, match="unregistered"):
++        state.prepare(
++            SimpleNamespace(
++                num_tokens_after_padding=8,
++                num_reqs=1,
++                req_ids=["_dummy_req_0"],
++                is_dummy=False,
++            )
++        )
++
++
++def batch_for(ids, slots):
++    return SimpleNamespace(
++        num_tokens_after_padding=8,
++        num_reqs=len(ids),
++        req_ids=ids,
++        idx_mapping_np=np.array(slots),
++        query_start_loc=torch.tensor([0, *range(2, 2 * len(ids) + 1, 2)]),
++        is_padding=torch.tensor([False] * (2 * len(ids)) + [True] * (8 - 2 * len(ids))),
++    )
++
++
++@pytest.mark.parametrize("scale", [0.0, -0.0, 1e-100])
++def test_scheduled_stock_skips_controls_even_with_other_active_residents(
++    tmp_path, monkeypatch, scale
++):
++    p = valid_profile(tmp_path)
++    state = SteeringRuntime(p, 4, 16, "cpu")
++    state.add_request(
++        0, "stock", {"steering_profile": p.profile_id, "steering_scale": scale}
++    )
++    state.add_request(1, "other", {"steering_profile": p.profile_id})
++    state.row_scales.fill_(17)
++    state.dots.fill_(19)
++
++    def unexpected_prepare(_):
++        pytest.fail("Stock batch must not expand row controls")
++
++    monkeypatch.setattr(state, "prepare", unexpected_prepare)
++    assert state.input_variant(["stock"]) == 0
++    assert state.input_variant(["stock", "other"]) == 1
++    assert state.model_inputs(batch_for(["stock"], [0])) == {"steering_active": False}
++    assert (state.row_scales == 17).all() and (state.dots == 19).all()
++    assert state.dummy_inputs(8, 0) == {"steering_active": False}
++    assert (state.row_scales == 17).all()
++    with pytest.raises(ValueError, match="slot mapping"):
++        state.model_inputs(batch_for(["stock"], [1]))
++    with pytest.raises(ValueError, match="unregistered"):
++        state.input_variant(["other", "missing"])
++
++
++def test_mixed_batch_and_capture_topology_stay_explicit_after_cancel_and_reuse(
++    tmp_path,
++):
++    p = valid_profile(tmp_path)
++    state = SteeringRuntime(p, 4, 16, "cpu")
++    state.add_request(
++        2, "active", {"steering_profile": p.profile_id, "steering_scale": 2}
++    )
++    state.add_request(0, "stock", None)
++    inputs = state.model_inputs(batch_for(["active", "stock"], [2, 0]))
++    assert inputs["steering_active"] is True
++    assert inputs["steering_scales"].tolist() == [2, 2, 0, 0, 0, 0, 0, 0]
++    assert inputs["steering_dots"] is state.dots
++    assert state.dots.shape == (16, 2) and state.dots.dtype == torch.float32
++    validate_model_inputs(p, True, inputs["steering_scales"], state.dots, 8)
++    # Capture route 1 must exist even though all dummy doses are zero.
++    capture = state.dummy_inputs(8, 1)
++    assert capture["steering_active"] and not capture["steering_scales"].any()
++    assert state.input_variant(["active"], dummy=True) == 0
++    state.remove_request("active")
++    state.add_request(2, "new", None)
++    assert state.model_inputs(batch_for(["new", "stock"], [2, 0])) == {
++        "steering_active": False
++    }
++    with pytest.raises(ValueError, match="unknown steering_profile"):
++        state.add_request(
++            3, "bad", {"steering_profile": "unknown", "steering_scale": 0}
++        )
++    with pytest.raises(ValueError):
++        state.dummy_inputs(8, 2)
++
++
++@pytest.mark.parametrize(
++    "active,scales,dots",
++    [
++        (False, torch.zeros(8), None),
++        (True, None, None),
++        (True, torch.zeros(7), torch.zeros(8, 2)),
++        (True, torch.zeros(8), torch.zeros(8, 5120, dtype=torch.bfloat16)),
++        (1, None, None),
++    ],
++)
++def test_malformed_controls_cannot_silently_choose_stock(
++    tmp_path, active, scales, dots
++):
++    with pytest.raises(ValueError):
++        validate_model_inputs(valid_profile(tmp_path), active, scales, dots, 8)
++    with pytest.raises(ValueError):
++        validate_model_inputs(None, True, torch.zeros(8), torch.zeros(8, 2), 8)
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: imDaniel <2660793+imDaniel@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 08:45:00 +0800
+Subject: [PATCH] Accept token origin spans in the Muse streaming parser
+
+Upstream base: f07ca06331e194be6b7ef56504f38a0f258535ee with the 1214
+candidate-83 parser engine and the downstream Attention series.
+Rationale: StreamingParserEngine passes token_id_spans to both callbacks.
+The old Muse overrides reject the extra argument before routing any text.
+Quality impact: Forward provenance when delegating to the base engine.
+Keep Muse recipient buffering, tool extraction and token accounting intact.
+Tests: Muse unit tests, direct and delegated replay, callback forwarding.
+Upstream status: Local compatibility patch for the pinned parser revision.
+Recheck the base implementation before carrying it into another release.
+---
+ vllm/parser/muse.py | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/parser/muse.py b/vllm/parser/muse.py
+index f33e8ca..a03fa85 100644
+--- a/vllm/parser/muse.py
++++ b/vllm/parser/muse.py
+@@ -142,7 +142,11 @@ class MuseStreamingParserEngine(StreamingParserEngine):
+         return events
+ 
+     def _on_terminal(
+-        self, terminal: str, value: str, token_count: int = 0
++        self,
++        terminal: str,
++        value: str,
++        token_count: int = 0,
++        token_id_spans: tuple[tuple[int, int], ...] = (),
+     ) -> list[SemanticEvent]:
+         events: list[SemanticEvent] = []
+         if terminal == "MSG":
+@@ -160,14 +164,23 @@ class MuseStreamingParserEngine(StreamingParserEngine):
+         ):
+             self._tool_body = ""
+             self._tool_body_pos = 0
+-        events.extend(super()._on_terminal(terminal, value, token_count))
++        events.extend(
++            super()._on_terminal(terminal, value, token_count, token_id_spans)
++        )
+         return events
+ 
+-    def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
++    def _emit_for_state(
++        self,
++        text: str,
++        token_count: int = 0,
++        token_id_spans: tuple[tuple[int, int], ...] = (),
++    ) -> list[SemanticEvent]:
+         if self.state is ParserState.TOOL_PREAMBLE:
+             return self._feed_tool_body(text)
+         if self.state not in _BODY_STATES:
+-            return super()._emit_for_state(text, token_count)
++            return super()._emit_for_state(text, token_count, token_id_spans)
++        # Muse routes body text through its own recipient buffer. Only the
++        # generic TOOL_ARGS event consumes spans in the pinned engine.
+         text = self._header_tail + text
+         token_count += self._header_tail_token_count
+         tail = _HEADER_TAIL_RE.search(text)
+-- 
+2.54.0 (Apple Git-157)
+
