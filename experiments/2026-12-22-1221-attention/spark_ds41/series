@@ -3,3 +3,4 @@
 0502-structural-closer-contract.patch
 0503-burst-wire-contract.patch
 0504-prompt-logprobs-warmups.patch
+0505-exact-cycle-runaway-guard.patch

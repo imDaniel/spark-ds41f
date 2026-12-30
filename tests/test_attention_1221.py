@@ -23,7 +23,7 @@ class Attention1221ProfileTest(unittest.TestCase):
 
         self.assertEqual(cluster["promoted_baseline"], "2026-12-21-spark-ds41f-1221")
         self.assertEqual(cluster["container"]["name"], "ds41f-1221-attention")
-        self.assertEqual(cluster["container"]["image"], "ds41f-1221-attention:f51f98a0ef-50e48c5404")
+        self.assertEqual(cluster["container"]["image"], "ds41f-1221-attention:f51f98a0ef-674f519717")
         self.assertEqual(cluster["ds41_steering"]["profile_sha256"], profile["profile_sha256"])
         self.assertEqual(
             cluster["ds41_steering"]["profile_path"],
