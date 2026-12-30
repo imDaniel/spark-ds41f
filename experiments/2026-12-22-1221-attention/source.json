@@ -244,10 +244,10 @@
     "version": "0.1.0",
     "base_tree": "52cdb5433360d3c73891611b2534dd114f3f1d000a28fce19bd2c3022c2d656f",
     "patch_series": "experiments/2026-12-22-1221-attention/spark_ds41/series",
-    "patch_count": 5,
-    "patchset_sha256": "be466d5b9e8466f04c85728ffbb2c7073eea8ac90162e75903efe729af86f5dd",
-    "expected_tree": "50e48c540434dcd62464701ede7be9d9dd897f2c6583262e34ced674c9988107",
-    "package_git_tree": "e4af5b0cafd2d2525c0541162e6cf6f70af4b98c",
+    "patch_count": 6,
+    "patchset_sha256": "bf1adaecf97ef4367056c4f7ed66fa282a0c2c7bb64c928d6b4dc15daeb3389c",
+    "expected_tree": "674f519717092d801a970d851c15236b52493d07870f02cf8fa984b6a805a5f1",
+    "package_git_tree": "6a5bc6da6fbf5155e88d5e11b5210c75e146b771",
     "verification": "Checked against independent git apply replay and spark_ds41f/build.py tree_digest verification."
   }
 }

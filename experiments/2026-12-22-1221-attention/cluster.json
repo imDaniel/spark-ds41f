@@ -18,13 +18,13 @@
     "kv_offload": false,
     "container": {
       "name": "ds41f-1221-attention",
-      "image": "ds41f-1221-attention:f51f98a0ef-50e48c5404",
+      "image": "ds41f-1221-attention:f51f98a0ef-674f519717",
       "expected_labels": {
         "local.spark-ds41f.vllm.tree": "f51f98a0efe4f0268f7cbb1add388ce926c809d3",
         "local.spark-ds41f.nccl.tree": "bae6b6ad4d6c885814fc36115821dbd5232c4217",
         "local.spark-ds41f.tilelang.tree": "8a2a6bc6baa90703ce70297d3ee3de577a9cb37e",
         "local.spark-ds41f.sparknet.tree": "252987a9963576dc3f83dd6deb49fadb2b75361b",
-        "local.spark-ds41f.spark_ds41.tree": "50e48c540434dcd62464701ede7be9d9dd897f2c6583262e34ced674c9988107"
+        "local.spark-ds41f.spark_ds41.tree": "674f519717092d801a970d851c15236b52493d07870f02cf8fa984b6a805a5f1"
       },
       "docker_run_args": [
         "--network=host",

@@ -46,6 +46,13 @@
       "change": "Rebased prompt logprobs warmup provider filter onto spark-ds41f-1221."
     },
     {
+      "previous": null,
+      "current": [
+        "experiments/2026-12-22-1221-attention/spark_ds41/0505-exact-cycle-runaway-guard.patch"
+      ],
+      "change": "Backported upstream exact-cycle RunawayGuard (christopherowen/spark-ds41f#1530 at 115d13e4a2) and 9dda1261c7 scheduler output_start/request hooks with cycle_period/in_tool warning diagnostics to prevent false-positive cutoffs on structured multi-row tool arguments and long file edits."
+    },
+    {
       "previous": "experiments/2026-12-18-1214-attention/vllm/0501-tool-history.patch",
       "current": [
         "experiments/2026-12-22-1221-attention/vllm/0500-tool-history.patch"
