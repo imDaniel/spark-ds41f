@@ -8,3 +8,4 @@ include ../../2026-12-18-tilelang-prefill/vllm/series
 0506-scheduler-completion-and-encoder.patch
 0507-muse-token-spans.patch
 0508-release-shared-process-group-once.patch
+0509-preserve-reasoning-content-and-length-trunc.patch
