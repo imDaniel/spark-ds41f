@@ -120,6 +120,13 @@
         "experiments/2026-12-22-1221-attention/vllm/0508-release-shared-process-group-once.patch"
       ],
       "change": "Rebased shared process group single teardown fix."
+    },
+    {
+      "previous": null,
+      "current": [
+        "experiments/2026-12-22-1221-attention/vllm/0509-preserve-reasoning-content-and-length-trunc.patch"
+      ],
+      "change": "Backported upstream candidate-90 vllm-r10/0059 (Preserve reasoning_content and tolerate length-truncated DSML calls) so ChatMessage and DeltaMessage emit reasoning_content alongside reasoning and finish_reason=length cleanly drops trailing unclosed DSML invokes instead of raising GenerationError (HTTP 500)."
     }
   ],
   "retired": [
